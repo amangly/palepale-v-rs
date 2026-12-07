@@ -1,0 +1,12 @@
+[alias]
+check-host = "check"
+check-hva-intel = "check --profile hva-dev -p hyperv-attachment --no-default-features --features intel"
+check-hva-amd = "check --profile hva-dev -p hyperv-attachment --no-default-features --features amd"
+check-uefi = "check -p uefi-boot --target x86_64-unknown-uefi"
+build-hva-intel = "build --profile hva-release -p hyperv-attachment --no-default-features --features intel"
+build-hva-amd = "build --profile hva-release -p hyperv-attachment --no-default-features --features amd"
+build-uefi = "build --release -p uefi-boot --target x86_64-unknown-uefi"
+build-usermode = "build --release -p usermode"
+test-host = "test --workspace --exclude uefi-boot --exclude hyperv-attachment"
+test-hva-intel = "test -p hyperv-attachment --lib --no-default-features --features intel"
+test-hva-amd = "test -p hyperv-attachment --lib --no-default-features --features amd"

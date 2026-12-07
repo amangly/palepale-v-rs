@@ -1,0 +1,20 @@
+[package]
+name = "hyperv-attachment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hyperv_attachment"
+crate-type = ["cdylib"]
+doctest = false
+
+[features]
+default = ["intel"]
+intel = []
+amd = []
+
+[dependencies]
+shared.workspace = true
+ia32.workspace = true
+apic.workspace = true

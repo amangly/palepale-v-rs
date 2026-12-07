@@ -1,0 +1,13 @@
+[package]
+name = "usermode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hyper-v-rs"
+path = "src/main.rs"
+
+[dependencies]
+shared.workspace = true
+pe.workspace = true

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shared",
+    "crates/ia32",
+    "crates/apic",
+    "crates/pe",
+    "crates/hyperv-attachment",
+    "crates/uefi-boot",
+    "crates/usermode",
+]
+# Host-native default members (`cargo check` / `cargo test` without extra flags).
+# Build bare-metal targets explicitly via `.cargo/config.toml` aliases:
+#   cargo check-hva-intel / cargo check-hva-amd / cargo check-uefi
+default-members = [
+    "crates/shared",
+    "crates/ia32",
+    "crates/apic",
+    "crates/pe",
+    "crates/usermode",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+shared = { path = "crates/shared" }
+ia32 = { path = "crates/ia32" }
+apic = { path = "crates/apic" }
+pe = { path = "crates/pe" }
+
+# Keep unwinding enabled for host crates (`usermode`) so `AppState::drop()`
+# removes active SLAT shadow hooks even on panic. `x86_64-unknown-uefi` uses
+# `panic = "abort"` automatically via its target specification.
+[profile.dev]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Dedicated bare-metal profiles for `hyperv-attachment` (`no_std` cdylib).
+[profile.hva-dev]
+inherits = "dev"
+panic = "abort"
+
+[profile.hva-release]
+inherits = "release"
+panic = "abort"

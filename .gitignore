@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+*.efi
+*.dll
+*.exe
+!scripts/*.bat
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
