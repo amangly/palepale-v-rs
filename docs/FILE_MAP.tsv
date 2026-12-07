@@ -1,10 +1,10 @@
 Crate	RefFile	RefLines	TargetRustFile	Phase	Status
-shared	shared/boot_info.hpp	20	crates/shared/src/boot_info.rs	Wave A1	pending
-shared	shared/guest_regs.hpp	11	crates/shared/src/guest_regs.rs	Wave A1	pending
-shared	shared/heap.hpp	4	crates/shared/src/heap.rs	Wave A1	pending
-shared	shared/hypercall.hpp	39	crates/shared/src/hypercall.rs	Phase 0 Trial	pending
-shared	shared/identity_map.hpp	12	crates/shared/src/identity_map.rs	Wave A1	pending
-shared	shared/log.hpp	17	crates/shared/src/log.rs	Wave A1	pending
+shared	shared/boot_info.hpp	20	crates/shared/src/boot_info.rs	Wave A1	tested
+shared	shared/guest_regs.hpp	11	crates/shared/src/guest_regs.rs	Wave A1	tested
+shared	shared/heap.hpp	4	crates/shared/src/heap.rs	Wave A1	tested
+shared	shared/hypercall.hpp	39	crates/shared/src/hypercall.rs	Phase 0 Trial	tested
+shared	shared/identity_map.hpp	12	crates/shared/src/identity_map.rs	Wave A1	tested
+shared	shared/log.hpp	17	crates/shared/src/log.rs	Wave A1	tested
 ia32	vendor/ia32-doc/out/ia32.hpp (35 referenced items)	-	crates/ia32/src/{lib,cr,paging,ept,vmx,idt}.rs	Wave A1	pending
 apic	vendor/apic/src/apic_def.h	282	crates/apic/src/regs.rs	Wave A1	pending
 apic	vendor/apic/src/apic_intrin.h	48	crates/apic/src/intrin.rs	Wave A1	pending
