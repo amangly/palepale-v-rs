@@ -1,0 +1,15 @@
+[package]
+name = "loader-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI frontend for the hyper-v-rs clean-BCD loader toolchain"
+
+[[bin]]
+name = "loader-cli"
+path = "src/main.rs"
+
+[dependencies]
+loader-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

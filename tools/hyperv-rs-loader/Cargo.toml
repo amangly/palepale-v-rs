@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "loader-core",
+    "loader-cli",
+]
+exclude = [
+    "loader-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+loader-core = { path = "loader-core" }

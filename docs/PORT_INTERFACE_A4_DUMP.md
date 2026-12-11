@@ -1,0 +1,55 @@
+# A4 mapped image dump — signed bounded interface
+
+**Coordinator sign-off: PORTING §5 #47.** Mechanically port the [reference implementation](<C:/Users/Administrator/Documents/hyper-reV/usermode/src/sys/dump.cpp>) and [owner declaration](<C:/Users/Administrator/Documents/hyper-reV/usermode/src/sys/dump.hpp>) into the new `crates/usermode/src/sys/dump.rs` only. This interface replaces the global CR3 default and unchecked reference overlays with explicit inputs and bounded ownership. It does not authorize root registration, a KernelState stub, private hypercall seam exposure, PE/file-helper changes or execution. The earlier [planning draft](<PORT_INTERFACE_A4_DUMP_DRAFT.md>) and [analysis receipt](<../target/coordinator-dump-analysis-250-01/received-summary.json>) remain historical, not implementation reasoning to feed to reviewers.
+
+## Exact public surface
+
+```rust
+pub struct ImgDump { data: Vec<u8> }
+impl ImgDump {
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn into_bytes(self) -> Vec<u8>;
+    pub fn image(&self) -> pe::ImageRef<'_>;
+    pub fn fix_sections(&mut self);
+}
+pub fn run<F>(mod_va: u64, read_virt: F) -> Option<ImgDump>
+where F: FnMut(u64, &mut [u8]) -> bool;
+pub fn to_disk<P, F>(path: P, mod_va: u64, read_virt: F) -> bool
+where P: AsRef<std::path::Path>, F: FnMut(u64, &mut [u8]) -> bool;
+```
+
+Declarations above specify shape, not implementation. Backing is private: no public arbitrary mutable view, empty constructor, `Default`, `DerefMut` or validity-breaking escape. An infallible `image()` reborrows the validated owner. Consuming bytes ends that owner's invariant. Future real callers capture explicit state/CR3 in the same production `FnMut` reader; do not create parallel real/mock wrappers, custom traits, caches or globals. This leaf needs no unsafe operation. Reader panics propagate with normal Rust unwind; C++ `noexcept` termination and allocation-failure behavior are not claimed equivalent.
+
+## Required behavior and bounded adaptations
+
+1. Probe exactly **4096 initialized bytes** at `mod_va`, including zero base. Validate the nonempty source span's last accessed byte before calling the reader. A `false` header result returns `None` immediately, even if viable headers were already written. Validate PE32+ with existing [ImageRef bounds](<../crates/pe/src/image.rs#L31-L165>), preserving compact optional headers of at least 0x70 and unaligned NT offsets.
+2. Require image size at least4096. Compute the complete declared section table using checked conversions/arithmetic: validated NT offset +24 + declared optional-header size + section count×40. Its end must be at most4096, including equality and zero-count cases. The [PE iterator](<../crates/pe/src/image.rs#L99-L120>) truncates to available records and alone does not establish a complete declaration. No silent truncation is admitted here.
+3. Before allocating the image or issuing **any section read**, validate every active section (`virtual_address != 0 && virtual_size != 0`). Require the complete destination within declared image size and its start at least `section_table_end`; require source base+VA and source last-byte addition not to wrap. Reject the dump on any invalid active section; do not skip/clamp it. Preserve zero-field skip behavior without validating otherwise-unused source/destination fields. Destination arithmetic is wide/checked, never wrapping u32.
+4. Protect precisely the leading interval `[0, section_table_end)`, not the entire4096 probe page. An active section starting exactly at the table end is permitted, including below4096; this retains valid low-alignment layouts. Enumerate from the separate original probe throughout, never from bytes mutated by section readers. Payload sections may overlap each other and are processed in table order with sequential exclusive borrows.
+5. Nonempty source validity uses `start + len - 1`: an access ending exactly at `u64::MAX` is accepted, an actual wrap is rejected before that call. An invalid later section may be detected after the initial header call but before all section calls. No blanket canonical-address/zero-address filter is introduced; transport policy belongs to the caller.
+6. Use fallible reservation for image storage followed by initialization. Return `None` on a reported reserve failure, with no invented size cap. Avoid giant allocation fixtures. Copy the whole4096-byte probe regardless of `size_of_headers`, then process active sections. Preserve **ignored section-read BOOLs**: partial prefixes remain, untouched bytes retain prior contents, and later sections are attempted. Prior contents may be zeros, copied probe padding or earlier overlapping payload writes; never assert every destination initially contains only zeros.
+7. Initialized Rust bytes are not evidence of physical page residency, pinning, actual page-touch codegen, address provenance or race freedom. Future hardware adapters must meet the existing [virt_copy boundary](<../crates/usermode/src/hypercall/mod.rs#L194-L218>) independently. No hypercall instruction or real guest memory is accessed by this work.
+8. `fix_sections` sets **all** declared sections' `pointer_to_raw_data = virtual_address` and `size_of_raw_data = virtual_size`, including skipped sections, using existing bounded [SectionMut setters](<../crates/pe/src/section.rs#L331-L381>) internally. All other bytes stay identical; a second call is idempotent. No public [mutable-view escape](<../crates/pe/src/image.rs#L326-L330>) is exposed.
+9. `to_disk`: run → on failure return false without touching the path → fix → existing [write_bytes](<../crates/usermode/src/util/file.rs#L25-L32>). Keep its create/truncate/write-all/failure behavior; do not add transactional file guarantees. Path remains generic `AsRef<Path>` as in that direct dependency.
+
+## Locked finite test names and witnesses
+
+Keep exactly these ten new names with independent complete expectations and positive controls. No ignore, weakened assertion, Miri exclusion or allocation-injection framework. Helpers remain private to the same file; literal header/field encodings and expected bytes must not be derived by running the production transform twice.
+
+1. `run_valid_mapped_pe_preserves_read_order_zero_init_skips_and_unaligned_lfanew`: exact4096 probe, non-page sizes, zero-field skips, exact destination-tail equality, gaps and ordered calls; zero base, compact0x70 optional header, deliberate unaligned NT offset and moved-owner read-only/consuming views. Distinguish unchanged copied probe bytes from zero-filled image bytes. Use a viable aligned synthetic fixture when claiming actual unaligned addresses.
+2. `run_header_read_failure_after_writing_viable_pe_bytes_returns_none`: same viable header bytes with true/false result, exact one call for the failing branch.
+3. `run_section_read_failures_preserve_partial_prefixes_zeros_and_continue`: partial-prefix and empty failed section reads, followed by success; exact complete bytes and ordered trace, not just final length or counts.
+4. `run_rejects_malformed_headers_one_guard_at_a_time`: independent viable positives; DOS/NT/magic, negative or overlapping NT offset, minimum optional length, declared directory extent and fixed4096-probe bounds. Where constraints imply one another, label combined coverage rather than invent independently killable checks. A short initialized prefix inside the fixed probe is not itself a read-length signal.
+5. `run_enforces_minimum_image_size_and_section_table_page_bound`: image4096 vs4095/zero, zero sections, table end exactly4096 vs a straddling declared slot with viable records and no accidental earlier rejection.
+6. `run_rejects_section_destination_overflow_and_header_overlap`: exact tail, one-past tail, wide VA+size, nonempty start-at-tail, exact protected-table-end positive including below4096 vs one-byte overlap negative. A later invalid section prevents earlier section reads too.
+7. `run_rejects_source_va_overflow_at_header_and_section_bounds`: exact top last byte accepted, one-byte wrap rejected before callback, independent source-start/source-last overflow with viable destination bounds; distinguish header-call and section-call counts.
+8. `run_overlapping_sections_and_sequential_noalias_and_unwind`: independent complete expected overlap bytes and order; failed later read retains earlier bytes outside its written prefix. Use safe local interior mutability only where shared callback observation requires it, with no held borrow across callback reentry. Verify exact panic payload and stage after catch; no destructor assertions/double-panic trap. Both header/section readers must explicitly capture the whole cleanup owner, and an independent outer owner declared after that guard must drop strictly later. Assert complete reader-before-outer traces while retaining every prior event and panic identity; copying a recorder reference alone is not ownership evidence.
+9. `fix_sections_patches_every_section_preserves_other_bytes_and_is_idempotent`: independently encoded expected raw-field edits for active and skipped sections; preserve all other bytes and second-fix equality.
+10. `to_disk_writes_fixed_pe_and_leaves_disk_untouched_on_dump_failure`: immediately owned unwind-cleaned temp paths, real Unicode/Windows-wide path for successful expected bytes, independent golden file bytes rather than only another run+fix, absent-path `NotFound`, existing sentinel unchanged on viable-header false, existing-directory write failure. Preserve cleanup/OS errors explicitly; no arbitrary metadata error stands for absence. These are source fixtures only, not permission to run them.
+
+## Source/evidence scope
+
+- Write only the new dump leaf and assigned new evidence directory. Read all frozen inputs before editing; do not import prior reasoning, reviewer verdicts, other handoffs or unrelated source histories. Leave roots, Cargo files, NT/alias/PE/file helpers and reference source byte-identical.
+- Record the actual absent baseline, raw after-image, complete new-file diff and hashes before reporting. Preserve every pre-command failure as its own error record before any corrected capture attempt; never recreate raw logs from memory. Capture permitted external commands individually with exact executable/arguments/cwd, parent/effective relevant environment, actual exit and raw UTF-8 stdout/stderr. No pipe recoding or invented empty streams.
+- Only selected stable rustfmt `--version`, scoped edition2024 format/check, and read-only git metadata/diff are admitted. **No Cargo/rustc/build/test-list/native/Miri/probe/control/import/project-helper/scratch execution.** Metadata read/copy/hash and formatter records establish no compilation or runtime result.
+- Coordinator collection precedes ledger promotion to `ported`. Two fresh isolated adversarial reviews precede `reviewed`; independently admitted compilation/runtime precede `tested`. Lead supplies interface/docs only and never implements source/tests. Stop after delivery without optional cleanup.

@@ -10,6 +10,15 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+standalone-boot = []
+# Build `uefi-boot` as the payload launched by an outer UEFI loader
+# (`secure-chain` ib-loader): instead of starting `bootmgfw.efi` itself, it arms
+# a one-shot Boot Services `StartImage` detour and returns, so the outer loader
+# performs the single `bootmgfw.efi` start. Mutually exclusive with
+# `standalone-boot` (which starts `bootmgfw.efi` directly).
+ib-payload = []
+
 [dependencies]
 shared.workspace = true
 ia32.workspace = true

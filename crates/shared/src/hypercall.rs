@@ -4,7 +4,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-pub const ALLOWED_KEY: u64 = 0x8A3B_55C7_927;
+pub const ALLOWED_KEY: u64 = 0x08A3_B55C_7927;
 
 const TYPE_MASK: u64 = 0xFFFF;
 const KEY_SHIFT: u32 = 16;
@@ -91,7 +91,7 @@ pub struct HcParams {
     pub args: [u64; 5],
 }
 
-const _: () = assert!(ALLOWED_KEY == 0x8A3B_55C7_927);
+const _: () = assert!(ALLOWED_KEY == 0x08A3_B55C_7927);
 const _: () = assert!(ALLOWED_KEY <= KEY_MASK);
 const _: () = assert!(size_of::<HcType>() == 8);
 const _: () = assert!(align_of::<HcType>() == 8);
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn hypercall_layout_and_constants() {
-        assert_eq!(ALLOWED_KEY, 0x8A3B_55C7_927);
+        assert_eq!(ALLOWED_KEY, 0x08A3_B55C_7927);
         assert_eq!(size_of::<HcType>(), 8);
         assert_eq!(align_of::<HcType>(), 8);
         assert_eq!(size_of::<HcInfo>(), 8);

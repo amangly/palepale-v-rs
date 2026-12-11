@@ -11,3 +11,5 @@ path = "src/main.rs"
 [dependencies]
 shared.workspace = true
 pe.workspace = true
+iced-x86 = { version = "1.22", features = ["code_asm"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Console", "Win32_System_Threading"] }

@@ -3,7 +3,17 @@
 //! Bare-metal Hyper-V VMEXIT attachment (`no_std`, `x86_64`, Intel VT-x / AMD-V).
 //!
 //! Reference source: `reference-hyper-reV/hyperv-attachment/src/`.
-//! Implementation begins after Phase 0 spec review (see `docs/PLAN.md`).
+//! Exposes all attachment subsystems and the `/ENTRY:entry_point` bootstrap (`main.cpp`).
+
+pub mod arch;
+pub mod deps;
+pub mod intr;
+pub mod logs;
+pub mod mem;
+pub mod slat;
+pub mod sync;
+pub mod vcpu;
+pub mod vmexit;
 
 #[cfg(all(feature = "intel", feature = "amd"))]
 compile_error!("Features `intel` and `amd` are mutually exclusive.");
@@ -16,5 +26,268 @@ compile_error!("Exactly one of features `intel` or `amd` must be enabled.");
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         core::hint::spin_loop();
+    }
+}
+
+/// Win64 ABI signature of [`entry_point`] invoked by `uefi-boot` after loading and relocating
+/// `hyperv-attachment.dll` into the PML4\[255\] identity map (`main.cpp:10`).
+pub type EntryPointFn =
+    unsafe extern "win64" fn(*const shared::boot_info::BootInfo) -> *mut core::ffi::c_void;
+
+const _: () = {
+    assert!(core::mem::size_of::<usize>() == 8);
+    assert!(core::mem::size_of::<*const shared::boot_info::BootInfo>() == 8);
+    assert!(core::mem::size_of::<*mut core::ffi::c_void>() == 8);
+    assert!(core::mem::size_of::<EntryPointFn>() == 8);
+    assert!(core::mem::size_of::<vmexit::HandlerFn>() == 8);
+    assert!(core::mem::size_of::<shared::boot_info::BootInfo>() == 72);
+    assert!(core::mem::align_of::<shared::boot_info::BootInfo>() == 8);
+};
+
+/// Injectable core of [`entry_point`] (`main.cpp:10-20`, `docs/PORTING.md` §5 #65).
+///
+/// Returns `core::ptr::null_mut()` without dereferencing `bi` or running any subsystem
+/// initializer if `bi.is_null()`. Otherwise executes the exact 6-step startup sequence and
+/// returns `detour_ptr`.
+///
+/// # Safety
+/// - **Null exemption:** When `bi.is_null()`, `bi` is never dereferenced and no callback runs.
+/// - When `!bi.is_null()`, `bi` must be properly aligned, live, initialized, and readable for
+///   `&shared::boot_info::BootInfo` with no concurrent writers for the duration of this call.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn entry_point_with<FPage, FVcpu, FArch, FVmexit, FHook, FLogs>(
+    bi: *const shared::boot_info::BootInfo,
+    init_page: FPage,
+    init_vcpu: FVcpu,
+    init_arch: FArch,
+    init_vmexit: FVmexit,
+    init_hook: FHook,
+    init_logs: FLogs,
+    detour_ptr: *mut core::ffi::c_void,
+) -> *mut core::ffi::c_void
+where
+    FPage: FnOnce(&shared::boot_info::BootInfo),
+    FVcpu: FnOnce(&shared::boot_info::BootInfo),
+    FArch: FnOnce(&shared::boot_info::BootInfo),
+    FVmexit: FnOnce(&shared::boot_info::BootInfo),
+    FHook: FnOnce(&shared::boot_info::BootInfo),
+    FLogs: FnOnce(),
+{
+    if bi.is_null() {
+        return core::ptr::null_mut();
+    }
+
+    // SAFETY: `bi` is checked non-null above; caller guarantees `bi` points to a live, properly
+    // aligned, initialized `BootInfo` with no concurrent writers for the duration of this call.
+    let bi_ref = unsafe { &*bi };
+
+    init_page(bi_ref);
+    init_vcpu(bi_ref);
+    init_arch(bi_ref);
+    init_vmexit(bi_ref);
+    init_hook(bi_ref);
+    init_logs();
+
+    detour_ptr
+}
+
+/// Bare-metal DLL entry point (`/ENTRY:entry_point`) invoked once by `uefi-boot` before launching
+/// Hyper-V (`reference-hyper-reV/hyperv-attachment/src/main.cpp:10-20`).
+///
+/// Returns `core::ptr::null_mut()` fail-closed when `bi.is_null()`. Otherwise initializes all six
+/// attachment subsystems in exact dependency order:
+/// 1. [`mem::alloc::page::init`]
+/// 2. [`vcpu::init`]
+/// 3. [`arch::init`]
+/// 4. [`vmexit::init`] (also initializing `vmexit::first::BOOT_IMG`)
+/// 5. [`slat::hook::init`]
+/// 6. [`logs::init`]
+///
+/// and returns the address of [`vmexit::detour`] for `uefi-boot` to hook into Hyper-V's VMEXIT
+/// path.
+///
+/// # Safety
+/// - **Null exemption:** When `bi.is_null()`, returns `core::ptr::null_mut()` without
+///   dereferencing `bi` or mutating any global state.
+/// - When `!bi.is_null()`:
+///   - Must execute once during single-threaded post-`ExitBootServices` boot handoff strictly
+///     before any VMEXIT occurs or any secondary logical processor enters attachment code, with no
+///     attachment locks held and outside NMI context.
+///   - `bi` must be properly aligned, live, initialized, and readable as
+///     `&shared::boot_info::BootInfo` for the duration of this call.
+///   - Caller must uphold every startup precondition of [`mem::alloc::page::init`],
+///     [`vcpu::init`], [`arch::init`] (including readable `bi.vmcb_gadget` on AMD),
+///     [`vmexit::init`] (including live Win64 `bi.orig_vmexit_handler` and `bi.boot_img`),
+///     [`slat::hook::init`], and [`logs::init`].
+#[unsafe(no_mangle)]
+pub unsafe extern "win64" fn entry_point(
+    bi: *const shared::boot_info::BootInfo,
+) -> *mut core::ffi::c_void {
+    let detour_fn: vmexit::HandlerFn = vmexit::detour;
+    let detour_ptr = (detour_fn as *const ())
+        .cast_mut()
+        .cast::<core::ffi::c_void>();
+
+    // SAFETY: `bi` is either null (handled fail-closed without dereference) or guaranteed by the
+    // caller to point to a live, aligned, initialized `BootInfo` during single-threaded startup;
+    // caller upholds all six subsystem initialization preconditions.
+    unsafe {
+        entry_point_with(
+            bi,
+            |info| {
+                // SAFETY: Caller guarantees valid single-threaded `entry_point` heap handoff.
+                let _ = mem::alloc::page::init(info);
+            },
+            |info| {
+                let _ = vcpu::init(info);
+            },
+            |info| {
+                // SAFETY: Caller guarantees valid single-threaded `entry_point` backend init
+                // (including readable `info.vmcb_gadget` on AMD).
+                arch::init(info);
+            },
+            |info| {
+                // SAFETY: Caller guarantees write-once single-threaded `vmexit::init` /
+                // `vmexit::first::init` strictly before any VMEXIT.
+                vmexit::init(info);
+            },
+            |info| {
+                slat::hook::init(info);
+            },
+            || {
+                let _ = logs::init();
+            },
+            detour_ptr,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+    use shared::boot_info::{BootInfo, PhysRange};
+    use std::vec::Vec;
+
+    #[test]
+    fn entry_point_null_boot_info_returns_null_without_running_inits() {
+        // Real exported `entry_point` must fail closed on null `BootInfo` without touching any
+        // globals or dereferencing memory.
+        // SAFETY: Null pointer is explicitly admitted by `entry_point`'s null exemption.
+        let real_ret = unsafe { entry_point(core::ptr::null()) };
+        assert!(real_ret.is_null());
+
+        // Injectable core must return null without calling any of the 6 initializers even when a
+        // non-null detour pointer is supplied.
+        let detour_fn: vmexit::HandlerFn = vmexit::detour;
+        let detour_ptr = (detour_fn as *const ())
+            .cast_mut()
+            .cast::<core::ffi::c_void>();
+
+        // SAFETY: Null pointer is explicitly admitted by `entry_point_with`'s null exemption.
+        let mock_ret = unsafe {
+            entry_point_with(
+                core::ptr::null(),
+                |_| panic!("page::init must not run on null BootInfo"),
+                |_| panic!("vcpu::init must not run on null BootInfo"),
+                |_| panic!("arch::init must not run on null BootInfo"),
+                |_| panic!("vmexit::init must not run on null BootInfo"),
+                |_| panic!("slat::hook::init must not run on null BootInfo"),
+                || panic!("logs::init must not run on null BootInfo"),
+                detour_ptr,
+            )
+        };
+        assert!(mock_ret.is_null());
+    }
+
+    #[test]
+    fn entry_point_runs_six_init_steps_in_exact_order_and_returns_detour_ptr() {
+        let bi = BootInfo {
+            orig_vmexit_handler: core::ptr::without_provenance_mut(0xFFFF_F800_1122_3344),
+            vmcb_gadget: core::ptr::without_provenance_mut(0xFFFF_F800_5566_7788),
+            boot_img: PhysRange {
+                base: 0x0010_0000,
+                size: 0x0002_0000,
+            },
+            heap_range: PhysRange {
+                base: 0x0400_0000,
+                size: 0x0200_0000,
+            },
+            usable_heap_base: 0x0401_0000,
+            curr_cpu_id_gs_off: 0x184,
+            cpu_count: 16,
+        };
+
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let detour_fn: vmexit::HandlerFn = vmexit::detour;
+        let expected_detour = (detour_fn as *const ())
+            .cast_mut()
+            .cast::<core::ffi::c_void>();
+
+        // SAFETY: `&bi` is a live, aligned, initialized stack-local `BootInfo`.
+        let ret = unsafe {
+            entry_point_with(
+                &bi,
+                |info| {
+                    assert!(core::ptr::eq(info, &bi));
+                    assert_eq!(*info, bi);
+                    events.borrow_mut().push("mem::alloc::page::init");
+                },
+                |info| {
+                    assert!(core::ptr::eq(info, &bi));
+                    assert_eq!(info.cpu_count, 16);
+                    assert_eq!(info.curr_cpu_id_gs_off, 0x184);
+                    events.borrow_mut().push("vcpu::init");
+                },
+                |info| {
+                    assert!(core::ptr::eq(info, &bi));
+                    assert_eq!(info.vmcb_gadget, bi.vmcb_gadget);
+                    events.borrow_mut().push("arch::init");
+                },
+                |info| {
+                    assert!(core::ptr::eq(info, &bi));
+                    assert_eq!(info.orig_vmexit_handler, bi.orig_vmexit_handler);
+                    assert_eq!(info.boot_img, bi.boot_img);
+                    events.borrow_mut().push("vmexit::init");
+                },
+                |info| {
+                    assert!(core::ptr::eq(info, &bi));
+                    assert_eq!(info.heap_range, bi.heap_range);
+                    events.borrow_mut().push("slat::hook::init");
+                },
+                || {
+                    events.borrow_mut().push("logs::init");
+                },
+                expected_detour,
+            )
+        };
+
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "mem::alloc::page::init",
+                "vcpu::init",
+                "arch::init",
+                "vmexit::init",
+                "slat::hook::init",
+                "logs::init",
+            ]
+        );
+        assert_eq!(ret, expected_detour);
+        assert!(!ret.is_null());
+    }
+
+    #[test]
+    fn entry_point_and_detour_abi_signatures_and_native_retention() {
+        let ep_fn: EntryPointFn = entry_point;
+        let detour_fn: vmexit::HandlerFn = vmexit::detour;
+
+        let ep_raw: *const () = core::hint::black_box(ep_fn as *const ());
+        let detour_raw: *const () = core::hint::black_box(detour_fn as *const ());
+
+        assert!(!ep_raw.is_null());
+        assert!(!detour_raw.is_null());
+        assert_ne!(ep_raw, detour_raw);
     }
 }

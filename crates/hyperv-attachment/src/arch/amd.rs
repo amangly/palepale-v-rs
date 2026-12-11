@@ -1,0 +1,860 @@
+//! AMD-V / SVM / NPT architecture backend.
+//!
+//! Reference sources:
+//! - `reference-hyper-reV/hyperv-attachment/src/arch/amd.hpp`
+//! - `reference-hyper-reV/hyperv-attachment/src/arch/amd.cpp`
+
+use crate::arch::amd_def::{
+    NpfExitInfo, SVM_EXIT_REASON_CPUID, SVM_EXIT_REASON_NPF, SVM_EXIT_REASON_PHYSICAL_NMI,
+    TlbControl, Vmcb,
+};
+use crate::arch::defs::{PagePerm, PhysAddr, SlatViolation};
+use crate::arch::exit_reason::ExitReason;
+use crate::arch::{ArchBackend, SlatEntry, SlatLargeEntry};
+use crate::sync::SyncCell;
+use core::mem::{align_of, size_of};
+use core::ptr::{addr_of, addr_of_mut};
+use ia32::cr::Cr3;
+use ia32::paging::{Pde2Mb64, Pde64, Pdpte1Gb64, Pdpte64, Pml4e64, Pte64};
+use shared::boot_info::BootInfo;
+use shared::guest_regs::GuestRegs;
+
+/// Total size of the executable VMCB-lookup gadget buffer (`amd.cpp:8`).
+pub const VMCB_GADGET_SIZE: usize = 27;
+
+/// Number of leading machine-code bytes copied verbatim from Hyper-V's VMEXIT handler (`amd.cpp:14`).
+pub const VMCB_GADGET_PREFIX_LEN: usize = 23;
+
+/// Offset inspected in Hyper-V's source snippet to determine if `rax` must be dereferenced (`amd.cpp:20`).
+pub const VMCB_GADGET_DEREF_CHECK_OFFSET: usize = 25;
+
+/// Minimum readable byte length required at `BootInfo::vmcb_gadget`.
+pub const VMCB_GADGET_SRC_LEN: usize = VMCB_GADGET_DEREF_CHECK_OFFSET + 1;
+
+/// Byte value at offset 25 indicating the gadget requires `mov rax, [rax]; ret`.
+pub const VMCB_GADGET_DEREF_MARKER: u8 = 0x08;
+
+/// Tail bytes emitted when `gadget[25] == 0x08`: `mov rax, [rax]; ret`.
+pub const VMCB_GADGET_DEREF_RET: [u8; 4] = [0x48, 0x8B, 0x00, 0xC3];
+
+/// Single-byte `ret` opcode emitted at offset 23 when `gadget[25] != 0x08`.
+pub const VMCB_GADGET_PLAIN_RET: u8 = 0xC3;
+
+/// Private executable-capable static wrapper holding the copied VMCB-lookup machine-code gadget
+/// (mirrors the file-private `vmcb_gadget` array in `amd.cpp:10`).
+///
+/// Write-once contract: populated once during [`Amd::init`] before any VMEXIT executes;
+/// thereafter its initialized executable bytes remain stable in the attachment's RWX
+/// identity-mapped heap with no concurrent or subsequent writes.
+#[repr(C)]
+struct VmcbGadgetBuf(SyncCell<[u8; VMCB_GADGET_SIZE]>);
+
+impl VmcbGadgetBuf {
+    /// Creates a zero-initialized gadget buffer suitable for `const` static storage.
+    const fn new() -> Self {
+        Self(SyncCell::new([0u8; VMCB_GADGET_SIZE]))
+    }
+
+    /// Returns the raw pointer to the underlying 27-byte array (module-private).
+    #[inline]
+    const fn get(&self) -> *mut [u8; VMCB_GADGET_SIZE] {
+        self.0.get()
+    }
+}
+
+const _: () = {
+    assert!(size_of::<VmcbGadgetBuf>() == VMCB_GADGET_SIZE);
+    assert!(align_of::<VmcbGadgetBuf>() == 1);
+};
+
+/// File-private AMD VMCB-lookup machine-code gadget populated once by [`Amd::init`] and
+/// executed read-only by [`Amd::vmcb`].
+static VMCB_GADGET: VmcbGadgetBuf = VmcbGadgetBuf::new();
+
+/// Zero-sized AMD-V / SVM / NPT backend implementing [`ArchBackend`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Amd;
+
+macro_rules! impl_amd_slat_entry {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl SlatEntry<Amd> for $ty {
+                #[inline]
+                fn is_present(self) -> bool {
+                    self.present()
+                }
+
+                #[inline]
+                fn perm(self) -> PagePerm {
+                    let mut perm = PagePerm::NONE;
+                    if self.present() {
+                        perm |= PagePerm::READ;
+                    }
+                    if self.write() {
+                        perm |= PagePerm::WRITE;
+                    }
+                    if !self.execute_disable() {
+                        perm |= PagePerm::EXECUTE;
+                    }
+                    perm
+                }
+
+                #[inline]
+                fn set_perm(&mut self, perm: PagePerm) {
+                    self.set_present((perm & PagePerm::READ) != PagePerm::NONE);
+                    self.set_write((perm & PagePerm::WRITE) != PagePerm::NONE);
+                    self.set_execute_disable((perm & PagePerm::EXECUTE) == PagePerm::NONE);
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_amd_slat_large {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl SlatLargeEntry<Amd> for $ty {
+                #[inline]
+                fn is_large(self) -> bool {
+                    self.large_page()
+                }
+            }
+        )+
+    };
+}
+
+impl_amd_slat_entry!(Pte64, Pde64, Pde2Mb64, Pdpte64, Pdpte1Gb64, Pml4e64,);
+
+impl_amd_slat_large!(Pde64, Pde2Mb64, Pdpte64, Pdpte1Gb64);
+
+impl Amd {
+    /// Returns `true` when bit 0 (`present`) is set on an AMD NPT entry.
+    #[inline]
+    pub fn slat_is_present<E: SlatEntry<Self>>(entry: E) -> bool {
+        E::is_present(entry)
+    }
+
+    /// Updates `present`, `write`, and inverted `execute_disable` bits on an AMD NPT entry.
+    #[inline]
+    pub fn slat_set_perm<E: SlatEntry<Self>>(entry: &mut E, perm: PagePerm) {
+        E::set_perm(entry, perm);
+    }
+
+    /// Decodes `present`, `write`, and `!execute_disable` into [`PagePerm`].
+    #[inline]
+    pub fn slat_perm<E: SlatEntry<Self>>(entry: E) -> PagePerm {
+        E::perm(entry)
+    }
+
+    /// Returns `true` when bit 7 (`large_page`) is set on an AMD NPT PDE/PDPTE.
+    #[inline]
+    pub fn slat_is_large<E: SlatLargeEntry<Self>>(entry: E) -> bool {
+        E::is_large(entry)
+    }
+
+    /// Initializes a 4 KiB NPT PTE at sub-index `idx` when splitting a 2 MiB NPT PDE.
+    ///
+    /// Translates `pat` from `Pde2Mb64` bit 12 to `Pte64` bit 7.
+    #[inline]
+    pub const fn slat_init_split_pte(pte: &mut Pte64, large: Pde2Mb64, idx: u64) {
+        let mut out = Pte64::new();
+        out.set_execute_disable(large.execute_disable());
+        out.set_present(large.present());
+        out.set_write(large.write());
+        out.set_supervisor(large.supervisor());
+        out.set_page_level_write_through(large.page_level_write_through());
+        out.set_page_level_cache_disable(large.page_level_cache_disable());
+        out.set_global(large.global());
+        out.set_pat(large.pat());
+        out.set_protection_key(large.protection_key());
+        out.set_accessed(large.accessed());
+        out.set_dirty(large.dirty());
+        out.set_page_frame_number((large.page_frame_number() << 9).wrapping_add(idx));
+        *pte = out;
+    }
+
+    /// Initializes a 2 MiB NPT PDE at sub-index `idx` when splitting a 1 GiB NPT PDPTE.
+    #[inline]
+    pub const fn slat_init_split_pde(pde: &mut Pde2Mb64, large: Pdpte1Gb64, idx: u64) {
+        let mut out = Pde2Mb64::new();
+        out.set_execute_disable(large.execute_disable());
+        out.set_present(large.present());
+        out.set_write(large.write());
+        out.set_supervisor(large.supervisor());
+        out.set_page_level_write_through(large.page_level_write_through());
+        out.set_page_level_cache_disable(large.page_level_cache_disable());
+        out.set_global(large.global());
+        out.set_pat(large.pat());
+        out.set_protection_key(large.protection_key());
+        out.set_accessed(large.accessed());
+        out.set_dirty(large.dirty());
+        out.set_page_frame_number((large.page_frame_number() << 9).wrapping_add(idx));
+        out.set_large_page(true);
+        *pde = out;
+    }
+
+    /// Rewrites `entry` as a non-leaf NPT PDE (`present | write | supervisor`) pointing to `child_pfn`.
+    #[inline]
+    pub const fn slat_set_table_pde(entry: &mut Pde64, child_pfn: u64) {
+        let mut tmp = Pde64::new();
+        tmp.set_present(true);
+        tmp.set_write(true);
+        tmp.set_supervisor(true);
+        tmp.set_page_frame_number(child_pfn);
+        *entry = tmp;
+    }
+
+    /// Rewrites `entry` as a non-leaf NPT PDPTE (`present | write | supervisor`) pointing to `child_pfn`.
+    #[inline]
+    pub const fn slat_set_table_pdpte(entry: &mut Pdpte64, child_pfn: u64) {
+        let mut tmp = Pdpte64::new();
+        tmp.set_present(true);
+        tmp.set_write(true);
+        tmp.set_supervisor(true);
+        tmp.set_page_frame_number(child_pfn);
+        *entry = tmp;
+    }
+
+    /// Initializes a 2 MiB NPT PDE when merging a contiguous 4 KiB NPT page table.
+    ///
+    /// Matches `amd.hpp`: `accessed` and `dirty` are cleared, and `pat` is translated from
+    /// `Pte64` bit 7 to `Pde2Mb64` bit 12.
+    #[inline]
+    pub const fn slat_init_merge_pde(large: &mut Pde2Mb64, pte: Pte64) {
+        let mut tmp = Pde2Mb64::new();
+        tmp.set_execute_disable(pte.execute_disable());
+        tmp.set_present(pte.present());
+        tmp.set_write(pte.write());
+        tmp.set_supervisor(pte.supervisor());
+        tmp.set_page_level_write_through(pte.page_level_write_through());
+        tmp.set_page_level_cache_disable(pte.page_level_cache_disable());
+        tmp.set_global(pte.global());
+        tmp.set_pat(pte.pat());
+        tmp.set_protection_key(pte.protection_key());
+        tmp.set_page_frame_number(pte.page_frame_number() >> 9);
+        tmp.set_large_page(true);
+        *large = tmp;
+    }
+
+    /// Pure builder for the 27-byte VMCB gadget buffer (`amd.cpp:12-33`).
+    #[inline]
+    pub const fn build_vmcb_gadget(src: &[u8; VMCB_GADGET_SRC_LEN]) -> [u8; VMCB_GADGET_SIZE] {
+        let mut buf = [0u8; VMCB_GADGET_SIZE];
+        let mut i = 0;
+        while i < VMCB_GADGET_PREFIX_LEN {
+            buf[i] = src[i];
+            i += 1;
+        }
+
+        if src[VMCB_GADGET_DEREF_CHECK_OFFSET] == VMCB_GADGET_DEREF_MARKER {
+            buf[23] = VMCB_GADGET_DEREF_RET[0];
+            buf[24] = VMCB_GADGET_DEREF_RET[1];
+            buf[25] = VMCB_GADGET_DEREF_RET[2];
+            buf[26] = VMCB_GADGET_DEREF_RET[3];
+        } else {
+            buf[23] = VMCB_GADGET_PLAIN_RET;
+        }
+
+        buf
+    }
+
+    /// Reads prefix bytes `0..23` and marker byte `[25]` from `gadget` and writes the
+    /// constructed 27-byte executable gadget into `dst`.
+    ///
+    /// # Safety
+    /// - `gadget` must be non-null and valid for reading bytes `0..23` and byte `25`
+    ///   (all within a single live allocation of at least [`VMCB_GADGET_SRC_LEN`] bytes)
+    ///   without data races.
+    /// - `dst` must be non-null, valid for writing [`VMCB_GADGET_SIZE`] (27) bytes, and
+    ///   exclusively accessible for the duration of the write (no concurrent reads, writes, or
+    ///   instruction fetches from `dst`).
+    #[inline]
+    pub unsafe fn write_vmcb_gadget(dst: *mut [u8; VMCB_GADGET_SIZE], gadget: *const u8) {
+        let mut src = [0u8; VMCB_GADGET_SRC_LEN];
+        // SAFETY: Caller guarantees `gadget` is valid for reading prefix `0..23` and byte `25`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(gadget, src.as_mut_ptr(), VMCB_GADGET_PREFIX_LEN);
+            src[VMCB_GADGET_DEREF_CHECK_OFFSET] = gadget.add(VMCB_GADGET_DEREF_CHECK_OFFSET).read();
+        }
+        let built = Self::build_vmcb_gadget(&src);
+        // SAFETY: Caller guarantees `dst` is exclusively writable for 27 bytes.
+        unsafe { dst.write_volatile(built) };
+    }
+
+    /// Pure decoder for AMD Nested Page Fault (`NPF`) exit info (`amd.hpp:159-173`).
+    #[inline]
+    pub const fn decode_slat_violation(gpa: PhysAddr, info: NpfExitInfo) -> SlatViolation {
+        let mut access_bits = PagePerm::NONE.0;
+        if info.present() {
+            access_bits |= PagePerm::READ.0;
+        }
+        if info.write_access() {
+            access_bits |= PagePerm::WRITE.0;
+        }
+        if info.execute_access() {
+            access_bits |= PagePerm::EXECUTE.0;
+        }
+
+        SlatViolation {
+            gpa,
+            access: PagePerm(access_bits),
+            caused_by_translation: info.present(),
+        }
+    }
+
+    /// Pure decoder for AMD SVM `vmexit_reason` (`amd.hpp:175-184`).
+    #[inline]
+    pub const fn decode_exit_reason(vmexit_reason: u64) -> ExitReason {
+        match vmexit_reason {
+            SVM_EXIT_REASON_CPUID => ExitReason::Cpuid,
+            SVM_EXIT_REASON_NPF => ExitReason::SlatViolation,
+            SVM_EXIT_REASON_PHYSICAL_NMI => ExitReason::Nmi,
+            _ => ExitReason::Unknown,
+        }
+    }
+
+    /// Reads guest GPRs from Hyper-V's `a2` slot and overlays `rax`/`rsp` from `vmcb`.
+    ///
+    /// # Safety
+    /// - `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    ///   `save_state.rax` and `save_state.rsp` fields are initialized and readable without data
+    ///   races (no concurrent writes and no conflicting live `&mut` references) for the duration
+    ///   of the call.
+    /// - `a2` must be non-null, 8-byte-aligned, and point to a live, initialized `*const GuestRegs`
+    ///   slot that is readable, race-free (no concurrent writes or conflicting live `&mut`
+    ///   references), and stable for the duration of the call.
+    /// - The inner `*const GuestRegs` must be non-null, 8-byte-aligned, live, initialized, and
+    ///   readable without data races (no concurrent writes or conflicting live `&mut` references)
+    ///   for the duration of the call.
+    #[inline]
+    pub unsafe fn guest_regs_from_vmcb(
+        vmcb: *const Vmcb,
+        a2: *const *const GuestRegs,
+    ) -> GuestRegs {
+        // SAFETY: Caller guarantees both pointer levels in `a2` are live, aligned, initialized, and race-free.
+        let inner = unsafe { a2.read_volatile() };
+        // SAFETY: Caller guarantees `*a2` points to a live, initialized, aligned, race-free `GuestRegs`.
+        let mut regs = unsafe { inner.read_volatile() };
+        // SAFETY: Caller guarantees `vmcb` points to a live, aligned `Vmcb` with initialized `save_state.rax`.
+        regs.rax = unsafe { addr_of!((*vmcb).save_state.rax).read_volatile() };
+        // SAFETY: Caller guarantees `vmcb` points to a live, aligned `Vmcb` with initialized `save_state.rsp`.
+        regs.rsp = unsafe { addr_of!((*vmcb).save_state.rsp).read_volatile() };
+        regs
+    }
+
+    /// Writes `regs` to Hyper-V's `a2` slot and updates `save_state.rax` and `save_state.rsp` in `vmcb`.
+    ///
+    /// # Safety
+    /// - `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    ///   `save_state.rax` and `save_state.rsp` fields are writable and exclusively accessible on
+    ///   the current vCPU (no concurrent reads or writes and no conflicting live Rust `&`/`&mut`
+    ///   references) for the duration of the call.
+    /// - `a2` must be non-null, 8-byte-aligned, and point to a live, initialized `*mut GuestRegs`
+    ///   slot that is readable, race-free (no concurrent writes or conflicting live `&mut`
+    ///   references), and stable for the duration of the call.
+    /// - The inner `*mut GuestRegs` must be non-null, 8-byte-aligned, live, writable, and
+    ///   exclusively accessible on the current vCPU (no concurrent reads or writes and no
+    ///   conflicting live Rust `&`/`&mut` references) for the duration of the call.
+    /// - `regs` must not alias or overlap (even on the same thread) with either the written inner
+    ///   `*mut GuestRegs` storage or `vmcb`'s written fields (`save_state.rax`, `save_state.rsp`).
+    #[inline]
+    pub unsafe fn set_guest_regs_in_vmcb(
+        vmcb: *mut Vmcb,
+        a2: *const *mut GuestRegs,
+        regs: &GuestRegs,
+    ) {
+        // SAFETY: Caller guarantees `a2` points to a live, initialized, aligned, race-free slot.
+        let inner = unsafe { a2.read_volatile() };
+        // SAFETY: Caller guarantees `*a2` is live, aligned, writable, exclusively accessible, and
+        // does not alias `regs`.
+        unsafe { inner.write_volatile(*regs) };
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, exclusively writable at `save_state.rax`,
+        // and does not alias `regs`.
+        unsafe { addr_of_mut!((*vmcb).save_state.rax).write_volatile(regs.rax) };
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, exclusively writable at `save_state.rsp`,
+        // and does not alias `regs`.
+        unsafe { addr_of_mut!((*vmcb).save_state.rsp).write_volatile(regs.rsp) };
+    }
+
+    /// Reads `save_state.rip` from `vmcb` via raw volatile access.
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `save_state.rip` field is initialized and readable without data races (no concurrent writes
+    /// and no conflicting live `&mut` references) for the duration of the call.
+    #[inline]
+    pub unsafe fn rip_from_vmcb(vmcb: *const Vmcb) -> u64 {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `save_state.rip`.
+        unsafe { addr_of!((*vmcb).save_state.rip).read_volatile() }
+    }
+
+    /// Writes `save_state.rip` in `vmcb` via raw volatile access.
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `save_state.rip` field is writable and exclusively accessible on the current vCPU (no
+    /// concurrent reads or writes and no conflicting live Rust `&`/`&mut` references) for the
+    /// duration of the call.
+    #[inline]
+    pub unsafe fn set_rip_in_vmcb(vmcb: *mut Vmcb, val: u64) {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and exclusively writable at `save_state.rip`.
+        unsafe { addr_of_mut!((*vmcb).save_state.rip).write_volatile(val) };
+    }
+
+    /// Copies `control.next_rip` to `save_state.rip` in `vmcb` via raw volatile accesses.
+    ///
+    /// # Safety
+    /// - `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation for the
+    ///   duration of the call.
+    /// - `control.next_rip` must be initialized and readable without data races (no concurrent
+    ///   writes and no conflicting live `&mut` references).
+    /// - `save_state.rip` must be writable and exclusively accessible on the current vCPU (no
+    ///   concurrent reads or writes and no conflicting live Rust `&`/`&mut` references).
+    #[inline]
+    pub unsafe fn advance_rip_in_vmcb(vmcb: *mut Vmcb) {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `control.next_rip`.
+        let next_rip = unsafe { addr_of!((*vmcb).control.next_rip).read_volatile() };
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and exclusively writable at `save_state.rip`.
+        unsafe { addr_of_mut!((*vmcb).save_state.rip).write_volatile(next_rip) };
+    }
+
+    /// Reads `save_state.cr3` from `vmcb` as a [`Cr3`].
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `save_state.cr3` field is initialized and readable without data races (no concurrent writes
+    /// and no conflicting live `&mut` references) for the duration of the call.
+    #[inline]
+    pub unsafe fn guest_cr3_from_vmcb(vmcb: *const Vmcb) -> Cr3 {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `save_state.cr3`.
+        Cr3::from_raw(unsafe { addr_of!((*vmcb).save_state.cr3).read_volatile() })
+    }
+
+    /// Reads `control.nested_cr3` from `vmcb`.
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `control.nested_cr3` field is initialized and readable without data races (no concurrent
+    /// writes and no conflicting live `&mut` references) for the duration of the call.
+    #[inline]
+    pub unsafe fn slat_cr3_from_vmcb(vmcb: *const Vmcb) -> Cr3 {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `control.nested_cr3`.
+        unsafe { addr_of!((*vmcb).control.nested_cr3).read_volatile() }
+    }
+
+    /// Writes `control.nested_cr3` and clears `control.clean.nested_paging` (bit 4) in `vmcb`.
+    ///
+    /// # Safety
+    /// - `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation for the
+    ///   duration of the call.
+    /// - `control.clean` must be initialized (this function performs a volatile read-modify-write
+    ///   of `control.clean`), and both `control.nested_cr3` and `control.clean` must be
+    ///   readable/writable and exclusively accessible on the current vCPU (no concurrent reads or
+    ///   writes and no conflicting live Rust `&`/`&mut` references).
+    /// - For hardware SVM execution, `cr3` must reference valid, live NPT tables.
+    #[inline]
+    pub unsafe fn set_slat_cr3_in_vmcb(vmcb: *mut Vmcb, cr3: Cr3) {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and exclusively writable at `control.nested_cr3`.
+        unsafe { addr_of_mut!((*vmcb).control.nested_cr3).write_volatile(cr3) };
+        // SAFETY: `vmcb` points to a live, aligned `Vmcb`, so projecting `control.clean` is in bounds.
+        let clean_ptr = unsafe { addr_of_mut!((*vmcb).control.clean) };
+        // SAFETY: Caller guarantees `control.clean` is initialized and exclusively accessible.
+        let mut clean = unsafe { clean_ptr.read_volatile() };
+        clean.set_nested_paging(false);
+        // SAFETY: Caller guarantees `control.clean` is exclusively writable.
+        unsafe { clean_ptr.write_volatile(clean) };
+    }
+
+    /// Sets `control.tlb_control = TlbControl::FLUSH_ENTIRE_TLB` in `vmcb`.
+    ///
+    /// Lock-free and allocation-free.
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `control.tlb_control` field is writable and exclusively accessible on the current vCPU (no
+    /// concurrent reads or writes and no conflicting live Rust `&`/`&mut` references) for the
+    /// duration of the call.
+    #[inline]
+    pub unsafe fn flush_slat_cache_in_vmcb(vmcb: *mut Vmcb) {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and exclusively writable at `control.tlb_control`.
+        unsafe {
+            addr_of_mut!((*vmcb).control.tlb_control).write_volatile(TlbControl::FLUSH_ENTIRE_TLB);
+        }
+    }
+
+    /// Reads `control.first_exit_info` and `control.second_exit_info` from `vmcb` and decodes NPF.
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `control.first_exit_info` and `control.second_exit_info` fields are initialized and
+    /// readable without data races (no concurrent writes and no conflicting live `&mut`
+    /// references) for the duration of the call.
+    #[inline]
+    pub unsafe fn slat_violation_from_vmcb(vmcb: *const Vmcb) -> SlatViolation {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `control.first_exit_info`.
+        let info =
+            NpfExitInfo(unsafe { addr_of!((*vmcb).control.first_exit_info).read_volatile() });
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `control.second_exit_info`.
+        let gpa = unsafe { addr_of!((*vmcb).control.second_exit_info).read_volatile() };
+        Self::decode_slat_violation(gpa, info)
+    }
+
+    /// Reads `control.vmexit_reason` from `vmcb` and classifies the normalized [`ExitReason`].
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `control.vmexit_reason` field is initialized and readable without data races (no concurrent
+    /// writes and no conflicting live `&mut` references) for the duration of the call.
+    #[inline]
+    pub unsafe fn exit_reason_from_vmcb(vmcb: *const Vmcb) -> ExitReason {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `control.vmexit_reason`.
+        let reason = unsafe { addr_of!((*vmcb).control.vmexit_reason).read_volatile() };
+        Self::decode_exit_reason(reason)
+    }
+
+    /// Copies and terminates Hyper-V's VMCB-lookup gadget from `bi.vmcb_gadget` into the
+    /// file-private `VMCB_GADGET` buffer.
+    ///
+    /// # Safety
+    /// - Write-once initialization: must be called at most once during single-threaded attachment
+    ///   initialization, strictly before any VMEXIT or concurrent access invokes [`Self::vmcb`]
+    ///   (no concurrent reads, executions, or writes to `VMCB_GADGET`).
+    /// - `bi.vmcb_gadget` must be non-null and valid for reading bytes `0..23` and byte `25`
+    ///   within a single live allocation of at least [`VMCB_GADGET_SRC_LEN`] (26) bytes, with no
+    ///   concurrent writes racing with the copy.
+    /// - For subsequent [`Self::vmcb`] calls to be sound, those bytes must encode Hyper-V's valid
+    ///   x86-64 Win64-ABI VMCB-lookup instruction sequence.
+    #[inline]
+    pub unsafe fn init(bi: &BootInfo) {
+        // SAFETY: Caller guarantees write-once single-threaded init and readable source bytes at
+        // `bi.vmcb_gadget`.
+        unsafe { Self::write_vmcb_gadget(VMCB_GADGET.get(), bi.vmcb_gadget.cast_const()) };
+    }
+
+    /// Invokes the copied machine-code gadget in the file-private `VMCB_GADGET` buffer to locate
+    /// the current vCPU's [`Vmcb`].
+    ///
+    /// # Safety
+    /// - [`Self::init`] must have completed once (happens-before this call), leaving `VMCB_GADGET`
+    ///   with stable, initialized, executable Win64-ABI machine-code bytes and no concurrent or
+    ///   subsequent writes racing with execution.
+    /// - `VMCB_GADGET` must reside in executable memory (the attachment's RWX identity-mapped
+    ///   heap) with instruction-cache coherency established after initialization.
+    /// - Caller must execute on x86-64 hardware (unavailable under Miri) in AMD SVM host VMEXIT
+    ///   context where Hyper-V's `GS`/register state expected by the gadget holds and the gadget
+    ///   returns a valid pointer to the current vCPU's live [`Vmcb`].
+    #[inline]
+    pub unsafe fn vmcb() -> *mut Vmcb {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            type VmcbGadgetFn = unsafe extern "win64" fn() -> *mut Vmcb;
+            let fn_ptr = VMCB_GADGET.get().cast::<()>().cast_const();
+            // SAFETY: Caller guarantees `VMCB_GADGET` holds stable, initialized, executable Win64
+            // code with no concurrent writes.
+            let gadget: VmcbGadgetFn = unsafe { core::mem::transmute(fn_ptr) };
+            // SAFETY: Caller guarantees SVM host VMEXIT context matching the gadget's ABI.
+            unsafe { gadget() }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        {
+            unreachable!("Amd::vmcb executes machine-code gadget and is unavailable under Miri")
+        }
+    }
+
+    /// Reads the current vCPU's guest register snapshot (`a2` -> `**GuestRegs` + VMCB `rax`/`rsp`).
+    ///
+    /// # Safety
+    /// - Uphold [`Self::vmcb`] preconditions.
+    /// - `a2` must hold the host virtual address of a non-null, 8-byte-aligned, live, initialized,
+    ///   readable `*const GuestRegs` slot (Hyper-V's `GuestRegs**`) that remains race-free (no
+    ///   concurrent writes or conflicting live `&mut` references) and stable for the duration of
+    ///   the call.
+    /// - The inner `*const GuestRegs` must be non-null, 8-byte-aligned, live, initialized, and
+    ///   readable without data races (no concurrent writes or conflicting live `&mut` references)
+    ///   for the duration of the call.
+    #[inline]
+    pub unsafe fn guest_regs(_a1: u64, a2: u64) -> GuestRegs {
+        let outer: *const *const GuestRegs = core::ptr::with_exposed_provenance(a2 as usize);
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: Caller guarantees `vmcb` and both pointer levels of `a2` are live, initialized, and race-free.
+        unsafe { Self::guest_regs_from_vmcb(vmcb.cast_const(), outer) }
+    }
+
+    /// Writes `regs` back to Hyper-V's saved guest register slot (`a2`) and VMCB `rax`/`rsp`.
+    ///
+    /// # Safety
+    /// - Uphold [`Self::vmcb`] preconditions.
+    /// - `a2` must hold the host virtual address of a non-null, 8-byte-aligned, live, initialized,
+    ///   readable `*mut GuestRegs` slot (Hyper-V's `GuestRegs**`) that remains race-free (no
+    ///   concurrent writes or conflicting live `&mut` references) and stable for the duration of
+    ///   the call.
+    /// - The inner `*mut GuestRegs` must be non-null, 8-byte-aligned, live, writable, and
+    ///   exclusively accessible on the current vCPU (no concurrent reads or writes and no
+    ///   conflicting live Rust `&`/`&mut` references) for the duration of the call.
+    /// - `regs` must not alias or overlap (even on the same thread) with either the written inner
+    ///   `*mut GuestRegs` storage or the current vCPU's `Vmcb` / written `Vmcb` fields
+    ///   (`save_state.rax`, `save_state.rsp`).
+    #[inline]
+    pub unsafe fn set_guest_regs(_a1: u64, a2: u64, regs: &GuestRegs) {
+        let outer: *const *mut GuestRegs = core::ptr::with_exposed_provenance(a2 as usize);
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: Caller guarantees `vmcb` and `a2` are live, exclusively writable on this vCPU,
+        // and do not alias `regs`.
+        unsafe { Self::set_guest_regs_in_vmcb(vmcb, outer, regs) };
+    }
+
+    /// Reads `save_state.cr3` from the current vCPU's VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn guest_cr3() -> Cr3 {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live VMCB.
+        unsafe { Self::guest_cr3_from_vmcb(vmcb.cast_const()) }
+    }
+
+    /// Reads `save_state.rip` from the current vCPU's VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn rip() -> u64 {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live VMCB.
+        unsafe { Self::rip_from_vmcb(vmcb.cast_const()) }
+    }
+
+    /// Writes `save_state.rip` in the current vCPU's VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn set_rip(val: u64) {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
+        unsafe { Self::set_rip_in_vmcb(vmcb, val) };
+    }
+
+    /// Advances `save_state.rip` to `control.next_rip` in the current vCPU's VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions on a VMEXIT with valid `control.next_rip`.
+    #[inline]
+    pub unsafe fn advance_rip() {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
+        unsafe { Self::advance_rip_in_vmcb(vmcb) };
+    }
+
+    /// Reads `control.nested_cr3` from the current vCPU's VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn slat_cr3() -> Cr3 {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live VMCB.
+        unsafe { Self::slat_cr3_from_vmcb(vmcb.cast_const()) }
+    }
+
+    /// Writes `control.nested_cr3` and clears `control.clean.nested_paging` in the current VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions; `cr3` must point to valid NPT tables.
+    #[inline]
+    pub unsafe fn set_slat_cr3(cr3: Cr3) {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and valid NPT `cr3`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
+        unsafe { Self::set_slat_cr3_in_vmcb(vmcb, cr3) };
+    }
+
+    /// Requests a full TLB flush in the current vCPU's VMCB (`tlb_control = FLUSH_ENTIRE_TLB`).
+    ///
+    /// Lock-free and allocation-free; safe to call from NMI context when preconditions hold.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn flush_slat_cache() {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
+        unsafe { Self::flush_slat_cache_in_vmcb(vmcb) };
+    }
+
+    /// Reads and decodes the current Nested Page Fault from `first_exit_info`/`second_exit_info`.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions on an NPF VMEXIT.
+    #[inline]
+    pub unsafe fn slat_violation() -> SlatViolation {
+        // SAFETY: Caller guarantees SVM host VMEXIT context on an NPF VMEXIT.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live VMCB.
+        unsafe { Self::slat_violation_from_vmcb(vmcb.cast_const()) }
+    }
+
+    /// Reads `control.vmexit_reason` from the current vCPU's VMCB and normalizes it.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions on an active VMEXIT.
+    #[inline]
+    pub unsafe fn exit_reason() -> ExitReason {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live VMCB.
+        unsafe { Self::exit_reason_from_vmcb(vmcb.cast_const()) }
+    }
+}
+
+impl ArchBackend for Amd {
+    type SlatPte = Pte64;
+    type SlatPde = Pde64;
+    type SlatPde2Mb = Pde2Mb64;
+    type SlatPdpte = Pdpte64;
+    type SlatPdpte1Gb = Pdpte1Gb64;
+    type SlatPml4e = Pml4e64;
+
+    #[inline]
+    unsafe fn init(bi: &BootInfo) {
+        // SAFETY: Preconditions match `ArchBackend::init`.
+        unsafe { Amd::init(bi) };
+    }
+
+    #[inline]
+    unsafe fn guest_regs(a1: u64, a2: u64) -> GuestRegs {
+        // SAFETY: Preconditions match `ArchBackend::guest_regs`.
+        unsafe { Amd::guest_regs(a1, a2) }
+    }
+
+    #[inline]
+    unsafe fn set_guest_regs(a1: u64, a2: u64, regs: &GuestRegs) {
+        // SAFETY: Preconditions match `ArchBackend::set_guest_regs`.
+        unsafe { Amd::set_guest_regs(a1, a2, regs) };
+    }
+
+    #[inline]
+    unsafe fn guest_cr3() -> Cr3 {
+        // SAFETY: Preconditions match `ArchBackend::guest_cr3`.
+        unsafe { Amd::guest_cr3() }
+    }
+
+    #[inline]
+    unsafe fn rip() -> u64 {
+        // SAFETY: Preconditions match `ArchBackend::rip`.
+        unsafe { Amd::rip() }
+    }
+
+    #[inline]
+    unsafe fn set_rip(val: u64) {
+        // SAFETY: Preconditions match `ArchBackend::set_rip`.
+        unsafe { Amd::set_rip(val) };
+    }
+
+    #[inline]
+    unsafe fn advance_rip() {
+        // SAFETY: Preconditions match `ArchBackend::advance_rip`.
+        unsafe { Amd::advance_rip() };
+    }
+
+    #[inline]
+    unsafe fn exit_reason() -> ExitReason {
+        // SAFETY: Preconditions match `ArchBackend::exit_reason`.
+        unsafe { Amd::exit_reason() }
+    }
+
+    #[inline]
+    fn slat_init_split_pte(pte: &mut Self::SlatPte, large: Self::SlatPde2Mb, idx: u64) {
+        Amd::slat_init_split_pte(pte, large, idx);
+    }
+
+    #[inline]
+    fn slat_init_split_pde(pde: &mut Self::SlatPde2Mb, large: Self::SlatPdpte1Gb, idx: u64) {
+        Amd::slat_init_split_pde(pde, large, idx);
+    }
+
+    #[inline]
+    fn slat_set_table_pde(entry: &mut Self::SlatPde, child_pfn: u64) {
+        Amd::slat_set_table_pde(entry, child_pfn);
+    }
+
+    #[inline]
+    fn slat_set_table_pdpte(entry: &mut Self::SlatPdpte, child_pfn: u64) {
+        Amd::slat_set_table_pdpte(entry, child_pfn);
+    }
+
+    #[inline]
+    fn slat_init_merge_pde(large: &mut Self::SlatPde2Mb, pte: Self::SlatPte) {
+        Amd::slat_init_merge_pde(large, pte);
+    }
+
+    #[inline]
+    unsafe fn slat_cr3() -> Cr3 {
+        // SAFETY: Preconditions match `ArchBackend::slat_cr3`.
+        unsafe { Amd::slat_cr3() }
+    }
+
+    #[inline]
+    unsafe fn set_slat_cr3(cr3: Cr3) {
+        // SAFETY: Preconditions match `ArchBackend::set_slat_cr3`.
+        unsafe { Amd::set_slat_cr3(cr3) };
+    }
+
+    #[inline]
+    unsafe fn flush_slat_cache() {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_cache`.
+        unsafe { Amd::flush_slat_cache() };
+    }
+
+    #[inline]
+    unsafe fn slat_violation() -> SlatViolation {
+        // SAFETY: Preconditions match `ArchBackend::slat_violation`.
+        unsafe { Amd::slat_violation() }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    pub(in crate::arch) const fn gadget_buf_size() -> usize {
+        size_of::<VmcbGadgetBuf>()
+    }
+
+    pub(in crate::arch) const fn gadget_buf_align() -> usize {
+        align_of::<VmcbGadgetBuf>()
+    }
+
+    pub(in crate::arch) fn gadget_ptr_is_non_null() -> bool {
+        !VMCB_GADGET.get().cast::<u8>().cast_const().is_null()
+    }
+
+    /// Reads a snapshot of the file-private `VMCB_GADGET` buffer during serialized host tests.
+    ///
+    /// # Safety
+    /// Caller must serialize access to `VMCB_GADGET` so no concurrent `Amd::init`, `Amd::vmcb`,
+    /// or [`reset_gadget`] executes during this read.
+    pub(in crate::arch) unsafe fn read_gadget() -> [u8; VMCB_GADGET_SIZE] {
+        // SAFETY: Caller guarantees serialized access with no concurrent writes.
+        unsafe { VMCB_GADGET.get().cast_const().read_volatile() }
+    }
+
+    /// Zeroes the file-private `VMCB_GADGET` buffer during serialized host tests.
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive serialized access to `VMCB_GADGET` with no concurrent
+    /// `Amd::init`, `Amd::vmcb`, [`read_gadget`], or other [`reset_gadget`] calls.
+    pub(in crate::arch) unsafe fn reset_gadget() {
+        // SAFETY: Caller guarantees exclusive serialized access to `VMCB_GADGET`.
+        unsafe { VMCB_GADGET.get().write_volatile([0u8; VMCB_GADGET_SIZE]) };
+    }
+}

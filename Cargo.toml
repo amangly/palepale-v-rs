@@ -19,6 +19,7 @@ default-members = [
     "crates/pe",
     "crates/usermode",
 ]
+exclude = ["secure-chain"]
 
 [workspace.package]
 version = "0.1.0"

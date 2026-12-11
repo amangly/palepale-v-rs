@@ -40,7 +40,7 @@ Every unit of work (1 crate slice, 1–5 tightly related files, or 1 compiler/te
         YES -> Fresh isolated Re-Review of the fix diff (plus Coordinator sign-off
                on any contested dismissal) until 0 open CRITICAL/HIGH findings.
         NO  -> Coordinator updates `docs/FILE_MAP.tsv` (`reviewed` / `tested`)
-               and commits explicit file paths.
+               and commits explicit file paths only when the user requests a commit.
 ```
 
 ### Why Context Isolation Matters
@@ -51,24 +51,26 @@ If a reviewer reads the implementer's chain-of-thought ("I did X because Y seems
 ## 2. Worktree, Parallelism & Ledger Protocol
 
 1. **Non-overlapping ownership per parallel wave:**
-   - During Phase A, parallel subagents must own **strictly disjoint directories/crates** (e.g., Wave A1 runs `shared`, `ia32`, `apic`, `pe` in parallel — zero file overlap).
-   - If multiple subagents edit the same crate concurrently, isolate them using `delegate_task(..., isolation: "worktree")` and merge sequentially.
+   - During Phase A, parallel subagents must own **strictly disjoint write scopes**: separate crates/directories, or explicitly enumerated files recorded on the shared task board. The lead is orchestration-only: publish dependency interfaces, assign implementation/fixes to subagents, schedule isolated reviews and integration checks, and maintain documentation/ledger. Shared module roots/manifests have one explicitly assigned implementation owner; reserve their integration edit until related writers freeze. A worker failure leaves its source task queued rather than transferring implementation to the lead.
+   - If the available delegation tool supports worktree isolation, overlapping writers must use separate worktrees and merge sequentially. Otherwise serialize overlapping scopes; default shared-directory delegation is not isolation. Format only owned files during implementation and serialize crate-wide formatting/builds after every required writer has frozen its source.
 2. **Exclusive Coordinator ownership of `docs/FILE_MAP.tsv`:**
    - Parallel Implementers and Fixers MUST NOT edit `docs/FILE_MAP.tsv` (preventing concurrent write collisions).
    - The Coordinator updates `docs/FILE_MAP.tsv` sequentially as units transition: `pending` -> `ported` -> `reviewed` -> `tested`.
    - A file transitions to `reviewed` ONLY after both Reviewer A and Reviewer B inspect its diff and the Convergence Gate passes.
 3. **Git rules (strictly enforced):**
-   - Commit per completed unit of work using explicit paths: `git add crates/shared/src/hypercall.rs docs/FILE_MAP.tsv && git commit -m "port(shared): hypercall ABI"`.
+   - Only when the user requests a commit, commit completed units using explicit paths, for example: `git add crates/shared/src/hypercall.rs docs/FILE_MAP.tsv && git commit -m "port(shared): hypercall ABI"`.
    - NEVER use `git stash`, `git reset --hard`, `git checkout -- .`, or `git add -A`.
 4. **Batching builds & tests:**
    - Phase A: translate files first without running full workspace builds after every single file; run crate-level `cargo check` once a crate slice is complete.
    - Phase C/D/F: run `cargo check` / `cargo test` **once** per batch, capture and group diagnostics by crate/file, then dispatch parallel fix loops per crate.
+   - Capture native output with an explicit UTF-8 encoding and preserve each exit status. Windows PowerShell `>` / `*>` may emit UTF-16; if an inspection tool reports a binary log, retain that raw artifact and transcode a separate UTF-8 copy. Do not repeat a completed run merely to change transcript encoding, and never count build/harness errors as test sensitivity.
+   - Source-only approval and executed verification are separate evidence. Before marking a slice `tested`, run its documented default command without temporary `RUSTFLAGS`; verify delivered resource semantics for build fixes. Keep dependency/interpreter failures and warnings visible, and document any full-suite alternate Miri model rather than excluding tests.
 
 ---
 
 ## 3. Standard Prompt Templates
 
-All subagents should be delegated on `antigravity_fe745ce7/gemini-4-neon` (unless overridden by the user).
+All subagents use `gemini-4-neon` (unless overridden by the user), through the session-advertised provider route: `antigravity_fe745ce7` or its `antigravity` alias. Use the available delegation tool and record the actual route; do not retry an unadvertised provider identifier. If child backends lack shared-task tools, the Coordinator records returned review/fix outcomes on the board.
 
 ### 3.1 Implementer Prompt Template
 ```text

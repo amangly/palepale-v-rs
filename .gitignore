@@ -1,5 +1,11 @@
-/target
+# Rust build output (root and every nested workspace/crate)
+target/
+**/target/
 **/*.rs.bk
+# compiled model/firmware/binary blobs (kept out of source history)
+*.bin
+*.rlib
+*.rmeta
 *.pdb
 *.efi
 *.dll

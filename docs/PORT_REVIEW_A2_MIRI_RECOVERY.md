@@ -1,0 +1,58 @@
+# A2 bounded Miri recovery — preparation review and correction
+
+## Status
+
+Original preparation 165 is **NOT ADMITTED; never executed**. Fresh isolated reviewers 175/176 (`antigravity/gemini-4-neon`, high) audited its complete runner/inventory/helper, rules and immutable baseline authorities without implementation history or each other's reports. All four before/after input pins matched. No source/test outcomes were produced by this review.
+
+| Original artifact | Raw bytes | SHA-256 |
+|---|---:|---|
+| [Runner](<../target/a2-miri-bounded-t165/run_t165.py>) | 121775 | `9cdc87e8795f23b0513d4773d9e7f10cd741b85598c31028d9e3f39e19354368` |
+| [Inventory](<../target/a2-miri-bounded-t165/expected-inventories.json>) | 120351 | `6cb7b2d0efa632d520e515247bbd77054a115629e57d81183bb95728d6dbe7bb` |
+| [Environment helper](<../target/a2-miri-bounded-t165/_capture_vs_env.cmd>) | 171 | `5ccae615fc2d07bc2f5dbe48c6d524c332a8639b6c3c2a3a837f01b62a83e8b4` |
+| [Preparation plan](<../target/a2-miri-bounded-t165/RECOVERY_PLAN.md>) | 11335 | `0b5238e03c8b4455f34fa2eac0fd571bea604e54419d0c84688f817eaa4f234b` |
+
+## Classified static results
+
+- **175: 3 critical / 4 high / 3 medium / 1 low.** False-PASS windows arise from removing markers and persisting success before required post-input checkpoints, followed by vacuous finalization of only existing records. Other principal findings: absent interprocess admission ownership, shared temporary paths and creation races, signal gaps around launch/cleanup, incomplete phase markers, failure-persistence ordering, missing process/environment authority, unsettled log claims, corrupt-schema handling, budget overrun and closure collision/config omissions.
+- **176: 0 critical / 4 high / 4 medium / 5 low.** Independent corroboration of missing post-checkpoint and concurrency gates; additional parser acceptance of contradictory headers/outcomes, ignored unknown failure names or measured tests, per-invocation compiler/runtime environment drift and Windows key aliases, auxiliary cleanup/partial-output loss, list footer/benchmark validation, diagnostic provenance, inventory/schema validation and status reporting gaps.
+- These are static scenarios, not observed crashes, false passes or executed mutations. A theoretical 290-second subprocess budget does not establish a sub-300-second invocation including cleanup, hashing and persistence.
+
+Both audits independently confirmed the retained baseline inventory: 40 wired sources, 203 source test items, 202 native / 200 Miri names, 13 unchanged filter prefixes, nine disjoint batches totaling 137 selected / 63 excluded. Intel's selected inventory is historically observed; AMD remains inferred until an actual new AMD listing. T54's 36, T104 AMD's 103 and hide's nine required names remain mandatory subsets. Historical count contexts must not be conflated.
+
+## Scoped correction 183 — preparation only
+
+Worker `a2-miri-fix183` on the same Gemini-high route owns a **new** `target/a2-miri-bounded-fix-t183/` work area. It must preserve all original 165 and interrupted 158 artifacts, fix the concrete defects and author bounded negative controls over the actual same code. No Cargo, Miri, runner import/execution or selftest execution is granted. Source porting and unrelated reviews continue independently.
+
+Admission requires an exclusive owner, durable whole-phase intent, exact nonempty required command/checkpoint coverage, actual process/environment/anchor evidence, strict transcript and schema validation, partial-output preservation and shared deadline headroom. Relevant Windows environment keys are compared case-insensitively. Old and current Cargo configuration and all admitted dependencies/rules/runner inputs belong in closure. Uncertain cleanup, missing observations and external blocking remain limitations, never hardcoded proof. Two fresh isolated reviews precede an exact execution grant and final complete freeze; documentation is not frozen yet.
+
+## Quota interruption and explicit retry
+
+The first task-183 worker ended on provider quota without a completed correction or handoff. Exactly three partial files were found: [runner](<../target/a2-miri-bounded-fix-t183/run_t183.py>) (121775 bytes, `9cdc87e8795f23b0513d4773d9e7f10cd741b85598c31028d9e3f39e19354368`) was byte-identical to 165 at the checkpoint; [inventory](<../target/a2-miri-bounded-fix-t183/expected-inventories.json>) is 120492 bytes, `8310a7d411b3eae93d51a006f49520b19ba71cedeca954614a32e5a718c79e59`; [environment helper](<../target/a2-miri-bounded-fix-t183/_capture_vs_env.cmd>) is 177 bytes, `f453a31a3a435f3d99de3f96cecca7022444476288addf223dd9020df87782bf`. Coordinator raw copies and source pre/post checks are retained in the [partial-work checkpoint](<../target/coordinator-quota-checkpoint-20261208-2027/snapshot.json>). The three corresponding original 165 hashes still match. File existence is not a repaired verifier.
+
+On the user's explicit continuation, `a2-miri-fix183b` resumes the same bounded write scope on the configured Gemini-high route. It preserves these partial bytes before editing and returns a real fix diff. Two fresh reviews and an execution grant remain outstanding; no runner or negative control has been run by the coordinator.
+
+## Second interruption and bounded lifecycle first pass
+
+The 183b worker ended without a closing handoff; its cause is **unknown**, not automatically another quota event. The [second coordinator checkpoint](<../target/coordinator-interruption-t183b-01/snapshot.json>) at `2026-12-08T20:51:26.7037567+08:00` preserves all three exact partial files and matching source pre/post/copy checks. The runner was still 121775 bytes, identical to 165 (`9cdc87e8795f23b0513d4773d9e7f10cd741b85598c31028d9e3f39e19354368`); the inventory had changed to 120834 bytes, `c67e51c77d79b5ff132cbf8f8718fa43d920dc2bb6eacb91a5a522c821caf186`; the 177-byte helper stayed `f453a31a3a435f3d99de3f96cecca7022444476288addf223dd9020df87782bf`. No completed repair follows from those partial bytes.
+
+Fresh worker `a2-miri-lifecycle183c` is assigned a smaller first pass in the same write scope: preserve the current bytes, implement exclusive admission and durable whole-phase intent, correct command/cleanup/post-checkpoint commit ordering, retain spawn/interruption failures, and apply a genuinely sub-300-second invocation budget including cleanup and reporting. It must save incremental changes and return a stable before/after/diff handoff. Schema, transcript grammar, environment/tool/anchor authority and final PASS coverage remain explicitly unadmitted later work; this pass must not enable a production run or claim overall task 183 complete. Pure AST parsing is allowed, but imports, control execution, Cargo and Miri are not. The lead does not take over implementation.
+
+## Delivered lifecycle pass 01 — partial, not admitted
+
+Worker 183c returned a stable first-pass handoff. The [runner](<../target/a2-miri-bounded-fix-t183/run_t183.py>) is **193711 bytes**, SHA-256 `305cfa89ca3cc0554adcd84f9bcf252676b6f95b11d917032c5b617ffa001e32`; [raw before](<../target/a2-miri-bounded-fix-t183/lifecycle-pass-01/before/run_t183.py>) preserves the 121775-byte baseline. The [diff](<../target/a2-miri-bounded-fix-t183/lifecycle-pass-01/run_t183.py.diff>) is **216357 bytes**, `2f647205fcbe712cfa7c34976930ba728f283c56f74f876ee627ee41228110b5`; [authored controls](<../target/a2-miri-bounded-fix-t183/lifecycle-pass-01/offline_lifecycle_controls.py>) are **16048 bytes**, `f3876f1f18cba0590be61eeaa799acb94c977ac62eec53378c7ebc5a156b1f03`. Coordinator hashes match. Inventory and environment helper retain the previous 120834/177-byte identities above.
+
+The authored delta adds exclusive ownership, unique atomic writes, whole-phase intent and post-checkpoint commit ordering, deferred signals, spawn/PID-persistence failures, bounded cleanup/reap and a 285-second invocation budget. `_PRODUCTION_RUN_ADMITTED = False` remains explicit at mutating subcommand boundaries with no CLI bypass. Controls are authored, **not executed**. Reported AST parsing/literal comparisons are static checks, not proof of branch execution, process cleanup or complete name resolution.
+
+Overall task 183 remains incomplete. Completed fresh first-pass reviews report **226: 2C/4H/4M/4L; 227: 4C/4H/2M/0L**. Reviewer 226 independently verified six raw identities and read complete current runner/controls plus selected baseline/diff portions; 227 read the complete current/before/diff/controls but explicitly treats raw hashes as prompt-only. Neither executed Python imports, controls, runner phases or builds. Both confirm production admission remains false with no CLI bypass.
+
+Accepted lifecycle corrections include explicit binary raw descriptors on Windows; sticky late/deferred signals across commit and owned-child cleanup; durable-intent/lock failure propagation; publication after all commitments; retention of cleanup uncertainty before subsequent failing I/O; one monotonic budget with no positive waits after exhaustion; no taskkill on an already-reaped PID; taskkill 128 and pipe-reader errors retained as uncertainty; atomic no-clobber publication and one immutable log snapshot; and precise first-failure/status classification. The Windows raw-write finding cites [Python 3.12 os.open](https://docs.python.org/3.12/library/os.html#os.open) and selected-runtime semantics, not an executed corruption probe. The existing control suite omits main/finally and major failure paths, lacks fixture-wide launcher/ancestry isolation and contains an ineffective reap mock; it is not admitted for execution.
+
+Task 236 was assigned a bounded runner-only lifecycle pass 02, preserving pass 01 and its controls, but ended on configured-provider individual quota without a handoff. Its only new file is the [pass-02 raw before](<../target/a2-miri-bounded-fix-t183/lifecycle-pass-02/run_t183.before.py>), byte-identical to the 193711-byte pass-01 runner (`305cfa89ca3cc0554adcd84f9bcf252676b6f95b11d917032c5b617ffa001e32`). The live runner is unchanged. The coordinator's [interruption checkpoint](<../target/coordinator-quota-checkpoint-236-01/snapshot.json>) is 6458 bytes, SHA-256 `751b14a6e235b285a4014765d3fc7386c7f2d964b2db2ce3dd5ab0aff6b4c30b`, preserving four exact raw copies with source pre/post and copy checks plus ten other observed pins. This is not a runner post-snapshot, repaired lifecycle or execution grant.
+
+The same bounded repair remains queued on the configured model. A separate hermetic-controls task follows stable helper interfaces, then fresh isolated review. Pure AST parsing remains the only Python check granted; no imports, production or control run is admitted. Source translation remains independent of verifier tooling, and no automatic retry is scheduled.
+
+Four later finite areas remain unfinished and were excluded from the first-pass verdicts: inventory/schema/primary-baseline reconciliation; strict transcript/diagnostic grammar; actual environment plus legacy Cargo configuration comparison; and tool-anchor/complete final-checkpoint enumeration. The partial inventory inherited from 183b remains unreviewed. No original failure is overwritten.
+
+## Unchanged historical boundary
+
+[Interrupted attempt 158](<../target/a2-runtime-slat-integration-20261208-174800-t158/state.json>) remains authoritative only for its recorded portion: native 202/202 on both features; Intel default Miri 108 passed, one unfinished and 28 selected tests unstarted; AMD Miri/finalization not reached. Missing exit and post-snapshot evidence is not supplied by later matching hashes or process absence. No A2 ledger promotion follows from preparation or static review.
