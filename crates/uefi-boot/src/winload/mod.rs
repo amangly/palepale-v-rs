@@ -223,19 +223,42 @@ unsafe fn find_load_pe_img_target(img: *mut u8) -> Option<*mut u8> {
 
     // Strictly scope the shared `&[u8]` and `ImageRef` inside this block so
     // all shared references end BEFORE any mutable hook write through `img`.
-    let target_off = {
+    let (target_off, sig_bytes, sig_len) = {
         // SAFETY: `probe_mapped_pe_image_size` verified `img` is non-null,
         // `size_of_image <= isize::MAX`, and `img + size_of_image` does not
         // wrap; caller guarantees `[img, img + size_of_image)` is live,
         // initialized, readable, and free of concurrent writes during scan.
         let image_bytes = unsafe { slice::from_raw_parts(img.cast_const(), size_of_image) };
         let image = ImageRef::from_bytes(image_bytes)?;
-        sig::LOAD_PE_IMG.find(&image)?
+        let off = sig::LOAD_PE_IMG.find(&image)?;
+        let target_end = off.checked_add(hook::STUB_SIZE)?;
+        if target_end > size_of_image {
+            return None;
+        }
+        let avail = (image_bytes.len() - off).min(16);
+        let mut preview = [0u8; 16];
+        preview[..avail].copy_from_slice(&image_bytes[off..off + avail]);
+        (off, preview, avail)
     };
 
-    let target_end = target_off.checked_add(hook::STUB_SIZE)?;
-    if target_end > size_of_image {
-        return None;
+    crate::uefi_log!("ib-payload: winload sig offset = 0x{target_off:x}");
+    let mut hex_buf = [0u8; 48];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while idx < sig_len {
+        if idx > 0 {
+            hex_buf[pos] = b' ';
+            pos += 1;
+        }
+        let b = sig_bytes[idx];
+        hex_buf[pos] = HEX[(b >> 4) as usize];
+        hex_buf[pos + 1] = HEX[(b & 0x0f) as usize];
+        pos += 2;
+        idx += 1;
+    }
+    if let Ok(hex_str) = core::str::from_utf8(&hex_buf[..pos]) {
+        crate::uefi_log!("ib-payload: winload sig bytes = {hex_str}");
     }
 
     // SAFETY: `target_off < target_end <= size_of_image` inside the live
@@ -347,6 +370,14 @@ unsafe extern "efiapi" fn load_pe_image_detour(
     a14: u64,
     a15: u64,
 ) -> u64 {
+    #[cfg(target_os = "uefi")]
+    // SAFETY: Executing inside `winload.efi` at CPL 0 where winload's page
+    // tables are active and UEFI `ConOut` is unmapped; write directly to COM1
+    // without invoking Boot Services.
+    unsafe {
+        crate::hvloader::com1_write_bytes(b"ib-payload: hvloader detour entered\r\n");
+    }
+
     // SAFETY: Single-core BSP execution during UEFI Boot Services.
     let Some(hk) = (unsafe { ptr::read(LOAD_PE_IMAGE_HK.get()) }) else {
         return 0;
@@ -374,10 +405,12 @@ unsafe extern "efiapi" fn load_pe_image_detour(
         a15,
     };
 
+    let mut rearmed = false;
+
     // SAFETY: `hk` was installed by `place_hooks` on a valid `LoadPeImgFn`
     // entry point; single-core BSP execution guarantees no concurrent hook
     // mutations; `args` carry the live Boot Library parameters.
-    unsafe {
+    let ret_val = unsafe {
         load_pe_image_detour_with(
             args,
             || {
@@ -386,10 +419,48 @@ unsafe extern "efiapi" fn load_pe_image_detour(
                 hk.disable();
             },
             |a| {
+                #[cfg(target_os = "uefi")]
+                {
+                    let mut name_buf = [0u8; 64];
+                    let mut name_len = 0usize;
+                    let pre_match = if a.file_info.is_null() {
+                        false
+                    } else {
+                        // SAFETY: Windows OS loader passes a live, aligned
+                        // `BlFileInfo` whose `raw_file_name` (when non-null) is
+                        // NUL-terminated UTF-16.
+                        let info = &*a.file_info;
+                        info.name().is_some_and(|name| {
+                            let take = name.len().min(name_buf.len());
+                            let mut i = 0usize;
+                            while i < take {
+                                let u = name[i];
+                                name_buf[i] = if (0x20..=0x7E).contains(&u) {
+                                    u as u8
+                                } else {
+                                    b'.'
+                                };
+                                i += 1;
+                            }
+                            name_len = take;
+                            is_hvloader_name(name)
+                        })
+                    };
+                    // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+                    crate::hvloader::com1_write_bytes(b"ib-payload: hvloader match = ");
+                    crate::hvloader::com1_write_bytes(if pre_match { b"true" } else { b"false" });
+                    if let Ok(name_str) = core::str::from_utf8(&name_buf[..name_len]) {
+                        crate::hvloader::com1_write_bytes(b" (");
+                        crate::hvloader::com1_write_bytes(name_str.as_bytes());
+                        crate::hvloader::com1_write_bytes(b")\r\n");
+                    } else {
+                        crate::hvloader::com1_write_bytes(b"\r\n");
+                    }
+                }
                 // SAFETY: `target_ptr` is non-null and points to the restored
                 // original `LoadPeImgFn` entry (`hk.disable()` just ran).
                 let orig: LoadPeImgFn = core::mem::transmute::<*mut u8, LoadPeImgFn>(target_ptr);
-                orig(
+                let status = orig(
                     a.file_info,
                     a.a2,
                     a.img,
@@ -405,22 +476,65 @@ unsafe extern "efiapi" fn load_pe_image_detour(
                     a.a13,
                     a.a14,
                     a.a15,
-                )
+                );
+                #[cfg(target_os = "uefi")]
+                // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+                crate::hvloader::com1_write_hex_line(
+                    b"ib-payload: hvloader orig load -> ",
+                    status as usize,
+                );
+                status
             },
             |loaded_img| {
+                #[cfg(feature = "stage1-only")]
+                let status = {
+                    let _ = loaded_img;
+                    EfiStatus::SUCCESS
+                };
+                #[cfg(not(feature = "stage1-only"))]
                 // SAFETY: Single-core BSP execution during UEFI Boot Services;
                 // `loaded_img` is the mapped `hvloader` base returned by
                 // `BlImgLoadPEImageEx` (or null, which `hvloader::place_hooks`
                 // rejects with `EfiStatus::NOT_FOUND`).
-                crate::hvloader::place_hooks(loaded_img)
+                let status = crate::hvloader::place_hooks(loaded_img);
+                #[cfg(target_os = "uefi")]
+                {
+                    // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+                    crate::hvloader::com1_write_hex_line(
+                        b"ib-payload: hvloader hooks -> ",
+                        status.value(),
+                    );
+                    if status.is_ok() {
+                        crate::hvloader::com1_write_bytes(b"ib-payload: stages complete\r\n");
+                    }
+                }
+                status
             },
             || {
+                rearmed = true;
                 // SAFETY: `hk` targets a live mapped `winload.efi` function
                 // entry with CPL 0 `CR0.WP` preconditions upheld on BSP.
                 hk.enable();
             },
         )
+    };
+
+    if !rearmed {
+        // SAFETY: `hvloader` has been processed once; write the saved original
+        // bytes back to `winload.efi`'s `BlImgLoadPEImageEx` site and clear
+        // `LOAD_PE_IMAGE_HK` so `winload.efi` returns to its unmodified state.
+        unsafe {
+            hk.disable();
+            ptr::write(LOAD_PE_IMAGE_HK.get(), None);
+        }
+        #[cfg(target_os = "uefi")]
+        // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+        unsafe {
+            crate::hvloader::com1_write_bytes(b"ib-payload: restored winload bytes\r\n");
+        }
     }
+
+    ret_val
 }
 
 /// Scans the mapped `winload.efi` PE32+ image for [`sig::LOAD_PE_IMG`] and

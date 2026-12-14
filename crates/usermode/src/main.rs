@@ -1,4 +1,4 @@
-//! `hyper-v-rs` usermode CLI kernel debugger entry point and owned `AppState`.
+//! `palepale-v` usermode CLI kernel debugger entry point and owned `AppState`.
 //!
 //! Reference source: `reference-hyper-reV/usermode/src/main.cpp`.
 //!
@@ -864,7 +864,7 @@ pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -
                 emit_log_line(
                     backend,
                     format_args!(
-                        "bridge startup: hyper-reV probe returned 0x{response:x} (expected 0x1337)"
+                        "bridge startup: hyper-v probe returned 0x{response:x} (expected 0x1337)"
                     ),
                 );
                 return 2;
@@ -888,12 +888,12 @@ pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -
             let response = backend.probe_test();
             emit_log_line(
                 backend,
-                format_args!("hyper-reV probe: 0x{response:x} (expected 0x1337)"),
+                format_args!("hyper-v probe: 0x{response:x} (expected 0x1337)"),
             );
             if response != EXPECTED_PROBE {
                 emit_log_line(
                     backend,
-                    format_args!("hyper-reV attachment did not respond to the presence probe"),
+                    format_args!("hyper-v attachment did not respond to the presence probe"),
                 );
                 return 2;
             }
@@ -904,7 +904,7 @@ pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -
                 emit_log_line(
                     backend,
                     format_args!(
-                        "hyper-reV presence probe passed, but the CR3 query returned zero"
+                        "hyper-v presence probe passed, but the CR3 query returned zero"
                     ),
                 );
                 return 3;
@@ -912,7 +912,7 @@ pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -
 
             emit_log_line(
                 backend,
-                format_args!("hyper-reV attachment is loaded and responding"),
+                format_args!("hyper-v attachment is loaded and responding"),
             );
             0
         }
@@ -1164,11 +1164,11 @@ mod tests {
         for (probe, expected_line) in [
             (
                 0u64,
-                b"bridge startup: hyper-reV probe returned 0x0 (expected 0x1337)\n".as_slice(),
+                b"bridge startup: hyper-v probe returned 0x0 (expected 0x1337)\n".as_slice(),
             ),
             (
                 0xDEAD_BEEFu64,
-                b"bridge startup: hyper-reV probe returned 0xdeadbeef (expected 0x1337)\n"
+                b"bridge startup: hyper-v probe returned 0xdeadbeef (expected 0x1337)\n"
                     .as_slice(),
             ),
         ] {
@@ -1254,7 +1254,7 @@ mod tests {
         assert_eq!(run_main_with(&[b"--check".as_slice()], &mut backend), 2);
         assert_eq!(
             backend.stdout,
-            b"hyper-reV probe: 0x42 (expected 0x1337)\nhyper-reV attachment did not respond to the presence probe\n"
+            b"hyper-v probe: 0x42 (expected 0x1337)\nhyper-v attachment did not respond to the presence probe\n"
         );
         assert_eq!(
             backend.events,
@@ -1268,7 +1268,7 @@ mod tests {
         assert_eq!(run_main_with(&[b"--check".as_slice()], &mut backend), 3);
         assert_eq!(
             backend.stdout,
-            b"hyper-reV probe: 0x1337 (expected 0x1337)\nguest CR3: 0x0\nhyper-reV presence probe passed, but the CR3 query returned zero\n"
+            b"hyper-v probe: 0x1337 (expected 0x1337)\nguest CR3: 0x0\nhyper-v presence probe passed, but the CR3 query returned zero\n"
         );
         assert_eq!(
             backend.events,
@@ -1288,7 +1288,7 @@ mod tests {
         assert_eq!(run_main_with(&[b"--check".as_slice()], &mut backend), 0);
         assert_eq!(
             backend.stdout,
-            b"hyper-reV probe: 0x1337 (expected 0x1337)\nguest CR3: 0x1abcde000\nhyper-reV attachment is loaded and responding\n"
+            b"hyper-v probe: 0x1337 (expected 0x1337)\nguest CR3: 0x1abcde000\nhyper-v attachment is loaded and responding\n"
         );
         assert_eq!(
             backend.events,

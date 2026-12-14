@@ -145,15 +145,15 @@ impl Image {
     }
 
     /// Loads a UEFI PE image from a raw UEFI device path via
-    /// `BootServices::LoadImage(FALSE, gImageHandle, dev_path, NULL, 0, &out)`
-    /// (`efi::image::load(EFI_DEVICE_PATH_PROTOCOL*)`, `image.hpp:110-120`).
+    /// `BootServices::LoadImage(FALSE, parent_handle, dev_path, NULL, 0, &out)`.
     ///
     /// # Safety
     /// - `dev_path` must be null (returns `Err(EFI_INVALID_PARAMETER)`) or
     ///   point to a valid, End-terminated serialized UEFI device path that
     ///   remains readable for the duration of `LoadImage`.
-    pub unsafe fn load_from_device_path(
+    unsafe fn load_from_device_path_with_parent(
         dev_path: *const raw::DevicePathProtocol,
+        parent_handle: Handle,
     ) -> Result<Self, EfiStatus> {
         if dev_path.is_null() {
             return Err(raw::EFI_INVALID_PARAMETER);
@@ -171,7 +171,7 @@ impl Image {
             let load_image = ptr::addr_of!((*bs).load_image).read();
             load_image(
                 raw::FALSE,
-                crate::efi::image_handle(),
+                parent_handle,
                 dev_path,
                 ptr::null(),
                 0,
@@ -189,17 +189,57 @@ impl Image {
         Ok(Self::from_handle(img_handle))
     }
 
+    /// Loads a UEFI PE image from a raw UEFI device path via
+    /// `BootServices::LoadImage(FALSE, gImageHandle, dev_path, NULL, 0, &out)`
+    /// (`efi::image::load(EFI_DEVICE_PATH_PROTOCOL*)`, `image.hpp:110-120`).
+    ///
+    /// # Safety
+    /// - `dev_path` must be null (returns `Err(EFI_INVALID_PARAMETER)`) or
+    ///   point to a valid, End-terminated serialized UEFI device path that
+    ///   remains readable for the duration of `LoadImage`.
+    pub unsafe fn load_from_device_path(
+        dev_path: *const raw::DevicePathProtocol,
+    ) -> Result<Self, EfiStatus> {
+        // SAFETY: Caller upholds `load_from_device_path` preconditions for
+        // `dev_path`.
+        unsafe { Self::load_from_device_path_with_parent(dev_path, crate::efi::image_handle()) }
+    }
+
     /// Validates a serialized UEFI device path byte slice and loads the target
-    /// image via [`Self::load_from_device_path`].
+    /// image via `BootServices::LoadImage`.
     pub fn load_from_device_path_bytes(dev_path_bytes: &[u8]) -> Result<Self, EfiStatus> {
         if raw::validated_device_path_prefix_len(dev_path_bytes).is_none() {
             return Err(raw::EFI_INVALID_PARAMETER);
         }
 
+        // A manually mapped image handle has no DXE core private data, so
+        // passing it to `LoadImage` fails firmware handle validation. Prefer
+        // `EFI_LOADED_IMAGE_PROTOCOL.ParentHandle` (firmware-issued) and fall
+        // back to the current handle if unavailable or null.
+        let curr = Self::curr();
+        let parent_handle = match curr.info() {
+            Ok(info_ptr) => {
+                // SAFETY: `info_ptr` is a valid `LoadedImageProtocol` pointer
+                // returned by `HandleProtocol`.
+                let parent = unsafe { ptr::addr_of!((*info_ptr).parent_handle).read() };
+                if parent.is_null() {
+                    curr.handle()
+                } else {
+                    parent
+                }
+            }
+            Err(_) => curr.handle(),
+        };
+
         // SAFETY: `dev_path_bytes` was just validated as a complete
         // End-terminated UEFI device path, and `DevicePathProtocol` has
         // alignment 1.
-        unsafe { Self::load_from_device_path(dev_path_bytes.as_ptr().cast::<raw::DevicePathProtocol>()) }
+        unsafe {
+            Self::load_from_device_path_with_parent(
+                dev_path_bytes.as_ptr().cast::<raw::DevicePathProtocol>(),
+                parent_handle,
+            )
+        }
     }
 
     /// Transfers control to this loaded image via
@@ -426,6 +466,7 @@ mod tests {
     struct SimpleMockFile {
         protocol: raw::FileProtocol,
         payload: [u8; 4],
+        read_pos: usize,
         info_bytes: [u8; 84],
         close_calls: usize,
     }
@@ -462,12 +503,18 @@ mod tests {
         // SAFETY: `this` points to `SimpleMockFile.protocol` at offset 0.
         unsafe {
             let cap = ptr::read(size);
-            let n = cap.min(4);
-            ptr::copy_nonoverlapping(
-                ptr::addr_of!((*mock).payload).cast::<u8>(),
-                buf.cast::<u8>(),
-                n,
-            );
+            let pos_ptr = ptr::addr_of_mut!((*mock).read_pos);
+            let pos = ptr::read(pos_ptr);
+            let avail = 4usize.saturating_sub(pos);
+            let n = cap.min(avail);
+            if n > 0 {
+                ptr::copy_nonoverlapping(
+                    ptr::addr_of!((*mock).payload).cast::<u8>().add(pos),
+                    buf.cast::<u8>(),
+                    n,
+                );
+                ptr::write(pos_ptr, pos + n);
+            }
             ptr::write(size, n);
             EfiStatus::SUCCESS
         }
@@ -519,6 +566,7 @@ mod tests {
         let mock_file = UnsafeCell::new(SimpleMockFile {
             protocol: fproto,
             payload: *b"PE\x00\x00",
+            read_pos: 0,
             info_bytes,
             close_calls: 0,
         });
@@ -573,6 +621,36 @@ mod tests {
                 dp.as_ptr().cast::<raw::DevicePathProtocol>()
             );
             assert!(c.last_source_bytes.is_empty());
+        }
+
+        // 3b. When `LoadedImageProtocol.parent_handle` is non-null, prefer it
+        // over the current handle; when HandleProtocol fails, fall back to
+        // `curr_h`.
+        let parent_h: Handle = ptr::without_provenance_mut(0x5555);
+        // SAFETY: No active call.
+        unsafe {
+            (*scope.info_ptr).parent_handle = parent_h;
+        }
+        let loaded_dp_parent = Image::load_from_device_path_bytes(&dp)
+            .expect("load_from_device_path_bytes with parent_handle must succeed");
+        assert_eq!(loaded_dp_parent.handle(), loaded_h);
+        // SAFETY: No active call.
+        unsafe {
+            let c = &*scope.ctx_ptr;
+            assert_eq!(c.load_calls, 4);
+            assert_eq!(c.last_parent, parent_h);
+            (*scope.ctx_ptr).handle_proto_status = raw::EFI_UNSUPPORTED;
+        }
+        let loaded_dp_fallback = Image::load_from_device_path_bytes(&dp)
+            .expect("load_from_device_path_bytes fallback must succeed");
+        assert_eq!(loaded_dp_fallback.handle(), loaded_h);
+        // SAFETY: No active call.
+        unsafe {
+            let c = &*scope.ctx_ptr;
+            assert_eq!(c.load_calls, 5);
+            assert_eq!(c.last_parent, curr_h);
+            (*scope.ctx_ptr).handle_proto_status = EfiStatus::SUCCESS;
+            (*scope.info_ptr).parent_handle = ptr::null_mut();
         }
 
         // 4. start() dispatches StartImage and propagates non-success status.

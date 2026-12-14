@@ -206,6 +206,7 @@ impl<T> SyncCell<T> {
 struct EfiTables {
     image_handle: Handle,
     system_table: *mut raw::SystemTable,
+    runtime_services: *mut raw::RuntimeServices,
     boot_services: *mut raw::BootServices,
     con_out: *mut raw::SimpleTextOutputProtocol,
 }
@@ -213,15 +214,16 @@ struct EfiTables {
 static EFI_TABLES: SyncCell<EfiTables> = SyncCell::new(EfiTables {
     image_handle: ptr::null_mut(),
     system_table: ptr::null_mut(),
+    runtime_services: ptr::null_mut(),
     boot_services: ptr::null_mut(),
     con_out: ptr::null_mut(),
 });
 
-/// Initializes the global UEFI image handle and system/boot/console table
-/// pointers from `efi_main(image_handle, system_table)` (`PORTING.md` §5 #69).
+/// Initializes the global UEFI image handle and system/runtime/boot/console
+/// table pointers from `efi_main(image_handle, system_table)` (`PORTING.md` §5 #69).
 ///
-/// If `system_table` is null, clears `boot_services` and `con_out` to null
-/// without dereferencing `system_table`.
+/// If `system_table` is null, clears `runtime_services`, `boot_services`, and
+/// `con_out` to null without dereferencing `system_table`.
 ///
 /// # Safety
 /// - Must be called in single-core BSP UEFI boot context (or externally
@@ -231,13 +233,14 @@ static EFI_TABLES: SyncCell<EfiTables> = SyncCell::new(EfiTables {
 ///   `EFI_SYSTEM_TABLE` whose `boot_services` and `con_out` pointers remain
 ///   valid until [`mark_boot_services_exited`] is called.
 pub unsafe fn init_tables(image_handle: Handle, system_table: *mut raw::SystemTable) {
-    let (boot_services, con_out) = if system_table.is_null() {
-        (ptr::null_mut(), ptr::null_mut())
+    let (runtime_services, boot_services, con_out) = if system_table.is_null() {
+        (ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
     } else {
         // SAFETY: Caller guarantees non-null `system_table` points to a live,
         // readable `EFI_SYSTEM_TABLE`.
         unsafe {
             (
+                ptr::addr_of!((*system_table).runtime_services).read(),
                 ptr::addr_of!((*system_table).boot_services).read(),
                 ptr::addr_of!((*system_table).con_out).read(),
             )
@@ -249,6 +252,7 @@ pub unsafe fn init_tables(image_handle: Handle, system_table: *mut raw::SystemTa
     unsafe {
         ptr::addr_of_mut!((*slot).image_handle).write(image_handle);
         ptr::addr_of_mut!((*slot).system_table).write(system_table);
+        ptr::addr_of_mut!((*slot).runtime_services).write(runtime_services);
         ptr::addr_of_mut!((*slot).boot_services).write(boot_services);
         ptr::addr_of_mut!((*slot).con_out).write(con_out);
     }
@@ -270,6 +274,295 @@ pub fn system_table() -> *mut raw::SystemTable {
     let slot = EFI_TABLES.get();
     // SAFETY: Single-core BSP execution (or host tests serialized by `EfiTestGuard`).
     unsafe { ptr::addr_of!((*slot).system_table).read() }
+}
+
+/// Returns the registered `EFI_RUNTIME_SERVICES*` pointer (`gRT`), or null
+/// before [`init_tables`].
+#[must_use]
+#[inline]
+pub fn runtime_services() -> *mut raw::RuntimeServices {
+    let slot = EFI_TABLES.get();
+    // SAFETY: Single-core BSP execution (or host tests serialized by `EfiTestGuard`).
+    unsafe { ptr::addr_of!((*slot).runtime_services).read() }
+}
+
+/// Fixed vendor GUID for the `JonasStage` UEFI runtime progress variable:
+/// `{4A4F4E41-5354-4147-4500-4A4F4E415301}`.
+#[cfg(any(feature = "debug-markers", test))]
+pub const JONAS_STAGE_VENDOR_GUID: raw::Guid = raw::Guid::new(
+    0x4a4f_4e41,
+    0x5354,
+    0x4147,
+    [0x45, 0x00, 0x4a, 0x4f, 0x4e, 0x41, 0x53, 0x01],
+);
+
+/// NUL-terminated UTF-16LE name `L"JonasStage"`.
+#[cfg(any(feature = "debug-markers", test))]
+const JONAS_STAGE_VAR_NAME: [u16; 11] = [
+    b'J' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    b'a' as u16,
+    b's' as u16,
+    b'S' as u16,
+    b't' as u16,
+    b'a' as u16,
+    b'g' as u16,
+    b'e' as u16,
+    0,
+];
+
+/// Variable attributes: `NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS`.
+#[cfg(any(feature = "debug-markers", test))]
+const JONAS_STAGE_VAR_ATTRS: u32 = raw::EFI_VARIABLE_NON_VOLATILE
+    | raw::EFI_VARIABLE_BOOTSERVICE_ACCESS
+    | raw::EFI_VARIABLE_RUNTIME_ACCESS;
+
+/// Records a single progress byte in the non-volatile UEFI runtime variable
+/// `JonasStage` using `gRT->SetVariable`.
+///
+/// Performs zero UEFI Boot Services calls and zero heap allocations, and
+/// silently ignores null runtime-services pointers or firmware errors.
+#[cfg(any(feature = "debug-markers", test))]
+pub fn record_stage(stage: u8) {
+    let rt = runtime_services();
+    if rt.is_null() {
+        return;
+    }
+
+    // SAFETY: `rt` was captured from `EFI_SYSTEM_TABLE::RuntimeServices` during
+    // `init_tables` and points to a live `EFI_RUNTIME_SERVICES` table; reading
+    // `Option<SetVariableFn>` safely handles a null function pointer.
+    let Some(set_variable) = (unsafe { ptr::addr_of!((*rt).set_variable).read() }) else {
+        return;
+    };
+
+    let mut name = JONAS_STAGE_VAR_NAME;
+    let mut guid = JONAS_STAGE_VENDOR_GUID;
+    let mut data: [u8; 1] = [stage];
+
+    // SAFETY: `name` is NUL-terminated UTF-16LE, `guid` is a valid `EFI_GUID`,
+    // and `data` is a 1-byte buffer valid for the duration of `SetVariable`.
+    let _ = unsafe {
+        set_variable(
+            name.as_mut_ptr(),
+            &raw mut guid,
+            JONAS_STAGE_VAR_ATTRS,
+            data.len(),
+            data.as_mut_ptr().cast::<c_void>(),
+        )
+    };
+}
+
+/// Capacity of the in-memory pending stage queue used while a non-firmware
+/// `CR3` is active and `gRT->SetVariable` cannot safely be invoked.
+#[cfg(any(feature = "debug-markers", test))]
+const MAX_PENDING_STAGES: usize = 4;
+
+/// Fixed-capacity pending progress stage buffer flushed once `orig_cr3` is
+/// restored.
+#[cfg(any(feature = "debug-markers", test))]
+struct PendingStages {
+    buf: [u8; MAX_PENDING_STAGES],
+    len: usize,
+}
+
+#[cfg(any(feature = "debug-markers", test))]
+static PENDING_STAGES: SyncCell<PendingStages> = SyncCell::new(PendingStages {
+    buf: [0; MAX_PENDING_STAGES],
+    len: 0,
+});
+
+/// Queues a single progress byte into the static in-memory pending buffer
+/// without making any firmware calls or allocations.
+///
+/// Intended for post-`ExitBootServices` execution while a non-firmware `CR3`
+/// is active and `gRT->SetVariable` is not mapped. Pending bytes are written
+/// out later by [`flush_queued_stages`] once `orig_cr3` is restored. Bytes
+/// beyond the 4-byte buffer capacity are silently dropped.
+#[cfg(any(feature = "debug-markers", test))]
+pub fn queue_stage(stage: u8) {
+    let slot = PENDING_STAGES.get();
+    // SAFETY: Single-core BSP execution (or host tests serialized by `EfiTestGuard`).
+    unsafe {
+        let len = ptr::addr_of!((*slot).len).read();
+        if len < MAX_PENDING_STAGES {
+            ptr::addr_of_mut!((*slot).buf)
+                .cast::<u8>()
+                .add(len)
+                .write(stage);
+            ptr::addr_of_mut!((*slot).len).write(len + 1);
+        }
+    }
+}
+
+/// Flushes every queued stage byte through [`record_stage`] in FIFO order and
+/// clears the pending buffer.
+///
+/// Must only be invoked when the original firmware runtime address space
+/// (`orig_cr3`) is active.
+#[cfg(any(feature = "debug-markers", test))]
+pub fn flush_queued_stages() {
+    let slot = PENDING_STAGES.get();
+    // SAFETY: Single-core BSP execution (or host tests serialized by `EfiTestGuard`).
+    let (buf, len) = unsafe {
+        let len = ptr::addr_of!((*slot).len).read();
+        let buf = ptr::addr_of!((*slot).buf).read();
+        ptr::addr_of_mut!((*slot).len).write(0);
+        ptr::addr_of_mut!((*slot).buf).write([0; MAX_PENDING_STAGES]);
+        (buf, len)
+    };
+    let count = len.min(MAX_PENDING_STAGES);
+    for &stage in &buf[..count] {
+        record_stage(stage);
+    }
+}
+
+/// NUL-terminated UTF-16LE name `L"JonasInfo"`.
+#[cfg(any(feature = "debug-markers", test))]
+const JONAS_INFO_VAR_NAME: [u16; 10] = [
+    b'J' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    b'a' as u16,
+    b's' as u16,
+    b'I' as u16,
+    b'n' as u16,
+    b'f' as u16,
+    b'o' as u16,
+    0,
+];
+
+/// Fixed byte length of the `JonasInfo` UEFI runtime diagnostic variable.
+pub const JONAS_INFO_LEN: usize = 40;
+
+/// Diagnostic context snapshot written to the `JonasInfo` UEFI runtime variable.
+///
+/// Wire layout (40 bytes, little-endian):
+/// - byte `0`: `branch_id`
+/// - bytes `1..8`: zero padding
+/// - bytes `8..16`: `entry_point` argument
+/// - bytes `16..24`: candidate executable code base
+/// - bytes `24..32`: candidate executable code size
+/// - bytes `32..40`: discovered VMEXIT handler offset (or `0`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JonasInfo {
+    pub branch_id: u8,
+    pub entry_point: u64,
+    pub code_base: u64,
+    pub code_size: u64,
+    pub handler_off: u64,
+}
+
+impl JonasInfo {
+    /// Constructs a [`JonasInfo`] diagnostic payload.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        branch_id: u8,
+        entry_point: u64,
+        code_base: u64,
+        code_size: u64,
+        handler_off: u64,
+    ) -> Self {
+        Self {
+            branch_id,
+            entry_point,
+            code_base,
+            code_size,
+            handler_off,
+        }
+    }
+
+    /// Encodes the 40-byte little-endian payload stored in `JonasInfo`.
+    #[must_use]
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; JONAS_INFO_LEN] {
+        let ep = self.entry_point.to_le_bytes();
+        let cb = self.code_base.to_le_bytes();
+        let cs = self.code_size.to_le_bytes();
+        let ho = self.handler_off.to_le_bytes();
+        [
+            self.branch_id,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ep[0],
+            ep[1],
+            ep[2],
+            ep[3],
+            ep[4],
+            ep[5],
+            ep[6],
+            ep[7],
+            cb[0],
+            cb[1],
+            cb[2],
+            cb[3],
+            cb[4],
+            cb[5],
+            cb[6],
+            cb[7],
+            cs[0],
+            cs[1],
+            cs[2],
+            cs[3],
+            cs[4],
+            cs[5],
+            cs[6],
+            cs[7],
+            ho[0],
+            ho[1],
+            ho[2],
+            ho[3],
+            ho[4],
+            ho[5],
+            ho[6],
+            ho[7],
+        ]
+    }
+}
+
+/// Records a 40-byte diagnostic payload in the non-volatile UEFI runtime
+/// variable `JonasInfo` using `gRT->SetVariable`.
+///
+/// Uses the same vendor GUID and attributes (`NON_VOLATILE | BOOTSERVICE_ACCESS
+/// | RUNTIME_ACCESS`) as [`record_stage`]. Performs zero UEFI Boot Services
+/// calls and zero heap allocations, and silently ignores null runtime-services
+/// pointers or firmware errors.
+#[cfg(any(feature = "debug-markers", test))]
+pub fn record_info(info: JonasInfo) {
+    let rt = runtime_services();
+    if rt.is_null() {
+        return;
+    }
+
+    // SAFETY: `rt` was captured from `EFI_SYSTEM_TABLE::RuntimeServices` during
+    // `init_tables` and points to a live `EFI_RUNTIME_SERVICES` table; reading
+    // `Option<SetVariableFn>` safely handles a null function pointer.
+    let Some(set_variable) = (unsafe { ptr::addr_of!((*rt).set_variable).read() }) else {
+        return;
+    };
+
+    let mut name = JONAS_INFO_VAR_NAME;
+    let mut guid = JONAS_STAGE_VENDOR_GUID;
+    let mut data = info.to_bytes();
+
+    // SAFETY: `name` is NUL-terminated UTF-16LE, `guid` is a valid `EFI_GUID`,
+    // and `data` is a 40-byte buffer valid for the duration of `SetVariable`.
+    let _ = unsafe {
+        set_variable(
+            name.as_mut_ptr(),
+            &raw mut guid,
+            JONAS_STAGE_VAR_ATTRS,
+            data.len(),
+            data.as_mut_ptr().cast::<c_void>(),
+        )
+    };
 }
 
 /// Returns the registered `EFI_BOOT_SERVICES*` pointer (`gBS`), or null before
@@ -317,8 +610,15 @@ pub(crate) unsafe fn reset_tables_for_test() {
     unsafe {
         ptr::addr_of_mut!((*slot).image_handle).write(ptr::null_mut());
         ptr::addr_of_mut!((*slot).system_table).write(ptr::null_mut());
+        ptr::addr_of_mut!((*slot).runtime_services).write(ptr::null_mut());
         ptr::addr_of_mut!((*slot).boot_services).write(ptr::null_mut());
         ptr::addr_of_mut!((*slot).con_out).write(ptr::null_mut());
+    }
+    let pending = PENDING_STAGES.get();
+    // SAFETY: Serialized exclusively by `EfiTestGuard`.
+    unsafe {
+        ptr::addr_of_mut!((*pending).len).write(0);
+        ptr::addr_of_mut!((*pending).buf).write([0; MAX_PENDING_STAGES]);
     }
 }
 
@@ -763,5 +1063,196 @@ mod table_tests {
         assert!(system_table().is_null());
         assert!(boot_services().is_null());
         assert!(con_out().is_null());
+    }
+
+    #[test]
+    fn record_info_writes_40_byte_payload_with_expected_name_guid_and_attrs() {
+        let _guard = EfiTestGuard::acquire();
+
+        static CAPTURED_NAME: SyncCell<[u16; 10]> = SyncCell::new([0u16; 10]);
+        static CAPTURED_GUID: SyncCell<raw::Guid> = SyncCell::new(raw::Guid::new(0, 0, 0, [0; 8]));
+        static CAPTURED_ATTRS: SyncCell<u32> = SyncCell::new(0);
+        static CAPTURED_LEN: SyncCell<usize> = SyncCell::new(0);
+        static CAPTURED_DATA: SyncCell<[u8; JONAS_INFO_LEN]> = SyncCell::new([0u8; JONAS_INFO_LEN]);
+
+        unsafe extern "efiapi" fn mock_set_variable(
+            variable_name: *mut u16,
+            vendor_guid: *mut raw::Guid,
+            attributes: u32,
+            data_size: usize,
+            data: *mut c_void,
+        ) -> status::EfiStatus {
+            // SAFETY: Serialized by `_guard`; `record_info` passes valid pointers.
+            unsafe {
+                ptr::copy_nonoverlapping(variable_name, (*CAPTURED_NAME.get()).as_mut_ptr(), 10);
+                ptr::write(CAPTURED_GUID.get(), ptr::read(vendor_guid));
+                ptr::write(CAPTURED_ATTRS.get(), attributes);
+                ptr::write(CAPTURED_LEN.get(), data_size);
+                if data_size == JONAS_INFO_LEN {
+                    ptr::copy_nonoverlapping(
+                        data.cast::<u8>(),
+                        (*CAPTURED_DATA.get()).as_mut_ptr(),
+                        JONAS_INFO_LEN,
+                    );
+                }
+            }
+            status::EfiStatus::SUCCESS
+        }
+
+        let mut rt = raw::RuntimeServices {
+            hdr: raw::TableHeader::default(),
+            get_time: ptr::null(),
+            set_time: ptr::null(),
+            get_wakeup_time: ptr::null(),
+            set_wakeup_time: ptr::null(),
+            set_virtual_address_map: ptr::null(),
+            convert_pointer: ptr::null(),
+            get_variable: ptr::null(),
+            get_next_variable_name: ptr::null(),
+            set_variable: Some(mock_set_variable),
+        };
+        let mut st = raw::SystemTable::zeroed();
+        st.runtime_services = &raw mut rt;
+
+        // SAFETY: Serialized by `_guard`; `st` and `rt` live across `record_info`.
+        unsafe {
+            init_tables(ptr::null_mut(), &raw mut st);
+        }
+
+        let info = JonasInfo::new(
+            3,
+            0xFFFF_F800_1234_5678,
+            0xFFFF_F800_1200_0000,
+            0x0000_0000_0045_0000,
+            0x0000_0000_0001_2340,
+        );
+        record_info(info);
+
+        // SAFETY: Serialized by `_guard`.
+        unsafe {
+            assert_eq!(ptr::read(CAPTURED_NAME.get()), JONAS_INFO_VAR_NAME);
+            assert_eq!(ptr::read(CAPTURED_GUID.get()), JONAS_STAGE_VENDOR_GUID);
+            assert_eq!(ptr::read(CAPTURED_ATTRS.get()), JONAS_STAGE_VAR_ATTRS);
+            assert_eq!(ptr::read(CAPTURED_LEN.get()), 40);
+            let bytes = ptr::read(CAPTURED_DATA.get());
+            assert_eq!(bytes[0], 3);
+            assert_eq!(&bytes[1..8], &[0u8; 7]);
+            assert_eq!(
+                u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                0xFFFF_F800_1234_5678
+            );
+            assert_eq!(
+                u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+                0xFFFF_F800_1200_0000
+            );
+            assert_eq!(
+                u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+                0x0000_0000_0045_0000
+            );
+            assert_eq!(
+                u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+                0x0000_0000_0001_2340
+            );
+        }
+    }
+
+    #[test]
+    fn queue_stage_defers_firmware_writes_until_flush_and_clears_buffer() {
+        let _guard = EfiTestGuard::acquire();
+
+        static CALL_COUNT: SyncCell<usize> = SyncCell::new(0);
+        static CAPTURED_STAGES: SyncCell<[u8; 8]> = SyncCell::new([0u8; 8]);
+        static CAPTURED_NAME: SyncCell<[u16; 11]> = SyncCell::new([0u16; 11]);
+        static CAPTURED_GUID: SyncCell<raw::Guid> = SyncCell::new(raw::Guid::new(0, 0, 0, [0; 8]));
+        static CAPTURED_ATTRS: SyncCell<u32> = SyncCell::new(0);
+        static CAPTURED_LEN: SyncCell<usize> = SyncCell::new(0);
+
+        // SAFETY: Serialized by `_guard`.
+        unsafe {
+            ptr::write(CALL_COUNT.get(), 0);
+            ptr::write(CAPTURED_STAGES.get(), [0u8; 8]);
+        }
+
+        unsafe extern "efiapi" fn mock_set_variable(
+            variable_name: *mut u16,
+            vendor_guid: *mut raw::Guid,
+            attributes: u32,
+            data_size: usize,
+            data: *mut c_void,
+        ) -> status::EfiStatus {
+            // SAFETY: Serialized by `_guard`; `record_stage` passes valid pointers.
+            unsafe {
+                let idx = ptr::read(CALL_COUNT.get());
+                ptr::copy_nonoverlapping(variable_name, (*CAPTURED_NAME.get()).as_mut_ptr(), 11);
+                ptr::write(CAPTURED_GUID.get(), ptr::read(vendor_guid));
+                ptr::write(CAPTURED_ATTRS.get(), attributes);
+                ptr::write(CAPTURED_LEN.get(), data_size);
+                if data_size == 1 && idx < 8 {
+                    let byte = ptr::read(data.cast::<u8>());
+                    (*CAPTURED_STAGES.get())[idx] = byte;
+                }
+                ptr::write(CALL_COUNT.get(), idx + 1);
+            }
+            status::EfiStatus::SUCCESS
+        }
+
+        let mut rt = raw::RuntimeServices {
+            hdr: raw::TableHeader::default(),
+            get_time: ptr::null(),
+            set_time: ptr::null(),
+            get_wakeup_time: ptr::null(),
+            set_wakeup_time: ptr::null(),
+            set_virtual_address_map: ptr::null(),
+            convert_pointer: ptr::null(),
+            get_variable: ptr::null(),
+            get_next_variable_name: ptr::null(),
+            set_variable: Some(mock_set_variable),
+        };
+        let mut st = raw::SystemTable::zeroed();
+        st.runtime_services = &raw mut rt;
+
+        // SAFETY: Serialized by `_guard`; `st` and `rt` live across the test.
+        unsafe {
+            init_tables(ptr::null_mut(), &raw mut st);
+        }
+
+        // Queueing performs zero firmware calls even when gRT->SetVariable is set.
+        queue_stage(0x41);
+        queue_stage(0x42);
+        // SAFETY: Serialized by `_guard`.
+        assert_eq!(unsafe { ptr::read(CALL_COUNT.get()) }, 0);
+
+        // Flush emits queued stages in FIFO order via `record_stage` and clears the buffer.
+        flush_queued_stages();
+        // SAFETY: Serialized by `_guard`.
+        unsafe {
+            assert_eq!(ptr::read(CALL_COUNT.get()), 2);
+            assert_eq!(&ptr::read(CAPTURED_STAGES.get())[..2], &[0x41, 0x42]);
+            assert_eq!(ptr::read(CAPTURED_NAME.get()), JONAS_STAGE_VAR_NAME);
+            assert_eq!(ptr::read(CAPTURED_GUID.get()), JONAS_STAGE_VENDOR_GUID);
+            assert_eq!(ptr::read(CAPTURED_ATTRS.get()), JONAS_STAGE_VAR_ATTRS);
+            assert_eq!(ptr::read(CAPTURED_LEN.get()), 1);
+        }
+
+        // Second flush is a no-op because the buffer was cleared.
+        flush_queued_stages();
+        // SAFETY: Serialized by `_guard`.
+        assert_eq!(unsafe { ptr::read(CALL_COUNT.get()) }, 2);
+
+        // Capacity bound: only the first 4 bytes are retained; overflow is ignored.
+        queue_stage(0x51);
+        queue_stage(0x52);
+        queue_stage(0x53);
+        queue_stage(0x54);
+        queue_stage(0x55);
+        flush_queued_stages();
+        // SAFETY: Serialized by `_guard`.
+        unsafe {
+            assert_eq!(ptr::read(CALL_COUNT.get()), 6);
+            assert_eq!(
+                &ptr::read(CAPTURED_STAGES.get())[..6],
+                &[0x41, 0x42, 0x51, 0x52, 0x53, 0x54]
+            );
+        }
     }
 }

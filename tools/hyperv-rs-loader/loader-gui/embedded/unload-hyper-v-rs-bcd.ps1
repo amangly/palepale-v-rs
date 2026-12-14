@@ -1,17 +1,17 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Clean-BCD uninstaller for the hyper-v-rs standalone UEFI boot chain.
+    Clean-BCD uninstaller for the palepale-v standalone UEFI boot chain.
 
 .DESCRIPTION
-    Idempotently removes any fallback BCD entry described as "hyper-v-rs (clean)"
+    Idempotently removes any fallback BCD entry described as "palepale-v (clean)"
     (or an explicitly supplied -Guid, e.g. for a reused \EFI\hyper-reV\uefi-boot-standalone.efi
     entry) and deletes <ESP>\EFI\hyper-reV\ (uefi-boot-standalone.efi and
     hyperv-attachment.dll). Microsoft's \EFI\Microsoft\Boot\bootmgfw.efi is NEVER modified.
 
 .PARAMETER Guid
     Optional explicit BCD entry GUID (e.g. "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}")
-    to delete instead of auto-discovering fallback entries named "hyper-v-rs (clean)".
+    to delete instead of auto-discovering fallback entries named "palepale-v (clean)".
 
 .PARAMETER EspLetter
     Unused drive letter for temporarily mounting the EFI System Partition (e.g. "Z:").
@@ -30,7 +30,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$BcdDescription = "hyper-v-rs (clean)"
+$BcdDescription = "palepale-v (clean)"
 $LoaderRelPath  = "\EFI\hyper-reV\uefi-boot-standalone.efi"
 
 function Test-IsAdministrator {

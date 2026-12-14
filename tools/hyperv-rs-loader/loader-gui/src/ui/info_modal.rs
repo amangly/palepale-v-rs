@@ -401,12 +401,11 @@ impl RenderOnce for InfoModal {
                 && !stroke.modifiers.control
                 && !stroke.modifiers.alt
                 && !stroke.modifiers.platform
+                && let Some(trap) = trap_for_keys.as_ref()
             {
-                if let Some(trap) = trap_for_keys.as_ref() {
-                    trap.cycle(stroke.modifiers.shift, window);
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
+                trap.cycle(stroke.modifiers.shift, window);
+                window.prevent_default();
+                cx.stop_propagation();
             }
         });
 

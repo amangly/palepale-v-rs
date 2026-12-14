@@ -69,6 +69,52 @@ static IS_AMD: SyncCell<bool> = SyncCell::new(false);
 /// cave (`code_cave_hk` in `hyperv.cpp:13`).
 static CODE_CAVE_HK: SyncCell<Hook> = SyncCell::new(Hook::empty());
 
+/// Last diagnostic snapshot recorded by [`place_hooks_with`], flushed to the
+/// `JonasInfo` UEFI runtime variable once `orig_cr3` is restored.
+static LAST_INFO: SyncCell<Option<crate::efi::JonasInfo>> = SyncCell::new(None);
+
+/// Records the diagnostic snapshot for the active [`place_hooks_with`] exit.
+///
+/// # Safety
+/// Must execute in single-core BSP context (or serialized host tests) with no
+/// concurrent readers or writers of [`LAST_INFO`].
+#[inline]
+unsafe fn record_branch_info(
+    branch_id: u8,
+    entry_point: u64,
+    code_base: u64,
+    code_size: u64,
+    handler_off: u64,
+) {
+    // SAFETY: Caller guarantees single-core BSP (or serialized test) exclusive
+    // access to `LAST_INFO`.
+    unsafe {
+        ptr::write(
+            LAST_INFO.get(),
+            Some(crate::efi::JonasInfo::new(
+                branch_id,
+                entry_point,
+                code_base,
+                code_size,
+                handler_off,
+            )),
+        );
+    }
+}
+
+/// Returns the last [`crate::efi::JonasInfo`] recorded by [`place_hooks_with`].
+///
+/// # Safety
+/// Must execute in single-core BSP context (or serialized host tests) with no
+/// concurrent writers to [`LAST_INFO`].
+#[cfg(any(feature = "debug-markers", test))]
+#[must_use]
+#[inline]
+pub(crate) unsafe fn last_info() -> Option<crate::efi::JonasInfo> {
+    // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+    unsafe { ptr::read(LAST_INFO.get()) }
+}
+
 /// Pure boot-environment snapshot fed into [`BootInfo`] during
 /// [`place_hooks_with`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,14 +310,58 @@ pub(crate) unsafe fn place_hooks_with(
     create_hook: impl FnOnce(*mut u8, *const u8) -> Hook,
     patch_rel_fn: impl FnOnce(*mut u8, *const u8, u32, u32),
 ) -> EfiStatus {
+    let ep_addr = entry_point.addr() as u64;
+    // SAFETY: Caller guarantees single-core BSP (or serialized test) exclusive
+    // access to `LAST_INFO`.
+    unsafe {
+        ptr::write(LAST_INFO.get(), None);
+    }
+
     if entry_point.is_null() {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            crate::hvloader::com1_write_bytes(b"ib-payload: hyper-v entry_point null\r\n");
+        }
+        // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+        unsafe {
+            record_branch_info(1, ep_addr, 0, 0, 0);
+        }
         return EfiStatus::NOT_FOUND;
+    }
+
+    #[cfg(target_os = "uefi")]
+    // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+    unsafe {
+        crate::hvloader::com1_write_hex_line(
+            b"ib-payload: hyper-v entry_point = ",
+            entry_point.addr(),
+        );
     }
 
     let rng = find_exec_range(entry_point.cast::<u8>().cast_const());
     let Some(len) = range_byte_len(rng) else {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            crate::hvloader::com1_write_bytes(b"ib-payload: hyper-v exec range invalid\r\n");
+        }
+        // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+        unsafe {
+            record_branch_info(2, ep_addr, rng.begin.addr() as u64, rng.len() as u64, 0);
+        }
         return EfiStatus::NOT_FOUND;
     };
+
+    let code_base = rng.begin.addr() as u64;
+    let code_size = len as u64;
+
+    #[cfg(target_os = "uefi")]
+    // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+    unsafe {
+        crate::hvloader::com1_write_hex_line(b"ib-payload: hyper-v exec_begin = ", rng.begin.addr());
+        crate::hvloader::com1_write_hex_line(b"ib-payload: hyper-v exec_len = ", len);
+    }
 
     // Bounded read-only scan phase: all `&[u8]` borrows drop at the end of
     // this block before any raw pointer resolution, HVA handoff, or patching.
@@ -296,8 +386,28 @@ pub(crate) unsafe fn place_hooks_with(
     };
 
     let Some((vmexit_off, amd, vmcb_off, curr_cpu_id_gs_off)) = scan_res else {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            crate::hvloader::com1_write_bytes(b"ib-payload: hyper-v vmexit sig not found\r\n");
+        }
+        // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+        unsafe {
+            record_branch_info(3, ep_addr, code_base, code_size, 0);
+        }
         return EfiStatus::NOT_FOUND;
     };
+
+    #[cfg(target_os = "uefi")]
+    // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+    unsafe {
+        crate::hvloader::com1_write_hex_line(b"ib-payload: hyper-v amd = ", usize::from(amd));
+        crate::hvloader::com1_write_hex_line(b"ib-payload: hyper-v vmexit_off = ", vmexit_off);
+        crate::hvloader::com1_write_hex_line(
+            b"ib-payload: hyper-v gs_off = ",
+            curr_cpu_id_gs_off as usize,
+        );
+    }
 
     let rel = vmexit_rel(amd);
     let rva_off = rel.rva_off_u32();
@@ -307,6 +417,10 @@ pub(crate) unsafe fn place_hooks_with(
         .and_then(|start| start.checked_add(size_of::<i32>()))
         .is_none_or(|end| end > len)
     {
+        // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+        unsafe {
+            record_branch_info(4, ep_addr, code_base, code_size, vmexit_off as u64);
+        }
         return EfiStatus::NOT_FOUND;
     }
 
@@ -344,6 +458,15 @@ pub(crate) unsafe fn place_hooks_with(
 
     let vmexit_detour = call_hva_entry(&bi);
     if vmexit_detour.is_null() {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            crate::hvloader::com1_write_bytes(b"ib-payload: hyper-v vmexit_detour null\r\n");
+        }
+        // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+        unsafe {
+            record_branch_info(5, ep_addr, code_base, code_size, vmexit_off as u64);
+        }
         return EfiStatus::NOT_FOUND;
     }
 
@@ -353,10 +476,33 @@ pub(crate) unsafe fn place_hooks_with(
     let Some(trampoline) =
         (unsafe { setup_near_trampoline_with(rng, len, vmexit_detour, create_hook) })
     else {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            crate::hvloader::com1_write_bytes(b"ib-payload: hyper-v code cave not found\r\n");
+        }
+        // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+        unsafe {
+            record_branch_info(6, ep_addr, code_base, code_size, vmexit_off as u64);
+        }
         return EfiStatus::NOT_FOUND;
     };
 
+    #[cfg(target_os = "uefi")]
+    // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+    unsafe {
+        crate::hvloader::com1_write_hex_line(
+            b"ib-payload: hyper-v trampoline = ",
+            trampoline.addr(),
+        );
+    }
+
     patch_rel_fn(vmexit_handler, trampoline.cast_const(), rva_off, rip_off);
+
+    // SAFETY: Caller guarantees single-core BSP (or serialized test) access.
+    unsafe {
+        record_branch_info(0, ep_addr, code_base, code_size, vmexit_off as u64);
+    }
 
     EfiStatus::SUCCESS
 }
@@ -441,6 +587,7 @@ mod test_sync {
             unsafe {
                 ptr::write(super::IS_AMD.get(), false);
                 ptr::write(super::CODE_CAVE_HK.get(), Hook::empty());
+                ptr::write(super::LAST_INFO.get(), None);
             }
             Self { _lock: lock }
         }
@@ -452,6 +599,7 @@ mod test_sync {
             unsafe {
                 ptr::write(super::IS_AMD.get(), false);
                 ptr::write(super::CODE_CAVE_HK.get(), Hook::empty());
+                ptr::write(super::LAST_INFO.get(), None);
             }
         }
     }
@@ -904,6 +1052,11 @@ mod tests {
             )
         };
         assert_eq!(stat_null, EfiStatus::NOT_FOUND);
+        // SAFETY: Serialized by `HypervTestGuard`.
+        assert_eq!(
+            unsafe { last_info() },
+            Some(crate::efi::JonasInfo::new(1, 0, 0, 0, 0))
+        );
 
         // Case B: empty, null, and inverted `CodeRange` values all return NOT_FOUND.
         let buf = AlignedExecBuf::<PAGE_SIZE>::filled(0x90);
@@ -927,6 +1080,17 @@ mod tests {
                 )
             };
             assert_eq!(stat, EfiStatus::NOT_FOUND);
+            // SAFETY: Serialized by `HypervTestGuard`.
+            assert_eq!(
+                unsafe { last_info() },
+                Some(crate::efi::JonasInfo::new(
+                    2,
+                    base.addr() as u64,
+                    bad_rng.begin.addr() as u64,
+                    bad_rng.len() as u64,
+                    0,
+                ))
+            );
         }
 
         // Case C: valid range with code cave + GS offset, but NO VMEXIT handler.
@@ -946,6 +1110,16 @@ mod tests {
         assert_eq!(stat_no_handler, EfiStatus::NOT_FOUND);
         // SAFETY: Serialized by `HypervTestGuard`.
         assert!(!unsafe { ptr::read(IS_AMD.get()) });
+        assert_eq!(
+            unsafe { last_info() },
+            Some(crate::efi::JonasInfo::new(
+                3,
+                base.addr() as u64,
+                base.addr() as u64,
+                PAGE_SIZE as u64,
+                0,
+            ))
+        );
 
         // Case D: valid Intel VMEXIT handler + code cave, but HVA returns null detour.
         // Neither code cave nor VMEXIT call site may be modified.
@@ -964,6 +1138,17 @@ mod tests {
             )
         };
         assert_eq!(stat_null_detour, EfiStatus::NOT_FOUND);
+        // SAFETY: Serialized by `HypervTestGuard`.
+        assert_eq!(
+            unsafe { last_info() },
+            Some(crate::efi::JonasInfo::new(
+                5,
+                base.addr() as u64,
+                base.addr() as u64,
+                PAGE_SIZE as u64,
+                vmexit_off as u64,
+            ))
+        );
         assert_eq!(buf.read_slice(0x400, 16), [0xCC; 16]);
         assert_eq!(buf.read_slice(vmexit_off, 12), orig_site);
 
@@ -983,6 +1168,17 @@ mod tests {
             )
         };
         assert_eq!(stat_short_cave, EfiStatus::NOT_FOUND);
+        // SAFETY: Serialized by `HypervTestGuard`.
+        assert_eq!(
+            unsafe { last_info() },
+            Some(crate::efi::JonasInfo::new(
+                6,
+                base.addr() as u64,
+                base.addr() as u64,
+                PAGE_SIZE as u64,
+                vmexit_off as u64,
+            ))
+        );
         assert_eq!(buf.read_slice(vmexit_off, 12), orig_site);
 
         // Positive control for Case E: restoring the 16th `0xCC` byte makes the
@@ -1006,6 +1202,17 @@ mod tests {
             )
         };
         assert_eq!(stat_fixed, EfiStatus::SUCCESS);
+        // SAFETY: Serialized by `HypervTestGuard`.
+        assert_eq!(
+            unsafe { last_info() },
+            Some(crate::efi::JonasInfo::new(
+                0,
+                base.addr() as u64,
+                base.addr() as u64,
+                PAGE_SIZE as u64,
+                vmexit_off as u64,
+            ))
+        );
         // SAFETY: `vmexit_off` and `0x400` are inside `buf`.
         unsafe {
             assert_eq!(

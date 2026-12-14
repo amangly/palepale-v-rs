@@ -28,7 +28,7 @@ impl Cr0 {
 /// Control Register 3 (`CR3`).
 ///
 /// Holds the 36-bit page-directory / PML4 physical frame number in bits `[47:12]`
-/// (also used by `hyper-v-rs` to transport EPTP / AMD nested CR3 values).
+/// (also used by `palepale-v` to transport EPTP / AMD nested CR3 values).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Cr3(pub u64);

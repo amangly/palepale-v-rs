@@ -1,5 +1,5 @@
+use crate::process::command_no_window;
 use serde::{Deserialize, Serialize};
-use std::process::Command;
 
 /// Snapshot of host CPU, virtualization, Secure Boot, privilege, and OS build state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,7 +236,7 @@ Write-Output "WIN_BUILD=$build"
 "#;
 
     let encoded = encode_utf16le_base64(script);
-    let output = Command::new("powershell")
+    let output = command_no_window("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",

@@ -1,0 +1,5 @@
+# Link the Visual C runtime statically on Windows MSVC host targets so
+# the palepale-v usermode executable does not depend on VCRUNTIME140.dll / the VC++ Redistributable.
+# Scoped to Windows MSVC only; other targets remain unaffected.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

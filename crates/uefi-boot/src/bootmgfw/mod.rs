@@ -406,6 +406,8 @@ unsafe extern "efiapi" fn load_pe_image_detour(
     a14: u64,
     a15: u64,
 ) -> u64 {
+    crate::uefi_log!("ib-payload: winload detour entered");
+
     // SAFETY: Single-core BSP UEFI Boot Services execution; `LOAD_PE_IMAGE_HK`
     // was installed by `place_hooks` before `bootmgfw.efi` started.
     let Some(hk) = (unsafe { ptr::read(LOAD_PE_IMAGE_HK.get()) }) else {
@@ -420,10 +422,14 @@ unsafe extern "efiapi" fn load_pe_image_detour(
     // entry point matching the 15-argument `LoadPeImgFn` ABI.
     let orig_fn: LoadPeImgFn = unsafe { mem::transmute::<*mut u8, LoadPeImgFn>(target_ptr) };
 
+    let mut rearmed = false;
+    #[cfg(feature = "debug-markers")]
+    let stage_30_recorded = core::cell::Cell::new(false);
+
     // SAFETY: Windows Boot Manager upholds `LoadPeImgFn` pointer contracts for
     // `file_info` and `img`, and CPL 0 single-core BSP invariants hold for
     // `Hook::disable`, `Hook::enable`, and `crate::winload::place_hooks`.
-    unsafe {
+    let ret_val = unsafe {
         load_pe_image_detour_with(
             file_info,
             a2,
@@ -445,23 +451,66 @@ unsafe extern "efiapi" fn load_pe_image_detour(
                 hk.disable()
             },
             |fi, p2, p_img, p_sz, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15| {
+                let pre_match = if fi.is_null() {
+                    false
+                } else {
+                    // SAFETY: Windows Boot Manager passes a live, aligned
+                    // `BlFileInfo` whose `raw_file_name` (when non-null) is
+                    // NUL-terminated UTF-16.
+                    (*fi)
+                        .name()
+                        .is_some_and(|name| contains_utf16(name, WINLOAD_NAME_UTF16))
+                };
+                crate::uefi_log!("ib-payload: winload match = {pre_match}");
+                #[cfg(feature = "debug-markers")]
+                if pre_match {
+                    stage_30_recorded.set(true);
+                    crate::efi::record_stage(0x30);
+                }
                 // SAFETY: `hk.disable()` restored the original prologue at `orig_fn`.
-                orig_fn(
+                let status = orig_fn(
                     fi, p2, p_img, p_sz, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15,
-                )
+                );
+                crate::uefi_log!("ib-payload: orig load -> 0x{status:x}");
+                status
             },
             |loaded_img| {
+                #[cfg(feature = "debug-markers")]
+                if !stage_30_recorded.get() {
+                    crate::efi::record_stage(0x30);
+                }
                 // SAFETY: `loaded_img` is the PE base pointer returned by
                 // `bootmgfw.efi`'s `ImgpLoadPeImage` for `winload.efi`.
-                crate::winload::place_hooks(loaded_img)
+                let status = crate::winload::place_hooks(loaded_img);
+                crate::uefi_log!("ib-payload: winload hooks -> 0x{:x}", status.value());
+                #[cfg(feature = "debug-markers")]
+                if status.is_ok() {
+                    crate::efi::record_stage(0x31);
+                }
+                status
             },
             |msg| crate::uefi_log!("{msg}"),
             || {
+                rearmed = true;
                 // SAFETY: `hk` remains valid to re-arm after a non-`winload.efi` call.
                 hk.enable()
             },
         )
+    };
+
+    if !rearmed {
+        // SAFETY: `winload.efi` has been processed once; write the saved
+        // original bytes back to `bootmgfw.efi`'s `ImgpLoadPeImage` site and
+        // clear `LOAD_PE_IMAGE_HK` so `bootmgfw.efi` returns to its unmodified
+        // state.
+        unsafe {
+            hk.disable();
+            ptr::write(LOAD_PE_IMAGE_HK.get(), None);
+        }
+        crate::uefi_log!("ib-payload: restored bootmgfw bytes");
     }
+
+    ret_val
 }
 
 /// Injectable core for `place_hooks` (`bootmgfw.cpp:87-98`).
@@ -497,17 +546,39 @@ where
 
     // End the shared `&[u8]` / `ImageRef` borrow strictly before `install_hook`
     // writes through `img_base` (`docs/PORTING.md` §5 #42, #74).
-    let target_off = {
+    let (target_off, sig_bytes, sig_len) = {
         // SAFETY: Caller guarantees `[img_base, img_base + img_size)` is a
         // single live allocation of initialized readable bytes with no
         // concurrent writes.
         let bytes = unsafe { slice::from_raw_parts(img_base.cast_const(), img_size) };
-        find_load_pe_img_offset(bytes)
+        let Some(off) = find_load_pe_img_offset(bytes) else {
+            return EfiStatus::NOT_FOUND;
+        };
+        let avail = (bytes.len() - off).min(16);
+        let mut preview = [0u8; 16];
+        preview[..avail].copy_from_slice(&bytes[off..off + avail]);
+        (off, preview, avail)
     };
 
-    let Some(target_off) = target_off else {
-        return EfiStatus::NOT_FOUND;
-    };
+    crate::uefi_log!("ib-payload: sig offset = 0x{target_off:x}");
+    let mut hex_buf = [0u8; 48];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while idx < sig_len {
+        if idx > 0 {
+            hex_buf[pos] = b' ';
+            pos += 1;
+        }
+        let b = sig_bytes[idx];
+        hex_buf[pos] = HEX[(b >> 4) as usize];
+        hex_buf[pos + 1] = HEX[(b & 0x0f) as usize];
+        pos += 2;
+        idx += 1;
+    }
+    if let Ok(hex_str) = core::str::from_utf8(&hex_buf[..pos]) {
+        crate::uefi_log!("ib-payload: sig bytes = {hex_str}");
+    }
 
     // SAFETY: `find_load_pe_img_offset` verified
     // `target_off + STUB_SIZE <= img_size`, so `img_base.add(target_off)` stays
@@ -553,7 +624,7 @@ unsafe fn place_hooks(bootmgfw: &Image) -> EfiStatus {
 }
 
 /// `EFI_INTERFACE_TYPE::EFI_NATIVE_INTERFACE` (`UefiSpec.h`).
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 const EFI_NATIVE_INTERFACE: u32 = 0;
 
 /// Private UEFI protocol GUID for the explicit `ib-payload` <-> `ib-loader`
@@ -561,7 +632,7 @@ const EFI_NATIVE_INTERFACE: u32 = 0;
 ///
 /// Integration contract: must remain byte-for-byte identical to
 /// `IB_BOOTMGFW_HOOK_GUID` in `secure-chain/crates/ib-loader/src/bootmgfw.rs`.
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 pub const IB_BOOTMGFW_HOOK_GUID: crate::efi::raw::Guid = crate::efi::raw::Guid::new(
     0x4a8b_3e12,
     0x7c94,
@@ -570,7 +641,7 @@ pub const IB_BOOTMGFW_HOOK_GUID: crate::efi::raw::Guid = crate::efi::raw::Guid::
 );
 
 /// Function pointer type stored in [`IbBootmgfwHookProtocol::hook_bootmgfw`].
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 pub type IbHookBootmgfwFn =
     unsafe extern "efiapi" fn(image_handle: crate::efi::Handle) -> EfiStatus;
 
@@ -582,7 +653,7 @@ pub type IbHookBootmgfwFn =
 /// Integration contract: ABI layout and [`IB_BOOTMGFW_HOOK_GUID`] must remain
 /// identical to `IbBootmgfwHookProtocol` in
 /// `secure-chain/crates/ib-loader/src/bootmgfw.rs`.
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct IbBootmgfwHookProtocol {
@@ -594,7 +665,7 @@ pub struct IbBootmgfwHookProtocol {
 /// Static protocol table installed on `crate::efi::image_handle()` by
 /// [`arm_ib_chainload_hook`]. Outlives the payload entry point under
 /// `ib-loader`'s `resident-payload` mode.
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 static IB_BOOTMGFW_HOOK_PROTO: SyncCell<IbBootmgfwHookProtocol> =
     SyncCell::new(IbBootmgfwHookProtocol {
         hook_bootmgfw: ib_hook_bootmgfw,
@@ -605,7 +676,7 @@ static IB_BOOTMGFW_HOOK_PROTO: SyncCell<IbBootmgfwHookProtocol> =
 /// Logs invocation, wraps `image_handle` in [`Image::from_handle`], invokes
 /// `place_hooks_fn(&img)`, logs the returned status in uppercase hex, and
 /// returns that status verbatim.
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 fn ib_hook_bootmgfw_with<FPlace>(
     image_handle: crate::efi::Handle,
     place_hooks_fn: FPlace,
@@ -630,7 +701,7 @@ where
 /// - Must be invoked pre-`ExitBootServices` on the single-core BSP at CPL 0
 ///   with `image_handle` identifying a freshly loaded, quiescent `bootmgfw.efi`
 ///   image and all [`place_hooks`] / [`Hook::create`] preconditions satisfied.
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 unsafe extern "efiapi" fn ib_hook_bootmgfw(image_handle: crate::efi::Handle) -> EfiStatus {
     ib_hook_bootmgfw_with(image_handle, |img| {
         // SAFETY: Caller (`ib-loader`) upholds single-core BSP
@@ -652,7 +723,7 @@ unsafe extern "efiapi" fn ib_hook_bootmgfw(image_handle: crate::efi::Handle) -> 
 ///   table valid for the duration of this call.
 /// - `proto` must outlive the protocol installation (e.g. `'static` storage
 ///   retained until `UninstallProtocolInterface`).
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 unsafe fn arm_ib_chainload_hook_with(
     bs: *mut crate::efi::raw::BootServices,
     handle: crate::efi::Handle,
@@ -691,7 +762,7 @@ unsafe fn arm_ib_chainload_hook_with(
 ///   `ib-loader` invokes and uninstalls the protocol, and with `place_hooks` /
 ///   `Hook::create` CPL 0 `CR0.WP` preconditions satisfied for the eventual
 ///   `bootmgfw.efi` patch.
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 pub unsafe fn arm_ib_chainload_hook() -> EfiStatus {
     let bs = crate::efi::boot_services();
     let handle = crate::efi::image_handle();
@@ -719,6 +790,395 @@ pub unsafe fn arm_ib_chainload_hook() -> EfiStatus {
         );
     }
     status
+}
+
+#[cfg(feature = "bs-startimage-hook")]
+type StartImageFn = unsafe extern "efiapi" fn(
+    image_handle: crate::efi::Handle,
+    exit_data_size: *mut usize,
+    exit_data: *mut *mut u16,
+) -> EfiStatus;
+
+#[cfg(feature = "bs-startimage-hook")]
+static ORIG_START_IMAGE: SyncCell<Option<StartImageFn>> = SyncCell::new(None);
+
+#[cfg(feature = "bs-startimage-hook")]
+static START_IMAGE_HOOK_FIRED: SyncCell<bool> = SyncCell::new(false);
+
+#[cfg(feature = "bs-startimage-hook")]
+static START_IMAGE_DETOUR_ENTERED: SyncCell<bool> = SyncCell::new(false);
+
+/// Writes `BootServices->start_image` through the `CR0.WP`-protected copy and
+/// refreshes [`raw::BootServices`]'s header CRC32 so the modified table stays
+/// self-consistent for firmware consumers.
+///
+/// # Safety
+/// - Must run pre-`ExitBootServices` on the single-core BSP at CPL 0 with the
+///   live Boot Services table.
+/// - Must satisfy [`crate::arch::write_protected`] preconditions for the table
+///   header and `start_image` slot.
+#[cfg(feature = "bs-startimage-hook")]
+unsafe fn write_start_image(bs: *mut crate::efi::raw::BootServices, next: StartImageFn) {
+    // SAFETY: Caller upholds `write_protected` preconditions for the live table.
+    unsafe {
+        crate::arch::write_protected(
+            ptr::addr_of_mut!((*bs).start_image).cast::<u8>(),
+            ptr::addr_of!(next).cast::<u8>(),
+            core::mem::size_of::<StartImageFn>(),
+        );
+    }
+
+    // SAFETY: `bs` is the live table; `calculate_crc32` is installed by firmware.
+    let calc = unsafe { ptr::addr_of!((*bs).calculate_crc32).read() };
+    // SAFETY: The header CRC32 field is part of the same live table.
+    unsafe {
+        ptr::write(ptr::addr_of_mut!((*bs).hdr.crc32), 0u32);
+    }
+
+    let mut crc: u32 = 0;
+    // SAFETY: The whole table is readable for the duration of this call.
+    let stat = unsafe {
+        calc(
+            bs.cast_const().cast::<core::ffi::c_void>(),
+            core::mem::size_of::<crate::efi::raw::BootServices>(),
+            &raw mut crc,
+        )
+    };
+    if stat.is_ok() {
+        // SAFETY: The header CRC32 field is part of the same live table.
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*bs).hdr.crc32), crc);
+        }
+    }
+}
+
+#[cfg(feature = "bs-startimage-hook")]
+const BOOTMGFW_FILE_NAME_ASCII: &[u8] = b"bootmgfw";
+
+#[cfg(feature = "bs-startimage-hook")]
+const MAX_STARTIMAGE_DP_NODES: usize = 4096;
+
+#[cfg(feature = "bs-startimage-hook")]
+unsafe fn device_path_contains_bootmgfw(
+    file_path: *const crate::efi::raw::DevicePathProtocol,
+) -> bool {
+    if file_path.is_null() {
+        return false;
+    }
+
+    let base = file_path.cast::<u8>();
+    let mut offset = 0usize;
+    let mut nodes = 0usize;
+
+    loop {
+        if nodes >= MAX_STARTIMAGE_DP_NODES {
+            return false;
+        }
+        let Some(header_end) = offset.checked_add(crate::efi::raw::END_DEVICE_PATH_LENGTH) else {
+            return false;
+        };
+        if header_end > isize::MAX as usize {
+            return false;
+        }
+
+        // SAFETY: Caller guarantees non-null `file_path` points to a live,
+        // readable UEFI device path sequence; `u8` reads have alignment 1.
+        let (ty, sub_ty, len_lo, len_hi) = unsafe {
+            (
+                ptr::read(base.add(offset)),
+                ptr::read(base.add(offset + 1)),
+                ptr::read(base.add(offset + 2)),
+                ptr::read(base.add(offset + 3)),
+            )
+        };
+        let node_len = u16::from_le_bytes([len_lo, len_hi]) as usize;
+
+        if ty == crate::efi::raw::END_DEVICE_PATH_TYPE
+            && sub_ty == crate::efi::raw::END_ENTIRE_DEVICE_PATH_SUBTYPE
+        {
+            return false;
+        }
+
+        if node_len < crate::efi::raw::END_DEVICE_PATH_LENGTH {
+            return false;
+        }
+        let Some(next) = offset.checked_add(node_len) else {
+            return false;
+        };
+        if next > isize::MAX as usize {
+            return false;
+        }
+
+        if ty == crate::efi::raw::MEDIA_DEVICE_PATH
+            && sub_ty == crate::efi::raw::MEDIA_FILEPATH_DP
+        {
+            let payload_len = node_len - crate::efi::raw::END_DEVICE_PATH_LENGTH;
+            let unit_count = payload_len / 2;
+            // SAFETY: `header_end <= next <= isize::MAX as usize` within the
+            // live UEFI device path node.
+            let payload = unsafe { base.add(header_end) };
+
+            let mut str_len = 0usize;
+            while str_len < unit_count {
+                // SAFETY: `2 * str_len + 1 < payload_len`, inside this node.
+                let unit = unsafe {
+                    let lo = ptr::read(payload.add(str_len * 2));
+                    let hi = ptr::read(payload.add(str_len * 2 + 1));
+                    u16::from_le_bytes([lo, hi])
+                };
+                if unit == 0 {
+                    break;
+                }
+                str_len += 1;
+            }
+
+            let needle = BOOTMGFW_FILE_NAME_ASCII;
+            if str_len >= needle.len() {
+                let max_start = str_len - needle.len();
+                let mut start = 0usize;
+                while start <= max_start {
+                    let mut matched = true;
+                    let mut j = 0usize;
+                    while j < needle.len() {
+                        // SAFETY: `start + j < str_len <= unit_count`.
+                        let unit = unsafe {
+                            let idx = (start + j) * 2;
+                            let lo = ptr::read(payload.add(idx));
+                            let hi = ptr::read(payload.add(idx + 1));
+                            u16::from_le_bytes([lo, hi])
+                        };
+                        let lower = if unit <= 0x7F {
+                            (unit as u8).to_ascii_lowercase() as u16
+                        } else {
+                            unit
+                        };
+                        if lower != needle[j] as u16 {
+                            matched = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if matched {
+                        return true;
+                    }
+                    start += 1;
+                }
+            }
+        }
+
+        offset = next;
+        nodes += 1;
+    }
+}
+
+#[cfg(feature = "bs-startimage-hook")]
+unsafe fn log_start_image_file_path(file_path: *const crate::efi::raw::DevicePathProtocol) {
+    if file_path.is_null() {
+        crate::uefi_log!("ib-payload: path = <null>");
+        return;
+    }
+
+    let base = file_path.cast::<u8>();
+    let mut offset = 0usize;
+    let mut nodes = 0usize;
+    let mut filepath_dist: Option<usize> = None;
+    let mut total_bytes: Option<usize> = None;
+    let mut first_hdr: Option<(u8, u8, usize)> = None;
+
+    loop {
+        if nodes >= MAX_STARTIMAGE_DP_NODES {
+            break;
+        }
+        let Some(header_end) = offset.checked_add(crate::efi::raw::END_DEVICE_PATH_LENGTH) else {
+            break;
+        };
+        if header_end > isize::MAX as usize {
+            break;
+        }
+
+        // SAFETY: Caller guarantees non-null `file_path` points to a live,
+        // readable UEFI device path sequence; `u8` reads have alignment 1.
+        let (ty, sub_ty, len_lo, len_hi) = unsafe {
+            (
+                ptr::read(base.add(offset)),
+                ptr::read(base.add(offset + 1)),
+                ptr::read(base.add(offset + 2)),
+                ptr::read(base.add(offset + 3)),
+            )
+        };
+        let node_len = u16::from_le_bytes([len_lo, len_hi]) as usize;
+        if first_hdr.is_none() {
+            first_hdr = Some((ty, sub_ty, node_len));
+        }
+
+        if ty == crate::efi::raw::END_DEVICE_PATH_TYPE
+            && sub_ty == crate::efi::raw::END_ENTIRE_DEVICE_PATH_SUBTYPE
+        {
+            total_bytes = Some(header_end);
+            break;
+        }
+
+        if node_len < crate::efi::raw::END_DEVICE_PATH_LENGTH {
+            break;
+        }
+        let Some(next) = offset.checked_add(node_len) else {
+            break;
+        };
+        if next > isize::MAX as usize {
+            break;
+        }
+
+        if filepath_dist.is_none()
+            && ty == crate::efi::raw::MEDIA_DEVICE_PATH
+            && sub_ty == crate::efi::raw::MEDIA_FILEPATH_DP
+        {
+            filepath_dist = Some(offset);
+        }
+
+        offset = next;
+        nodes += 1;
+    }
+
+    let mut buf = [0u8; 256];
+    let max_units = match total_bytes {
+        Some(len) => (len / 2).min(200),
+        None => 200,
+    };
+    let mut i = 0usize;
+    while i < max_units {
+        // SAFETY: Reading up to 200 UTF-16LE code units via byte reads
+        // (alignment 1) from the non-null `file_path` pointer.
+        let unit = unsafe {
+            let lo = ptr::read(base.add(i * 2));
+            let hi = ptr::read(base.add(i * 2 + 1));
+            u16::from_le_bytes([lo, hi])
+        };
+        buf[i] = if (0x20..=0x7E).contains(&unit) {
+            unit as u8
+        } else {
+            b'.'
+        };
+        i += 1;
+    }
+    buf[i] = 0;
+
+    if let Ok(path_str) = core::str::from_utf8(&buf[..i]) {
+        crate::uefi_log!("ib-payload: path = {path_str}");
+    }
+
+    if let Some(dist) = filepath_dist {
+        crate::uefi_log!("ib-payload: filepath node dist = {dist}");
+    } else if let Some((ty, sub_ty, node_len)) = first_hdr {
+        crate::uefi_log!(
+            "ib-payload: filepath node dist = none (first=0x{ty:02x}/0x{sub_ty:02x} len={node_len} nodes={nodes})"
+        );
+    }
+}
+
+#[cfg(feature = "bs-startimage-hook")]
+unsafe extern "efiapi" fn bs_start_image_detour(
+    image_handle: crate::efi::Handle,
+    exit_data_size: *mut usize,
+    exit_data: *mut *mut u16,
+) -> EfiStatus {
+    if !unsafe { ptr::read(START_IMAGE_DETOUR_ENTERED.get()) } {
+        // SAFETY: Single-core BSP execution; mark first detour entry logged.
+        unsafe {
+            ptr::write(START_IMAGE_DETOUR_ENTERED.get(), true);
+        }
+        crate::uefi_log!("ib-payload: bs_start_image_detour entered");
+    }
+
+    // SAFETY: Single-core BSP pre-`ExitBootServices` execution; `ORIG_START_IMAGE`
+    // was saved before installing this detour in `BootServices->StartImage`.
+    let Some(orig) = (unsafe { ptr::read(ORIG_START_IMAGE.get()) }) else {
+        return EfiStatus::ABORTED;
+    };
+
+    let img = Image::from_handle(image_handle);
+    let is_bootmgfw = if image_handle.is_null() {
+        false
+    } else {
+        match img.info() {
+            Ok(info_ptr) => {
+                crate::uefi_log!("ib-payload: detour info ok");
+                // SAFETY: `info_ptr` is a valid `LoadedImageProtocol` pointer
+                // returned by `HandleProtocol`.
+                let file_path = unsafe { ptr::addr_of!((*info_ptr).file_path).read() };
+                // SAFETY: When non-null, `file_path` is firmware-owned UEFI
+                // device path memory for `image_handle`.
+                unsafe { log_start_image_file_path(file_path.cast_const()) };
+                // SAFETY: When non-null, `file_path` is firmware-owned UEFI
+                // device path memory for `image_handle`.
+                unsafe { device_path_contains_bootmgfw(file_path.cast_const()) }
+            }
+            Err(status) => {
+                let code = status.value();
+                crate::uefi_log!("ib-payload: detour info err 0x{code:x}");
+                false
+            }
+        }
+    };
+    crate::uefi_log!("ib-payload: detour path match = {is_bootmgfw}");
+
+    if is_bootmgfw && !unsafe { ptr::read(START_IMAGE_HOOK_FIRED.get()) } {
+        #[cfg(feature = "debug-markers")]
+        crate::efi::record_stage(0x20);
+        // SAFETY: Single-core BSP execution; mark one-shot flag true and
+        // restore `BootServices->StartImage` before placing hooks and calling
+        // the original `StartImage`.
+        unsafe {
+            ptr::write(START_IMAGE_HOOK_FIRED.get(), true);
+        }
+        let bs = crate::efi::boot_services();
+        if !bs.is_null() {
+            // SAFETY: `bs` is the live UEFI Boot Services table; restore the
+            // original `StartImage` function pointer and refresh the table CRC.
+            unsafe {
+                write_start_image(bs, orig);
+            }
+        }
+        // SAFETY: Caller/firmware upholds pre-`ExitBootServices` BSP CPL 0
+        // preconditions for `place_hooks` on the quiescent `bootmgfw.efi`
+        // image before transferring control to its entry point.
+        let status = unsafe { place_hooks(&img) };
+        crate::uefi_log!("ib-payload: place_hooks -> 0x{:x}", status.value());
+        #[cfg(feature = "debug-markers")]
+        if status.is_ok() {
+            crate::efi::record_stage(0x21);
+        }
+    } else {
+        crate::uefi_log!("ib-payload: detour forwarding without match");
+    }
+
+    // SAFETY: Forwarding all arguments verbatim to the saved original `StartImage`.
+    unsafe { orig(image_handle, exit_data_size, exit_data) }
+}
+
+/// Saves `BootServices->StartImage` into a static, installs
+/// `bs_start_image_detour` into that slot, installs the existing hook protocol,
+/// and returns [`EfiStatus::SUCCESS`].
+///
+/// # Safety
+/// - Must run pre-`ExitBootServices` on the single-core BSP after
+///   `efi::init_tables`, with the image kept resident while the hook is armed.
+#[cfg(feature = "bs-startimage-hook")]
+pub unsafe fn install_bs_startimage_hook() -> EfiStatus {
+    let bs = crate::efi::boot_services();
+    if !bs.is_null() {
+        // SAFETY: `bs` is the live UEFI Boot Services table on the single-core BSP.
+        unsafe {
+            let orig = ptr::addr_of!((*bs).start_image).read();
+            ptr::write(ORIG_START_IMAGE.get(), Some(orig));
+            ptr::write(START_IMAGE_HOOK_FIRED.get(), false);
+            ptr::write(START_IMAGE_DETOUR_ENTERED.get(), false);
+            write_start_image(bs, bs_start_image_detour);
+        }
+    }
+
+    // SAFETY: Caller upholds `arm_ib_chainload_hook` preconditions.
+    let _ = unsafe { arm_ib_chainload_hook() };
+    EfiStatus::SUCCESS
 }
 
 /// Injectable core for [`start_hooked`] (`start_original_manager` in
@@ -897,7 +1357,7 @@ const _: () = {
     let _: LoadPeImgFn = load_pe_image_detour;
 };
 
-#[cfg(any(feature = "ib-payload", test))]
+#[cfg(any(feature = "ib-payload", feature = "bs-startimage-hook", test))]
 const _: () = {
     assert!(size_of::<IbBootmgfwHookProtocol>() == size_of::<IbHookBootmgfwFn>());
     assert!(size_of::<IbBootmgfwHookProtocol>() == 8);
@@ -1566,6 +2026,7 @@ mod tests {
     struct MockEfiFile {
         protocol: raw::FileProtocol,
         data: Vec<u8>,
+        read_pos: usize,
         written: Vec<u8>,
         info_bytes: Vec<u8>,
         set_info_bytes: Vec<u8>,
@@ -1580,13 +2041,21 @@ mod tests {
     ) -> EfiStatus {
         let mock = this.cast::<MockEfiFile>();
         // SAFETY: `this` points to `MockEfiFile.protocol` at offset 0.
-        let st = unsafe { &*mock };
+        let st = unsafe { &mut *mock };
         // SAFETY: `buffer_size` is a valid in/out pointer from `File::read`.
         let req = unsafe { ptr::read(buffer_size) };
-        let to_copy = req.min(st.data.len());
+        let avail = st.data.len().saturating_sub(st.read_pos);
+        let to_copy = req.min(avail);
         // SAFETY: `buffer` is valid for `to_copy` writable bytes.
         unsafe {
-            ptr::copy_nonoverlapping(st.data.as_ptr(), buffer.cast::<u8>(), to_copy);
+            if to_copy > 0 {
+                ptr::copy_nonoverlapping(
+                    st.data.as_ptr().add(st.read_pos),
+                    buffer.cast::<u8>(),
+                    to_copy,
+                );
+                st.read_pos += to_copy;
+            }
             ptr::write(buffer_size, to_copy);
         }
         EfiStatus::SUCCESS
@@ -1691,6 +2160,7 @@ mod tests {
         let boot_cell = UnsafeCell::new(MockEfiFile {
             protocol: proto,
             data: vec![0xEE; 4],
+            read_pos: 0,
             written: Vec::new(),
             info_bytes: make_file_info_buf(
                 4,
@@ -1709,6 +2179,7 @@ mod tests {
         let orig_cell = UnsafeCell::new(MockEfiFile {
             protocol: proto,
             data: orig_payload.clone(),
+            read_pos: 0,
             written: Vec::new(),
             info_bytes: make_file_info_buf(
                 orig_payload.len() as u64,

@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Builds and assembles the plug-and-play hyper-v-rs dist/ bundle.
+    Builds and assembles the plug-and-play palepale-v dist/ bundle.
 
 .DESCRIPTION
     Reproducibly cleans dist/, builds all pure-Rust release artifacts (usermode,
@@ -178,9 +178,9 @@ Copy-RequiredFile `
 # 8. Write dist/README.md
 Write-Host "==> Writing dist/README.md"
 $readmeContent = @'
-# hyper-v-rs Clean-BCD Distribution Bundle
+# palepale-v Clean-BCD Distribution Bundle
 
-Plug-and-play release bundle for the `hyper-v-rs` standalone UEFI loader, Ring -1 Hyper-V attachment, clean-BCD installer/CLI/GUI, and usermode REPL.
+Plug-and-play release bundle for the `palepale-v` standalone UEFI loader, Ring -1 Hyper-V attachment, clean-BCD installer/CLI/GUI, and usermode REPL.
 
 > **Research notice:** This is an authorized self-research tool intended solely for use on the user's own machine. It has not been hardware-validated beyond this host.
 
@@ -209,7 +209,7 @@ Plug-and-play release bundle for the `hyper-v-rs` standalone UEFI loader, Ring -
 
 ## Clean 2-Entry BCD Model
 
-- Keeps a clean 2-entry firmware boot layout: **`hyper-v-rust`** (pointing to `\EFI\hyper-reV\uefi-boot-standalone.efi`) alongside your untouched, safe **Windows Boot Manager** (`\EFI\Microsoft\Boot\bootmgfw.efi` is never modified or renamed).
+- Keeps a clean 2-entry firmware boot layout: **`palepale-v (clean)`** (pointing to `\EFI\hyper-reV\uefi-boot-standalone.efi`) alongside your untouched, safe **Windows Boot Manager** (`\EFI\Microsoft\Boot\bootmgfw.efi` is never modified or renamed).
 - Automatically **reuses an existing firmware BCD entry** whose path is already `\EFI\hyper-reV\uefi-boot-standalone.efi` if present (only creating a fallback entry if none exists).
 - Uses one-shot `{fwbootmgr} bootsequence` so the machine boots through the standalone loader **once** and **auto-reverts** to normal Windows on subsequent boots.
 - **Secure Boot must be disabled** while booting the unsigned standalone EFI loader.

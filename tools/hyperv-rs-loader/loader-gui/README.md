@@ -1,10 +1,10 @@
-# `loader-gui` — Glassmorphism Control Panel & Usermode REPL for `hyper-v-rs`
+# `loader-gui` — Desktop Control Panel & CLI for `palepale-v`
 
 Standalone Rust 2024 desktop app built with [`gpui`](https://crates.io/crates/gpui) (`0.2.2`) over [`../loader-core`](../loader-core).
 
 ## Launch Requirement (Automatic High-Integrity Self-Elevation)
 
-> **Self-elevating startup:** `hyper-v-rs-loader.exe` declares `requireAdministrator` in its embedded Windows manifest **and** performs an automatic integrity-level bootstrap at startup (GUI mode and privileged CLI subcommands such as `detect`, `status`, `plan-install`, `sc-detect`, `sc-plan-install`, `sc-plan-revert`).
+> **Self-elevating startup:** `loader-gui.exe` declares `requireAdministrator` in its embedded Windows manifest **and** performs an automatic integrity-level bootstrap at startup (GUI mode and privileged CLI subcommands such as `detect`, `status`, `plan-install`).
 >
 > When the binary lives under a Low-integrity NTFS directory (such as `dist\` with `Mandatory Label\Low Mandatory Level:(OI)(CI)`), Windows pins the process to Low integrity even if run as Administrator. On detecting integrity below High (or non-elevated status), the loader stages a SHA-256-verified copy to `%LOCALAPPDATA%\hyper-v-rs-loader\hyper-v-rs-loader.exe` (inheriting Medium integrity and shedding Low), relaunches it elevated via `runas` with an anti-loop sentinel (`HVRS_ELEVATED=1` / `--hvrs-elevated`), and proceeds normally once at High integrity.
 >

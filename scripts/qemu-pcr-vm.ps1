@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Isolated WSL2 + swtpm 2.0 + QEMU (tpm-crb) + OVMF measured-boot PCR 0-7
-  replay comparison harness for hyper-v-rs Phase H.
+  replay comparison harness for palepale-v Phase H.
 
 .DESCRIPTION
   Runs strictly inside isolated QEMU VMs hosted inside WSL2 Ubuntu (distro:

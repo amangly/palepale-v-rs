@@ -1,6 +1,6 @@
-//! Windows integrity-level & UAC self-elevation bootstrap for `hyper-v-rs-loader`.
+//! Windows integrity-level & UAC self-elevation bootstrap for `palepale-v` (`loader-gui.exe`).
 //!
-//! When `hyper-v-rs-loader.exe` resides under a Low-integrity NTFS directory
+//! When `loader-gui.exe` resides under a Low-integrity NTFS directory
 //! (such as a `dist\` folder carrying `Mandatory Label\Low Mandatory Level:(OI)(CI)`),
 //! Windows caps the process token to Low integrity even when the executable's
 //! manifest requests `requireAdministrator` and the user runs as Administrator.
@@ -156,7 +156,7 @@ impl TokenPrivilegeInfo {
     }
 }
 
-/// High-level invocation mode of `hyper-v-rs-loader.exe`.
+/// High-level invocation mode of `palepale-v` (`loader-gui.exe`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
     Gui,
@@ -247,7 +247,7 @@ pub fn cli_subcommand_needs_elevation(clean_args: &[String]) -> bool {
     let mut subcmd: Option<&str> = None;
     while idx < clean_args.len() {
         match clean_args[idx].as_str() {
-            "--port-root" | "--dist" => {
+            "--port-root" => {
                 idx += 2;
                 continue;
             }
@@ -262,10 +262,7 @@ pub fn cli_subcommand_needs_elevation(clean_args: &[String]) -> bool {
         }
     }
 
-    matches!(
-        subcmd,
-        Some("detect" | "status" | "plan-install" | "sc-detect" | "sc-plan-install" | "sc-plan-revert")
-    )
+    matches!(subcmd, Some("detect" | "status" | "plan-install"))
 }
 
 /// Pure elevation-decision function evaluated at startup.
@@ -643,7 +640,7 @@ fn encode_utf16le_base64(input: &str) -> String {
     out
 }
 
-/// Entry-point bootstrap called at the very start of `hyper-v-rs-loader.exe`.
+/// Entry-point bootstrap called at the very start of `palepale-v` (`loader-gui.exe`).
 ///
 /// Handles both GUI mode (empty `raw_args`) and CLI mode (non-empty `raw_args`).
 /// When already running at High integrity with Admin elevation, or when running
@@ -1459,14 +1456,7 @@ mod tests {
             decide_elevation(LaunchMode::Gui, &[], medium, false),
             ElevationDecision::RelaunchElevated
         );
-        for sub in [
-            "detect",
-            "status",
-            "plan-install",
-            "sc-detect",
-            "sc-plan-install",
-            "sc-plan-revert",
-        ] {
+        for sub in ["detect", "status", "plan-install"] {
             assert_eq!(
                 decide_elevation(
                     LaunchMode::Cli,

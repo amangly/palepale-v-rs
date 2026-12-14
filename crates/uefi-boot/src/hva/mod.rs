@@ -82,9 +82,10 @@ pub const HVA_PATH_STANDALONE: &[u16] = &[
 ///
 /// Matches `insecure-boot`'s self-erasing ESP-root naming convention
 /// (`\ib-load.efi`, `\ib-bootmgfw.efi`, `\ib-config.bin`) and the ESP staging
-/// path emitted by `loader-core::secure_chain` (`\ib-hva.dll`). Opened with
-/// [`FileMode::ALL`] and deleted immediately after reading so zero staged files
-/// remain on the ESP before `ib-loader` starts `bootmgfw.efi`.
+/// path (`\ib-hva.dll`). Verified via a
+/// read-only existence probe, then reopened with [`FileMode::ALL`] and deleted
+/// immediately after reading so zero staged files remain on the ESP before
+/// `ib-loader` starts `bootmgfw.efi`.
 ///
 /// Exact UTF-16LE NUL-terminated string: `\ib-hva.dll\0`.
 pub const HVA_PATH_IB_PAYLOAD: &[u16] = &[
@@ -225,25 +226,56 @@ pub const fn payload_open_params(standalone: bool) -> (&'static [u16], u64, u64,
 /// - [`PayloadMode::Standalone`]: opens [`HVA_PATH_STANDALONE`] with
 ///   [`FileMode::READ`] and [`FileAttr::FILE_SYSTEM`], reads all bytes via
 ///   `read_file`, and does **not** invoke `delete_file`.
-/// - [`PayloadMode::Standard`]: opens [`HVA_PATH_STANDARD`] with
-///   [`FileMode::ALL`] and [`FileAttr::FILE_SYSTEM`], reads all bytes via
-///   `read_file`, and unconditionally invokes `delete_file` before returning
-///   the read result.
-/// - [`PayloadMode::IbPayload`]: opens [`HVA_PATH_IB_PAYLOAD`] (`\ib-hva.dll`)
-///   with [`FileMode::ALL`] and [`FileAttr::FILE_SYSTEM`], reads all bytes via
-///   `read_file`, and unconditionally invokes `delete_file` before returning
-///   the read result.
+/// - [`PayloadMode::Standard`]: probes [`HVA_PATH_STANDARD`] with
+///   [`FileMode::READ`] and [`FileAttr::FILE_SYSTEM`] (returning any error
+///   immediately without creating the file), closes that probe handle, reopens
+///   the same path with [`FileMode::ALL`] and [`FileAttr::FILE_SYSTEM`], reads
+///   all bytes via `read_file`, and unconditionally invokes `delete_file`
+///   before returning the read result.
+/// - [`PayloadMode::IbPayload`]: probes [`HVA_PATH_IB_PAYLOAD`] (`\ib-hva.dll`)
+///   with [`FileMode::READ`] and [`FileAttr::FILE_SYSTEM`] (returning any error
+///   immediately without creating the file), closes that probe handle, reopens
+///   the same path with [`FileMode::ALL`] and [`FileAttr::FILE_SYSTEM`], reads
+///   all bytes via `read_file`, and unconditionally invokes `delete_file`
+///   before returning the read result.
 pub fn read_payload_for_mode_with<FHandle>(
     mode: PayloadMode,
-    open_file: impl FnOnce(&'static [u16], u64, u64) -> Result<FHandle, EfiStatus>,
+    mut open_file: impl FnMut(&'static [u16], u64, u64) -> Result<FHandle, EfiStatus>,
     read_file: impl FnOnce(&FHandle) -> Result<Vec<u8>, EfiStatus>,
     delete_file: impl FnOnce(&mut FHandle) -> EfiStatus,
 ) -> Result<Vec<u8>, EfiStatus> {
     let (path, open_mode, attr, should_delete) = payload_open_params_for_mode(mode);
-    let mut file = open_file(path, open_mode, attr)?;
+    if (open_mode & FileMode::CREATE) != 0 {
+        let probe = match open_file(path, FileMode::READ, attr) {
+            Ok(f) => {
+                crate::uefi_log!(
+                    "hva: probe open mode=0x{:x} attr=0x{:x} ok",
+                    FileMode::READ,
+                    attr
+                );
+                f
+            }
+            Err(stat) => {
+                crate::uefi_log!("hva: probe open stat=0x{:x}", stat.value());
+                return Err(stat);
+            }
+        };
+        drop(probe);
+    }
+    let mut file = match open_file(path, open_mode, attr) {
+        Ok(f) => {
+            crate::uefi_log!("hva: open mode=0x{:x} attr=0x{:x} ok", open_mode, attr);
+            f
+        }
+        Err(stat) => {
+            crate::uefi_log!("hva: open stat=0x{:x}", stat.value());
+            return Err(stat);
+        }
+    };
     let file_buf = read_file(&file);
     if should_delete {
-        let _ = delete_file(&mut file);
+        let del_stat = delete_file(&mut file);
+        crate::uefi_log!("hva: delete stat=0x{:x}", del_stat.value());
     }
     file_buf
 }
@@ -254,13 +286,14 @@ pub fn read_payload_for_mode_with<FHandle>(
 /// - When `standalone == true`: opens [`HVA_PATH_STANDALONE`] with
 ///   [`FileMode::READ`] and [`FileAttr::FILE_SYSTEM`], reads all bytes via
 ///   `read_file`, and does **not** invoke `delete_file`.
-/// - When `standalone == false`: opens [`HVA_PATH_STANDARD`] with
-///   [`FileMode::ALL`] and [`FileAttr::FILE_SYSTEM`], reads all bytes via
-///   `read_file`, and unconditionally invokes `delete_file` before returning
-///   the read result (matching `hva.cpp:31-37`).
+/// - When `standalone == false`: probes [`HVA_PATH_STANDARD`] with
+///   [`FileMode::READ`] and [`FileAttr::FILE_SYSTEM`], closes the probe handle,
+///   reopens with [`FileMode::ALL`] and [`FileAttr::FILE_SYSTEM`], reads all
+///   bytes via `read_file`, and unconditionally invokes `delete_file` before
+///   returning the read result (matching `hva.cpp:31-37`).
 pub fn read_payload_with<FHandle>(
     standalone: bool,
-    open_file: impl FnOnce(&'static [u16], u64, u64) -> Result<FHandle, EfiStatus>,
+    open_file: impl FnMut(&'static [u16], u64, u64) -> Result<FHandle, EfiStatus>,
     read_file: impl FnOnce(&FHandle) -> Result<Vec<u8>, EfiStatus>,
     delete_file: impl FnOnce(&mut FHandle) -> EfiStatus,
 ) -> Result<Vec<u8>, EfiStatus> {
@@ -310,18 +343,119 @@ fn alloc_from_heap(size: usize) -> Result<PhysAddr, EfiStatus> {
     Ok(crate::mem::heap::alloc_page_aligned(size))
 }
 
+struct HexBytes<'a>(&'a [u8]);
+
+impl core::fmt::Display for HexBytes<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for &b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Best-effort PE header summary extracted via bounds-checked reads for
+/// failure diagnostics (safe on truncated or malformed buffers).
+struct PeDiag {
+    total_size: usize,
+    dos_magic: u16,
+    lfanew: i32,
+    pe_sig: u32,
+    opt_magic: u16,
+    machine: u16,
+    num_sections: u16,
+    ep_rva: u32,
+    size_of_image: u32,
+    size_of_headers: u32,
+}
+
+fn inspect_pe_diag(bytes: &[u8]) -> PeDiag {
+    let read_u16 = |off: usize| -> u16 {
+        off.checked_add(2)
+            .and_then(|end| bytes.get(off..end))
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .unwrap_or(0)
+    };
+    let read_u32 = |off: usize| -> u32 {
+        off.checked_add(4)
+            .and_then(|end| bytes.get(off..end))
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            .unwrap_or(0)
+    };
+
+    let dos_magic = read_u16(0);
+    let lfanew = read_u32(0x3c) as i32;
+    let (pe_sig, machine, num_sections, opt_magic, ep_rva, size_of_image, size_of_headers) =
+        if let Ok(off) = usize::try_from(lfanew) {
+            let pe_sig = read_u32(off);
+            let machine = off.checked_add(0x04).map_or(0, read_u16);
+            let num_sections = off.checked_add(0x06).map_or(0, read_u16);
+            let opt_magic = off.checked_add(0x18).map_or(0, read_u16);
+            let ep_rva = off.checked_add(0x28).map_or(0, read_u32);
+            let size_of_image = off.checked_add(0x50).map_or(0, read_u32);
+            let size_of_headers = off.checked_add(0x54).map_or(0, read_u32);
+            (
+                pe_sig,
+                machine,
+                num_sections,
+                opt_magic,
+                ep_rva,
+                size_of_image,
+                size_of_headers,
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, 0)
+        };
+
+    PeDiag {
+        total_size: bytes.len(),
+        dos_magic,
+        lfanew,
+        pe_sig,
+        opt_magic,
+        machine,
+        num_sections,
+        ep_rva,
+        size_of_image,
+        size_of_headers,
+    }
+}
+
+fn log_aborted(check: &str, bytes: &[u8]) -> EfiStatus {
+    let status = EfiStatus::ABORTED;
+    let d = inspect_pe_diag(bytes);
+    let head = HexBytes(&bytes[..bytes.len().min(8)]);
+    crate::uefi_log!(
+        "hva: abort [{check}] bytes_read={} (0x{:x}) head8={head} dos=0x{:x} lfanew=0x{:x} pe=0x{:x} opt_magic=0x{:x} machine=0x{:x} sections={} ep_rva=0x{:x} size_of_image=0x{:x} hdrs=0x{:x} status=0x{:x}",
+        d.total_size,
+        d.total_size,
+        d.dos_magic,
+        d.lfanew as u32,
+        d.pe_sig,
+        d.opt_magic,
+        d.machine,
+        d.num_sections,
+        d.ep_rva,
+        d.size_of_image,
+        d.size_of_headers,
+        status.value(),
+    );
+    status
+}
+
 /// Validates PE32+ file headers, declared section table, header span, and every
 /// non-empty section's file and virtual spans before allocating from the
 /// monotonic runtime bump heap.
 fn prevalidate_file_pe(file_bytes: &[u8]) -> Result<(ImageRef<'_>, usize, usize), EfiStatus> {
-    let file_img = ImageRef::from_bytes(file_bytes).ok_or(EfiStatus::ABORTED)?;
+    let file_img = ImageRef::from_bytes(file_bytes)
+        .ok_or_else(|| log_aborted("prevalidate:from_bytes", file_bytes))?;
     let nt = file_img.nt_headers();
 
     let size_of_image = nt.optional_hdr.size_of_image as usize;
     let hdrs_size = nt.optional_hdr.size_of_headers as usize;
     let ep_rva = nt.optional_hdr.address_of_entry_point as usize;
     if size_of_image == 0 || hdrs_size == 0 || ep_rva == 0 || ep_rva >= size_of_image {
-        return Err(EfiStatus::ABORTED);
+        return Err(log_aborted("prevalidate:hdr_or_ep", file_bytes));
     }
 
     let opt_size = usize::from(nt.file_hdr.size_of_optional_header);
@@ -329,20 +463,20 @@ fn prevalidate_file_pe(file_bytes: &[u8]) -> Result<(ImageRef<'_>, usize, usize)
         .lfanew()
         .checked_add(NtHeaders::OPTIONAL_HEADER_OFFSET)
         .and_then(|off| off.checked_add(opt_size))
-        .ok_or(EfiStatus::ABORTED)?;
+        .ok_or_else(|| log_aborted("prevalidate:sec_table_start_overflow", file_bytes))?;
     let sec_table_bytes = usize::from(nt.file_hdr.number_of_sections)
         .checked_mul(SectionHeader::SIZE)
-        .ok_or(EfiStatus::ABORTED)?;
+        .ok_or_else(|| log_aborted("prevalidate:sec_table_bytes_overflow", file_bytes))?;
     let sec_table_end = sec_table_start
         .checked_add(sec_table_bytes)
-        .ok_or(EfiStatus::ABORTED)?;
+        .ok_or_else(|| log_aborted("prevalidate:sec_table_end_overflow", file_bytes))?;
 
     if sec_table_end > file_bytes.len()
         || hdrs_size < sec_table_end
         || hdrs_size > file_bytes.len()
         || hdrs_size > size_of_image
     {
-        return Err(EfiStatus::ABORTED);
+        return Err(log_aborted("prevalidate:sec_table_or_hdrs_bounds", file_bytes));
     }
 
     for sec in file_img.sections() {
@@ -352,15 +486,15 @@ fn prevalidate_file_pe(file_bytes: &[u8]) -> Result<(ImageRef<'_>, usize, usize)
         }
         let raw_end = (sec.pointer_to_raw_data as usize)
             .checked_add(raw_size)
-            .ok_or(EfiStatus::ABORTED)?;
+            .ok_or_else(|| log_aborted("prevalidate:sec_raw_overflow", file_bytes))?;
         if raw_end > file_bytes.len() {
-            return Err(EfiStatus::ABORTED);
+            return Err(log_aborted("prevalidate:sec_raw_bounds", file_bytes));
         }
         let virt_end = (sec.virtual_address as usize)
             .checked_add(raw_size)
-            .ok_or(EfiStatus::ABORTED)?;
+            .ok_or_else(|| log_aborted("prevalidate:sec_virt_overflow", file_bytes))?;
         if virt_end > size_of_image {
-            return Err(EfiStatus::ABORTED);
+            return Err(log_aborted("prevalidate:sec_virt_bounds", file_bytes));
         }
     }
 
@@ -423,14 +557,17 @@ where
         Ok(addr) => addr,
         Err(stat) => {
             return Err(if stat.is_error() {
+                if stat == EfiStatus::ABORTED {
+                    log_aborted("map:alloc_aborted", file_bytes);
+                }
                 stat
             } else {
-                EfiStatus::ABORTED
+                log_aborted("map:alloc_non_error", file_bytes)
             });
         }
     };
     if base_addr == 0 || (base_addr & (PAGE_MASK as u64)) != 0 {
-        return Err(EfiStatus::ABORTED);
+        return Err(log_aborted("map:base_addr_invalid", file_bytes));
     }
     let image_phys_end = base_addr
         .checked_add(size_of_image as u64)
@@ -441,7 +578,7 @@ where
 
     let dst_base = map_phys(base_addr, size_of_image);
     if dst_base.is_null() {
-        return Err(EfiStatus::ABORTED);
+        return Err(log_aborted("map:map_phys_null", file_bytes));
     }
 
     // AllocatePages leaves contents unspecified; PE virtual tails require zeroes.
@@ -480,35 +617,37 @@ where
         // concurrent writers during this scoped read-only borrow.
         let mapped_slice =
             unsafe { slice::from_raw_parts(dst_base.cast_const(), size_of_image) };
-        let mapped_img = ImageRef::from_bytes(mapped_slice).ok_or(EfiStatus::ABORTED)?;
+        let mapped_img = ImageRef::from_bytes(mapped_slice)
+            .ok_or_else(|| log_aborted("map:mapped_from_bytes", file_bytes))?;
         let ep_rva = mapped_img.entry_point_rva() as usize;
         if ep_rva == 0 || ep_rva >= size_of_image {
-            return Err(EfiStatus::ABORTED);
+            return Err(log_aborted("map:mapped_ep_bounds", file_bytes));
         }
 
         if let Some(reloc_dir) = mapped_img.data_directory(DataDirectory::BASERELOC_INDEX) {
             if reloc_dir.used() {
                 let dir_end = (reloc_dir.virtual_address as usize)
                     .checked_add(reloc_dir.size as usize)
-                    .ok_or(EfiStatus::ABORTED)?;
+                    .ok_or_else(|| log_aborted("map:reloc_dir_overflow", file_bytes))?;
                 if dir_end > size_of_image {
-                    return Err(EfiStatus::ABORTED);
+                    return Err(log_aborted("map:reloc_dir_bounds", file_bytes));
                 }
             }
         }
 
         let mut rvas: Vec<usize> = Vec::new();
         for reloc_res in mapped_img.relocs() {
-            let reloc = reloc_res.map_err(|_| EfiStatus::ABORTED)?;
+            let reloc = reloc_res
+                .map_err(|_| log_aborted("map:reloc_parse_err", file_bytes))?;
             if reloc.reloc_type != RelocType::Dir64 {
                 continue;
             }
             let rva = reloc.rva as usize;
             let end = rva
                 .checked_add(size_of::<u64>())
-                .ok_or(EfiStatus::ABORTED)?;
+                .ok_or_else(|| log_aborted("map:reloc_rva_overflow", file_bytes))?;
             if end > size_of_image {
-                return Err(EfiStatus::ABORTED);
+                return Err(log_aborted("map:reloc_rva_bounds", file_bytes));
             }
             rvas.try_reserve(1)
                 .map_err(|_| EfiStatus::OUT_OF_RESOURCES)?;
@@ -555,9 +694,12 @@ pub fn load_from_disk_with(
         Ok(buf) => buf,
         Err(stat) => {
             return if stat.is_error() {
+                if stat == EfiStatus::ABORTED {
+                    log_aborted("load:read_payload_aborted", &[]);
+                }
                 stat
             } else {
-                EfiStatus::ABORTED
+                log_aborted("load:read_payload_non_error", &[])
             };
         }
     };
@@ -568,7 +710,7 @@ pub fn load_from_disk_with(
             return if stat.is_error() {
                 stat
             } else {
-                EfiStatus::ABORTED
+                log_aborted("load:alloc_and_map_non_error", &file_buf)
             };
         }
     };
@@ -654,15 +796,51 @@ pub fn call_entry_point_with(
 #[must_use]
 pub unsafe fn call_entry_point(bi: &BootInfo) -> *mut u8 {
     call_entry_point_with(entry_point_addr(), bi, |ep_addr, bi_ptr| {
-        let ep_ptr: *const () = ptr::with_exposed_provenance(ep_addr);
-        // SAFETY: `ep_addr` is non-zero (checked by `call_entry_point_with`);
-        // caller guarantees `HVA_ENTRY_POINT` holds a valid, mapped, executable
-        // Win64-ABI `EntryPointFn` address and `size_of::<*const ()>() ==
-        // size_of::<EntryPointFn>()` is asserted at compile time.
-        let ep: EntryPointFn = unsafe { core::mem::transmute::<*const (), EntryPointFn>(ep_ptr) };
-        // SAFETY: Forwarded from caller's `call_entry_point` contract; `bi_ptr`
-        // points to a live, initialized `BootInfo`.
-        unsafe { ep(bi_ptr) }
+        #[cfg(feature = "no-attach-start")]
+        {
+            let _ = (ep_addr, bi_ptr);
+            #[cfg(target_os = "uefi")]
+            // SAFETY: `call_entry_point` executes post-ExitBootServices at
+            // CPL 0 where UEFI `ConOut` is unavailable; write directly to COM1
+            // matching `hvloader::com1_write_bytes`.
+            unsafe {
+                crate::hvloader::com1_write_bytes(
+                    b"ib-payload: attachment loaded, not started\r\n",
+                );
+            }
+            ptr::null_mut()
+        }
+        #[cfg(not(feature = "no-attach-start"))]
+        {
+            #[cfg(target_os = "uefi")]
+            // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+            unsafe {
+                crate::hvloader::com1_write_hex_line(b"ib-payload: hva calling entry = ", ep_addr);
+            }
+            let ep_ptr: *const () = ptr::with_exposed_provenance(ep_addr);
+            // SAFETY: `ep_addr` is non-zero (checked by `call_entry_point_with`);
+            // caller guarantees `HVA_ENTRY_POINT` holds a valid, mapped, executable
+            // Win64-ABI `EntryPointFn` address and `size_of::<*const ()>() ==
+            // size_of::<EntryPointFn>()` is asserted at compile time.
+            let ep: EntryPointFn =
+                unsafe { core::mem::transmute::<*const (), EntryPointFn>(ep_ptr) };
+            #[cfg(feature = "debug-markers")]
+            crate::efi::queue_stage(0x41);
+            // SAFETY: Forwarded from caller's `call_entry_point` contract; `bi_ptr`
+            // points to a live, initialized `BootInfo`.
+            let ret = unsafe { ep(bi_ptr) };
+            #[cfg(feature = "debug-markers")]
+            crate::efi::queue_stage(0x42);
+            #[cfg(target_os = "uefi")]
+            // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+            unsafe {
+                crate::hvloader::com1_write_hex_line(
+                    b"ib-payload: hva entry returned = ",
+                    ret.addr(),
+                );
+            }
+            ret
+        }
     })
 }
 
@@ -1035,6 +1213,7 @@ mod tests {
     struct MockEfiFile {
         protocol: raw::FileProtocol,
         payload: Vec<u8>,
+        read_pos: usize,
         read_status: EfiStatus,
         delete_status: EfiStatus,
         read_calls: usize,
@@ -1092,10 +1271,14 @@ mod tests {
                 return stat;
             }
             let payload_ref = &*ptr::addr_of!((*mock_ptr).payload);
+            let pos_ptr = ptr::addr_of_mut!((*mock_ptr).read_pos);
+            let pos = ptr::read(pos_ptr);
+            let avail = payload_ref.len().saturating_sub(pos);
             let cap = ptr::read(buffer_size);
-            let n = cap.min(payload_ref.len());
+            let n = cap.min(avail);
             if n > 0 {
-                ptr::copy_nonoverlapping(payload_ref.as_ptr(), buffer.cast::<u8>(), n);
+                ptr::copy_nonoverlapping(payload_ref.as_ptr().add(pos), buffer.cast::<u8>(), n);
+                ptr::write(pos_ptr, pos + n);
             }
             ptr::write(buffer_size, n);
             EfiStatus::SUCCESS
@@ -1129,6 +1312,7 @@ mod tests {
         UnsafeCell::new(MockEfiFile {
             protocol: proto,
             payload,
+            read_pos: 0,
             read_status,
             delete_status: EfiStatus::SUCCESS,
             read_calls: 0,
@@ -1186,60 +1370,106 @@ mod tests {
     fn read_payload_standard_and_standalone_file_lifecycle() {
         assert_eq!(offset_of!(MockEfiFile, protocol), 0);
 
-        // 1. Standard mode: opens HVA_PATH_STANDARD with FileMode::ALL, reads, then deletes.
+        struct DropTag<'a> {
+            id: u32,
+            drop_event: &'static str,
+            events: &'a RefCell<Vec<&'static str>>,
+        }
+        impl Drop for DropTag<'_> {
+            fn drop(&mut self) {
+                self.events.borrow_mut().push(self.drop_event);
+            }
+        }
+
+        // 1. Standard mode: probes HVA_PATH_STANDARD with FileMode::READ, closes probe,
+        //    reopens with FileMode::ALL, reads, then deletes.
         let events = RefCell::new(Vec::<&'static str>::new());
-        let seen_open = RefCell::new(None::<(&'static [u16], u64, u64)>);
+        let seen_opens = RefCell::new(Vec::<(&'static [u16], u64, u64)>::new());
         let res = read_payload_with(
             false,
             |path, mode, attr| {
-                *seen_open.borrow_mut() = Some((path, mode, attr));
-                events.borrow_mut().push("open");
-                Ok(42u32)
+                seen_opens.borrow_mut().push((path, mode, attr));
+                if seen_opens.borrow().len() == 1 {
+                    events.borrow_mut().push("probe_open");
+                    Ok(DropTag {
+                        id: 41,
+                        drop_event: "probe_close",
+                        events: &events,
+                    })
+                } else {
+                    events.borrow_mut().push("open");
+                    Ok(DropTag {
+                        id: 42,
+                        drop_event: "rw_drop",
+                        events: &events,
+                    })
+                }
             },
             |handle| {
-                assert_eq!(*handle, 42);
+                assert_eq!(handle.id, 42);
                 events.borrow_mut().push("read");
                 Ok(vec![0x4D, 0x5A, 0x90])
             },
             |handle| {
-                assert_eq!(*handle, 42);
+                assert_eq!(handle.id, 42);
                 events.borrow_mut().push("delete");
                 EfiStatus::SUCCESS
             },
         );
         assert_eq!(res, Ok(vec![0x4D, 0x5A, 0x90]));
         assert_eq!(
-            *seen_open.borrow(),
-            Some((HVA_PATH_STANDARD, FileMode::ALL, FileAttr::FILE_SYSTEM))
+            *seen_opens.borrow(),
+            [
+                (HVA_PATH_STANDARD, FileMode::READ, FileAttr::FILE_SYSTEM),
+                (HVA_PATH_STANDARD, FileMode::ALL, FileAttr::FILE_SYSTEM),
+            ]
         );
-        assert_eq!(*events.borrow(), ["open", "read", "delete"]);
+        assert_eq!(
+            *events.borrow(),
+            ["probe_open", "probe_close", "open", "read", "delete", "rw_drop"]
+        );
 
         // 2. Standard mode with read failure STILL deletes opened handle and returns read error.
         let events_err = RefCell::new(Vec::<&'static str>::new());
+        let open_count_err = Cell::new(0usize);
         let res_err = read_payload_with(
             false,
-            |_, _, _| {
-                events_err.borrow_mut().push("open");
-                Ok(7u32)
+            |_, mode, _| {
+                let n = open_count_err.get();
+                open_count_err.set(n + 1);
+                if n == 0 {
+                    assert_eq!(mode, FileMode::READ);
+                    events_err.borrow_mut().push("probe_open");
+                    Ok(6u32)
+                } else {
+                    assert_eq!(mode, FileMode::ALL);
+                    events_err.borrow_mut().push("open");
+                    Ok(7u32)
+                }
             },
-            |_| {
+            |handle| {
+                assert_eq!(*handle, 7);
                 events_err.borrow_mut().push("read");
                 Err(raw::EFI_DEVICE_ERROR)
             },
-            |_| {
+            |handle| {
+                assert_eq!(*handle, 7);
                 events_err.borrow_mut().push("delete");
                 EfiStatus::ABORTED // delete status must not overwrite read error
             },
         );
         assert_eq!(res_err, Err(raw::EFI_DEVICE_ERROR));
-        assert_eq!(*events_err.borrow(), ["open", "read", "delete"]);
+        assert_eq!(*events_err.borrow(), ["probe_open", "open", "read", "delete"]);
 
-        // 3. Open failure skips read and delete.
+        // 3. Probe open failure returns immediately without attempting FileMode::ALL (never creates),
+        //    and skips read and delete.
         let events_open_err = RefCell::new(Vec::<&'static str>::new());
+        let seen_err_opens = RefCell::new(Vec::<(&'static [u16], u64, u64)>::new());
         let res_open_err: Result<Vec<u8>, EfiStatus> = read_payload_with(
             false,
-            |_, _, _| {
-                events_open_err.borrow_mut().push("open");
+            |path, mode, attr| {
+                seen_err_opens.borrow_mut().push((path, mode, attr));
+                events_open_err.borrow_mut().push("probe_open");
                 Err(EfiStatus::NOT_FOUND)
             },
             |_: &u32| {
@@ -1252,15 +1482,57 @@ mod tests {
             },
         );
         assert_eq!(res_open_err, Err(EfiStatus::NOT_FOUND));
-        assert_eq!(*events_open_err.borrow(), ["open"]);
+        assert_eq!(
+            *seen_err_opens.borrow(),
+            [(HVA_PATH_STANDARD, FileMode::READ, FileAttr::FILE_SYSTEM)]
+        );
+        assert_eq!(*events_open_err.borrow(), ["probe_open"]);
 
-        // 4. Standalone mode: opens HVA_PATH_STANDALONE with FileMode::READ, never deletes.
+        // 3b. Reopen failure after probe closes probe and skips read and delete.
+        const WRITE_PROTECTED: EfiStatus = EfiStatus::from_raw((1usize << (usize::BITS - 1)) | 8);
+        let events_reopen_err = RefCell::new(Vec::<&'static str>::new());
+        let reopen_calls = Cell::new(0usize);
+        let res_reopen_err: Result<Vec<u8>, EfiStatus> = read_payload_with(
+            false,
+            |_, mode, _| {
+                let n = reopen_calls.get();
+                reopen_calls.set(n + 1);
+                if n == 0 {
+                    assert_eq!(mode, FileMode::READ);
+                    events_reopen_err.borrow_mut().push("probe_open");
+                    Ok(DropTag {
+                        id: 1,
+                        drop_event: "probe_close",
+                        events: &events_reopen_err,
+                    })
+                } else {
+                    assert_eq!(mode, FileMode::ALL);
+                    events_reopen_err.borrow_mut().push("open_err");
+                    Err(WRITE_PROTECTED)
+                }
+            },
+            |_: &DropTag<'_>| {
+                events_reopen_err.borrow_mut().push("read");
+                Ok(Vec::new())
+            },
+            |_: &mut DropTag<'_>| {
+                events_reopen_err.borrow_mut().push("delete");
+                EfiStatus::SUCCESS
+            },
+        );
+        assert_eq!(res_reopen_err, Err(WRITE_PROTECTED));
+        assert_eq!(
+            *events_reopen_err.borrow(),
+            ["probe_open", "probe_close", "open_err"]
+        );
+
+        // 4. Standalone mode: opens HVA_PATH_STANDALONE once with FileMode::READ, never deletes.
         let events_sa = RefCell::new(Vec::<&'static str>::new());
-        let seen_sa_open = RefCell::new(None::<(&'static [u16], u64, u64)>);
+        let seen_sa_opens = RefCell::new(Vec::<(&'static [u16], u64, u64)>::new());
         let res_sa = read_payload_with(
             true,
             |path, mode, attr| {
-                *seen_sa_open.borrow_mut() = Some((path, mode, attr));
+                seen_sa_opens.borrow_mut().push((path, mode, attr));
                 events_sa.borrow_mut().push("open");
                 Ok(99u32)
             },
@@ -1276,30 +1548,52 @@ mod tests {
         );
         assert_eq!(res_sa, Ok(vec![0xDE, 0xAD]));
         assert_eq!(
-            *seen_sa_open.borrow(),
-            Some((HVA_PATH_STANDALONE, FileMode::READ, FileAttr::FILE_SYSTEM))
+            *seen_sa_opens.borrow(),
+            [(HVA_PATH_STANDALONE, FileMode::READ, FileAttr::FILE_SYSTEM)]
         );
         assert_eq!(*events_sa.borrow(), ["open", "read"]);
 
         // 5. Real `efi::file::File` integration with mock `FileProtocol` vtable:
-        //    Standard mode calls `Delete` (0 `Close`); standalone mode calls `Close` on Drop (0 `Delete`).
+        //    Standard mode closes probe BEFORE reopening with FileMode::ALL, then calls
+        //    `Delete` (0 `Close` on rw handle); standalone mode calls `Close` on Drop (0 `Delete`).
+        let mock_std_probe = make_mock_efi_file(vec![1, 2, 3, 4, 5], EfiStatus::SUCCESS);
         let mock_std = make_mock_efi_file(vec![1, 2, 3, 4, 5], EfiStatus::SUCCESS);
+        let std_open_step = Cell::new(0usize);
         let std_bytes = read_payload_with(
             false,
             |path, mode, attr| {
                 assert_eq!(path, HVA_PATH_STANDARD);
-                assert_eq!(mode, FileMode::ALL);
                 assert_eq!(attr, FileAttr::FILE_SYSTEM);
-                // SAFETY: `mock_std` outlives `File`; `protocol` is at offset 0.
-                Ok(unsafe { File::from_raw(mock_std.get().cast::<raw::FileProtocol>()) })
+                let step = std_open_step.get();
+                std_open_step.set(step + 1);
+                if step == 0 {
+                    assert_eq!(mode, FileMode::READ);
+                    // SAFETY: `mock_std_probe` outlives `File`; `protocol` is at offset 0.
+                    Ok(unsafe { File::from_raw(mock_std_probe.get().cast::<raw::FileProtocol>()) })
+                } else {
+                    assert_eq!(mode, FileMode::ALL);
+                    // Probe handle must already be closed before reopening for write+delete.
+                    // SAFETY: `probe` was already dropped before this second open.
+                    unsafe {
+                        assert_eq!(ptr::addr_of!((*mock_std_probe.get()).close_calls).read(), 1);
+                        assert_eq!(ptr::addr_of!((*mock_std_probe.get()).read_calls).read(), 0);
+                        assert_eq!(ptr::addr_of!((*mock_std_probe.get()).delete_calls).read(), 0);
+                    }
+                    // SAFETY: `mock_std` outlives `File`; `protocol` is at offset 0.
+                    Ok(unsafe { File::from_raw(mock_std.get().cast::<raw::FileProtocol>()) })
+                }
             },
             File::read_all,
             File::delete,
         );
+        assert_eq!(std_open_step.get(), 2);
         assert_eq!(std_bytes, Ok(vec![1, 2, 3, 4, 5]));
         // SAFETY: `File` dropped; no live raw references remain.
         unsafe {
-            assert_eq!(ptr::addr_of!((*mock_std.get()).read_calls).read(), 1);
+            assert_eq!(ptr::addr_of!((*mock_std_probe.get()).read_calls).read(), 0);
+            assert_eq!(ptr::addr_of!((*mock_std_probe.get()).delete_calls).read(), 0);
+            assert_eq!(ptr::addr_of!((*mock_std_probe.get()).close_calls).read(), 1);
+            assert_eq!(ptr::addr_of!((*mock_std.get()).read_calls).read(), 2);
             assert_eq!(ptr::addr_of!((*mock_std.get()).delete_calls).read(), 1);
             assert_eq!(ptr::addr_of!((*mock_std.get()).close_calls).read(), 0);
         }
@@ -1320,7 +1614,7 @@ mod tests {
         assert_eq!(sa_bytes, Ok(vec![9, 8, 7]));
         // SAFETY: `File` dropped; no live raw references remain.
         unsafe {
-            assert_eq!(ptr::addr_of!((*mock_sa.get()).read_calls).read(), 1);
+            assert_eq!(ptr::addr_of!((*mock_sa.get()).read_calls).read(), 2);
             assert_eq!(ptr::addr_of!((*mock_sa.get()).delete_calls).read(), 0);
             assert_eq!(ptr::addr_of!((*mock_sa.get()).close_calls).read(), 1);
         }
@@ -2143,7 +2437,12 @@ mod tests {
 
         assert_eq!(
             payload_open_params_for_mode(PayloadMode::IbPayload),
-            (HVA_PATH_IB_PAYLOAD, FileMode::ALL, FileAttr::FILE_SYSTEM, true)
+            (
+                HVA_PATH_IB_PAYLOAD,
+                FileMode::ALL,
+                FileAttr::FILE_SYSTEM,
+                true
+            )
         );
         assert_eq!(
             payload_open_params_for_mode(PayloadMode::Standalone),
@@ -2175,62 +2474,108 @@ mod tests {
             assert_eq!(HVA_PATH, HVA_PATH_STANDARD);
         }
 
-        // 1. Success lifecycle: opens `\ib-hva.dll` with FileMode::ALL, reads, then deletes.
+        struct IbDropTag<'a> {
+            id: u32,
+            drop_event: &'static str,
+            events: &'a RefCell<Vec<&'static str>>,
+        }
+        impl Drop for IbDropTag<'_> {
+            fn drop(&mut self) {
+                self.events.borrow_mut().push(self.drop_event);
+            }
+        }
+
+        // 1. Success lifecycle: probes `\ib-hva.dll` with FileMode::READ, closes probe,
+        //    reopens with FileMode::ALL, reads, then deletes.
         let events = RefCell::new(Vec::<&'static str>::new());
-        let seen_open = RefCell::new(None::<(&'static [u16], u64, u64)>);
+        let seen_opens = RefCell::new(Vec::<(&'static [u16], u64, u64)>::new());
         let res = read_payload_for_mode_with(
             PayloadMode::IbPayload,
             |path, mode, attr| {
-                *seen_open.borrow_mut() = Some((path, mode, attr));
-                events.borrow_mut().push("open");
-                Ok(101u32)
+                seen_opens.borrow_mut().push((path, mode, attr));
+                if seen_opens.borrow().len() == 1 {
+                    events.borrow_mut().push("probe_open");
+                    Ok(IbDropTag {
+                        id: 100,
+                        drop_event: "probe_close",
+                        events: &events,
+                    })
+                } else {
+                    events.borrow_mut().push("open");
+                    Ok(IbDropTag {
+                        id: 101,
+                        drop_event: "rw_drop",
+                        events: &events,
+                    })
+                }
             },
             |handle| {
-                assert_eq!(*handle, 101);
+                assert_eq!(handle.id, 101);
                 events.borrow_mut().push("read");
                 Ok(vec![0x4D, 0x5A, 0x00, 0x01])
             },
             |handle| {
-                assert_eq!(*handle, 101);
+                assert_eq!(handle.id, 101);
                 events.borrow_mut().push("delete");
                 EfiStatus::SUCCESS
             },
         );
         assert_eq!(res, Ok(vec![0x4D, 0x5A, 0x00, 0x01]));
         assert_eq!(
-            *seen_open.borrow(),
-            Some((HVA_PATH_IB_PAYLOAD, FileMode::ALL, FileAttr::FILE_SYSTEM))
+            *seen_opens.borrow(),
+            [
+                (HVA_PATH_IB_PAYLOAD, FileMode::READ, FileAttr::FILE_SYSTEM),
+                (HVA_PATH_IB_PAYLOAD, FileMode::ALL, FileAttr::FILE_SYSTEM),
+            ]
         );
-        assert_eq!(*events.borrow(), ["open", "read", "delete"]);
+        assert_eq!(
+            *events.borrow(),
+            ["probe_open", "probe_close", "open", "read", "delete", "rw_drop"]
+        );
 
-        // 2. Read failure STILL deletes the opened `\ib-hva.dll` handle and preserves read error.
+        // 2. Read failure STILL deletes the reopened `\ib-hva.dll` handle and preserves read error.
         let err_events = RefCell::new(Vec::<&'static str>::new());
+        let err_open_step = Cell::new(0usize);
         let res_err = read_payload_for_mode_with(
             PayloadMode::IbPayload,
-            |path, _, _| {
+            |path, mode, _| {
                 assert_eq!(path, HVA_PATH_IB_PAYLOAD);
-                err_events.borrow_mut().push("open");
-                Ok(102u32)
+                let step = err_open_step.get();
+                err_open_step.set(step + 1);
+                if step == 0 {
+                    assert_eq!(mode, FileMode::READ);
+                    err_events.borrow_mut().push("probe_open");
+                    Ok(101u32)
+                } else {
+                    assert_eq!(mode, FileMode::ALL);
+                    err_events.borrow_mut().push("open");
+                    Ok(102u32)
+                }
             },
-            |_| {
+            |handle| {
+                assert_eq!(*handle, 102);
                 err_events.borrow_mut().push("read");
                 Err(raw::EFI_DEVICE_ERROR)
             },
-            |_| {
+            |handle| {
+                assert_eq!(*handle, 102);
                 err_events.borrow_mut().push("delete");
                 EfiStatus::ABORTED
             },
         );
         assert_eq!(res_err, Err(raw::EFI_DEVICE_ERROR));
-        assert_eq!(*err_events.borrow(), ["open", "read", "delete"]);
+        assert_eq!(*err_events.borrow(), ["probe_open", "open", "read", "delete"]);
 
-        // 3. Missing `\ib-hva.dll` open failure skips read and delete.
+        // 3. Missing `\ib-hva.dll` probe failure returns immediately without falling back
+        //    to FileMode::ALL (never creates), and skips read and delete.
         let open_err_events = RefCell::new(Vec::<&'static str>::new());
+        let open_err_modes = RefCell::new(Vec::<u64>::new());
         let res_open_err: Result<Vec<u8>, EfiStatus> = read_payload_for_mode_with(
             PayloadMode::IbPayload,
-            |path, _, _| {
+            |path, mode, _| {
                 assert_eq!(path, HVA_PATH_IB_PAYLOAD);
-                open_err_events.borrow_mut().push("open");
+                open_err_modes.borrow_mut().push(mode);
+                open_err_events.borrow_mut().push("probe_open");
                 Err(EfiStatus::NOT_FOUND)
             },
             |_: &u32| {
@@ -2243,26 +2588,49 @@ mod tests {
             },
         );
         assert_eq!(res_open_err, Err(EfiStatus::NOT_FOUND));
-        assert_eq!(*open_err_events.borrow(), ["open"]);
+        assert_eq!(*open_err_modes.borrow(), [FileMode::READ]);
+        assert_eq!(*open_err_events.borrow(), ["probe_open"]);
 
-        // 4. Real `efi::file::File` integration: IbPayload invokes Delete (1) and not Close (0).
+        // 4. Real `efi::file::File` integration: IbPayload probes read-only, closes probe
+        //    before reopening with FileMode::ALL, reads, and invokes Delete (1) with 0 Close on rw.
+        let mock_ib_probe = make_mock_efi_file(vec![0x4D, 0x5A, 0x90, 0x00], EfiStatus::SUCCESS);
         let mock_ib = make_mock_efi_file(vec![0x4D, 0x5A, 0x90, 0x00], EfiStatus::SUCCESS);
+        let ib_open_step = Cell::new(0usize);
         let ib_bytes = read_payload_for_mode_with(
             PayloadMode::IbPayload,
             |path, mode, attr| {
                 assert_eq!(path, HVA_PATH_IB_PAYLOAD);
-                assert_eq!(mode, FileMode::ALL);
                 assert_eq!(attr, FileAttr::FILE_SYSTEM);
-                // SAFETY: `mock_ib` outlives `File`; `protocol` is at offset 0.
-                Ok(unsafe { File::from_raw(mock_ib.get().cast::<raw::FileProtocol>()) })
+                let step = ib_open_step.get();
+                ib_open_step.set(step + 1);
+                if step == 0 {
+                    assert_eq!(mode, FileMode::READ);
+                    // SAFETY: `mock_ib_probe` outlives `File`; `protocol` is at offset 0.
+                    Ok(unsafe { File::from_raw(mock_ib_probe.get().cast::<raw::FileProtocol>()) })
+                } else {
+                    assert_eq!(mode, FileMode::ALL);
+                    // Probe handle must be closed before reopening with read+write+create.
+                    // SAFETY: `probe` was already dropped before this reopen.
+                    unsafe {
+                        assert_eq!(ptr::addr_of!((*mock_ib_probe.get()).close_calls).read(), 1);
+                        assert_eq!(ptr::addr_of!((*mock_ib_probe.get()).read_calls).read(), 0);
+                        assert_eq!(ptr::addr_of!((*mock_ib_probe.get()).delete_calls).read(), 0);
+                    }
+                    // SAFETY: `mock_ib` outlives `File`; `protocol` is at offset 0.
+                    Ok(unsafe { File::from_raw(mock_ib.get().cast::<raw::FileProtocol>()) })
+                }
             },
             File::read_all,
             File::delete,
         );
+        assert_eq!(ib_open_step.get(), 2);
         assert_eq!(ib_bytes, Ok(vec![0x4D, 0x5A, 0x90, 0x00]));
         // SAFETY: `File` dropped; no live raw references remain.
         unsafe {
-            assert_eq!(ptr::addr_of!((*mock_ib.get()).read_calls).read(), 1);
+            assert_eq!(ptr::addr_of!((*mock_ib_probe.get()).read_calls).read(), 0);
+            assert_eq!(ptr::addr_of!((*mock_ib_probe.get()).delete_calls).read(), 0);
+            assert_eq!(ptr::addr_of!((*mock_ib_probe.get()).close_calls).read(), 1);
+            assert_eq!(ptr::addr_of!((*mock_ib.get()).read_calls).read(), 2);
             assert_eq!(ptr::addr_of!((*mock_ib.get()).delete_calls).read(), 1);
             assert_eq!(ptr::addr_of!((*mock_ib.get()).close_calls).read(), 0);
         }

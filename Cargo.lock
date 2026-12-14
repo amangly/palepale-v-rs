@@ -7,6 +7,14 @@ name = "apic"
 version = "0.1.0"
 
 [[package]]
+name = "dxe-loader"
+version = "0.1.0"
+dependencies = [
+ "pe",
+ "uefi-boot",
+]
+
+[[package]]
 name = "hyperv-attachment"
 version = "0.1.0"
 dependencies = [

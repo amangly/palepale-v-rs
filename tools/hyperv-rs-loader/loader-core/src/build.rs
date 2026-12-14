@@ -1,8 +1,8 @@
+use crate::process::command_no_window;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Outputs produced by building the `hyper-v-rs` standalone UEFI loader and HVA attachment.
+/// Outputs produced by building the `palepale-v` standalone UEFI loader and HVA attachment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildOutput {
     pub efi_path: PathBuf,
@@ -99,7 +99,7 @@ fn run_cargo_step(port_root: &Path, args: &[&str], log: &mut String) -> Result<(
     let cmd_desc = format!("cargo {}", args.join(" "));
     log.push_str(&format!("=== {cmd_desc} ===\n"));
 
-    let out = Command::new("cargo")
+    let out = command_no_window("cargo")
         .args(args)
         .current_dir(port_root)
         .output()

@@ -10,11 +10,11 @@ fn main() {
 
     if target_os == "windows" && target_env == "msvc" {
         let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("app.manifest");
-        println!("cargo:rustc-link-arg-bin=hyper-v-rs=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=palepale-v-rs=/MANIFEST:EMBED");
         // Authored `app.manifest` supplies the UAC `trustInfo` fragment.
-        println!("cargo:rustc-link-arg-bin=hyper-v-rs=/MANIFESTUAC:NO");
+        println!("cargo:rustc-link-arg-bin=palepale-v-rs=/MANIFESTUAC:NO");
         println!(
-            "cargo:rustc-link-arg-bin=hyper-v-rs=/MANIFESTINPUT:{}",
+            "cargo:rustc-link-arg-bin=palepale-v-rs=/MANIFESTINPUT:{}",
             manifest.display()
         );
     }

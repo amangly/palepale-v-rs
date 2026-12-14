@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Isolated QEMU + OVMF Phase H P5 VM validation harness for the hyper-v-rs
+  Isolated QEMU + OVMF Phase H P5 VM validation harness for the palepale-v
   insecure-boot chain (ib-loader.efi -> uefi-boot-ib-payload.efi -> HVA -> bootmgfw).
 
 .DESCRIPTION

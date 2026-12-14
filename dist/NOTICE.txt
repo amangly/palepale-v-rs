@@ -1,0 +1,29 @@
+THIRD-PARTY TRADEMARK & CATALOGUE NOTICE
+==========================================
+
+palepale-v is an independent open-source software project.
+It is not affiliated with, endorsed by, sponsored by, or officially
+connected with any of the game publishers, developers, studios, or
+platform operators listed in the read-only Games catalogue.
+
+All game titles, product names, executable names, and trademarks
+referenced in the catalogue are the property of their respective owners
+and are used strictly for neutral, nominative identification within a
+static read-only reference list.
+
+The Games catalogue renders native typographic monogram tiles only. No
+third-party logos, emblems, icons, screenshots, or proprietary artwork
+are bundled in this application. Selecting a catalogue entry performs no
+process inspection, filesystem scan, network request, or runtime action.
+
+Catalogued Titles & Rights Holders
+----------------------------------
+- Apex Legends          — Electronic Arts Inc. / Respawn Entertainment
+- Delta Force           — TiMi Studio Group / Tencent
+- Arknights: Endfield   — GRYPHLINE / Hypergryph
+- Fortnite              — Epic Games, Inc.
+- Counter-Strike 2      — Valve Corporation
+- PUBG: BATTLEGROUNDS   — KRAFTON, Inc.
+- Valorant (Global)     — Riot Games, Inc.
+- Valorant (CN)         — Riot Games, Inc. / Tencent
+- THE FINALS            — Embark Studios AB

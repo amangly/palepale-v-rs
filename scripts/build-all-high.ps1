@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build EVERY hyper-v-rs artifact at HIGH integrity and assemble a plug-and-play bundle
+  Build EVERY palepale-v artifact at HIGH integrity and assemble a plug-and-play bundle
   OUTSIDE the DeepSeek-Harness Low-integrity workspace.
 
 .WHY

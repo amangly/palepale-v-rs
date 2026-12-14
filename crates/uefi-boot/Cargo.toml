@@ -18,6 +18,13 @@ standalone-boot = []
 # performs the single `bootmgfw.efi` start. Mutually exclusive with
 # `standalone-boot` (which starts `bootmgfw.efi` directly).
 ib-payload = []
+bs-startimage-hook = []
+stage1-only = []
+no-hva = []
+no-launch-detour = []
+no-attach-start = []
+no-hyperv-hooks = []
+debug-markers = []
 
 [dependencies]
 shared.workspace = true

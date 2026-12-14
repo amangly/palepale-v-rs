@@ -1,6 +1,6 @@
 #![no_std]
 
-//! Pure-Rust UEFI boot driver library for `hyper-v-rs` (`x86_64-unknown-uefi`).
+//! Pure-Rust UEFI boot driver library for `palepale-v` (`x86_64-unknown-uefi`).
 //!
 //! Reference source: `reference-hyper-reV/uefi-boot/src/`.
 
@@ -23,10 +23,10 @@ use core::fmt;
 
 use crate::efi::status::EfiStatus;
 
-#[cfg(feature = "standalone-boot")]
+#[cfg(all(feature = "standalone-boot", not(feature = "bs-startimage-hook")))]
 const ACTIVE_STANDALONE: bool = true;
 
-#[cfg(not(feature = "standalone-boot"))]
+#[cfg(all(not(feature = "standalone-boot"), not(feature = "bs-startimage-hook")))]
 const ACTIVE_STANDALONE: bool = false;
 
 // `standalone-boot` starts `bootmgfw.efi` itself; `ib-payload` returns to an outer
@@ -131,22 +131,22 @@ impl fmt::Display for StatusReason {
 /// (`reference-hyper-reV/uefi-boot/src/main.cpp:29-76`, `docs/PORTING.md` §5 #75).
 ///
 /// Stage sequence:
-/// 1. When `standalone` is `true`, emits `"hyper-reV: standalone firmware launch"`.
-/// 2. Emits `"hyper-reV: locating boot volume"` and calls `find_boot_info`; if
-///    `!stat.is_ok()`, logs `"hyper-reV: boot volume failed: <reason> (0x<hex>)"`
+/// 1. When `standalone` is `true`, emits `"hyper-v: standalone firmware launch"`.
+/// 2. Emits `"hyper-v: locating boot volume"` and calls `find_boot_info`; if
+///    `!stat.is_ok()`, logs `"hyper-v: boot volume failed: <reason> (0x<hex>)"`
 ///    and returns `stat`.
-/// 3. Emits `"hyper-reV: initializing memory"` and calls `init_mem`; if
+/// 3. Emits `"hyper-v: initializing memory"` and calls `init_mem`; if
 ///    `!stat.is_ok()`, logs
-///    `"hyper-reV: memory initialization failed: <reason> (0x<hex>)"` and returns
+///    `"hyper-v: memory initialization failed: <reason> (0x<hex>)"` and returns
 ///    `stat`.
-/// 4. Emits `"hyper-reV: reading attachment"` and calls `load_hva`; if
+/// 4. Emits `"hyper-v: reading attachment"` and calls `load_hva`; if
 ///    `!stat.is_ok()`, logs
-///    `"hyper-reV: attachment load failed: <reason> (0x<hex>)"` and returns
+///    `"hyper-v: attachment load failed: <reason> (0x<hex>)"` and returns
 ///    `stat`.
-/// 5. Emits `"hyper-reV: starting Windows boot manager"` and dispatches to
+/// 5. Emits `"hyper-v: starting Windows boot manager"` and dispatches to
 ///    `start_hooked` when `standalone` is `true` or `restore_and_start_hooked`
 ///    when `standalone` is `false`.
-/// 6. Logs `"hyper-reV: Windows boot manager returned: <reason> (0x<hex>)"` and
+/// 6. Logs `"hyper-v: Windows boot manager returned: <reason> (0x<hex>)"` and
 ///    returns `stat`.
 pub fn run_uefi_main_with<FLog, FFindBoot, FInitMem, FLoadHva, FStartStandalone, FStartRestore>(
     standalone: bool,
@@ -166,43 +166,43 @@ where
     FStartRestore: FnOnce() -> EfiStatus,
 {
     if standalone {
-        log(core::format_args!("hyper-reV: standalone firmware launch"));
+        log(core::format_args!("hyper-v: standalone firmware launch"));
     }
 
-    log(core::format_args!("hyper-reV: locating boot volume"));
+    log(core::format_args!("hyper-v: locating boot volume"));
     let stat = find_boot_info();
     if !stat.is_ok() {
         log(core::format_args!(
-            "hyper-reV: boot volume failed: {} (0x{:X})",
+            "hyper-v: boot volume failed: {} (0x{:X})",
             StatusReason(stat),
             stat.value()
         ));
         return stat;
     }
 
-    log(core::format_args!("hyper-reV: initializing memory"));
+    log(core::format_args!("hyper-v: initializing memory"));
     let stat = init_mem();
     if !stat.is_ok() {
         log(core::format_args!(
-            "hyper-reV: memory initialization failed: {} (0x{:X})",
+            "hyper-v: memory initialization failed: {} (0x{:X})",
             StatusReason(stat),
             stat.value()
         ));
         return stat;
     }
 
-    log(core::format_args!("hyper-reV: reading attachment"));
+    log(core::format_args!("hyper-v: reading attachment"));
     let stat = load_hva();
     if !stat.is_ok() {
         log(core::format_args!(
-            "hyper-reV: attachment load failed: {} (0x{:X})",
+            "hyper-v: attachment load failed: {} (0x{:X})",
             StatusReason(stat),
             stat.value()
         ));
         return stat;
     }
 
-    log(core::format_args!("hyper-reV: starting Windows boot manager"));
+    log(core::format_args!("hyper-v: starting Windows boot manager"));
     let stat = if standalone {
         start_hooked()
     } else {
@@ -210,7 +210,7 @@ where
     };
 
     log(core::format_args!(
-        "hyper-reV: Windows boot manager returned: {} (0x{:X})",
+        "hyper-v: Windows boot manager returned: {} (0x{:X})",
         StatusReason(stat),
         stat.value()
     ));
@@ -237,6 +237,52 @@ where
 ///   [`bootmgfw::restore_and_start_hooked`] (identity-mapped
 ///   `EfiRuntimeServicesData` heap pages below `2^48` and CPL 0 `CR0.WP`
 ///   preconditions for protected code/data writes).
+#[cfg(feature = "bs-startimage-hook")]
+pub unsafe fn run_uefi_main() -> EfiStatus {
+    // SAFETY: Caller upholds `run_uefi_main` single-core BSP,
+    // pre-`ExitBootServices` preconditions after `efi::init_tables`.
+    //
+    // The detour only arms the boot-manager hook. Everything the later
+    // hypervisor stage depends on (boot volume, identity page tables,
+    // attachment) must still be set up here, exactly as in the standalone
+    // branch, because nothing runs after `install_bs_startimage_hook` returns.
+    #[cfg(feature = "debug-markers")]
+    crate::efi::record_stage(0x10);
+    crate::uefi_log!("ib-payload: hook mode entry");
+    let stat = unsafe { efi::boot::find_boot_info() };
+    crate::uefi_log!("ib-payload: find_boot_info -> 0x{:x}", stat.value());
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    // SAFETY: `find_boot_info` succeeded; caller upholds the single-core BSP,
+    // pre-`ExitBootServices`, identity-map and CPL 0 `CR0.WP` preconditions
+    // required by `mem::init_with`.
+    let stat = unsafe { mem::init_with(efi::boot::alloc_runtime_pages) };
+    crate::uefi_log!("ib-payload: init_mem -> 0x{:x}", stat.value());
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    #[cfg(not(any(feature = "stage1-only", feature = "no-hva")))]
+    {
+        // SAFETY: `find_boot_info` and `mem::init_with` succeeded; caller
+        // upholds the `hva::load_from_disk` preconditions.
+        let stat = unsafe { hva::load_from_disk() };
+        crate::uefi_log!("ib-payload: load_hva -> 0x{:x}", stat.value());
+        if !stat.is_ok() {
+            return stat;
+        }
+        #[cfg(feature = "debug-markers")]
+        crate::efi::record_stage(0x11);
+    }
+
+    crate::uefi_log!("ib-payload: installing StartImage detour");
+    // SAFETY: Boot Services are live and single-threaded.
+    unsafe { bootmgfw::install_bs_startimage_hook() }
+}
+
+#[cfg(not(feature = "bs-startimage-hook"))]
 pub unsafe fn run_uefi_main() -> EfiStatus {
     run_uefi_main_with(
         ACTIVE_STANDALONE,
@@ -249,6 +295,11 @@ pub unsafe fn run_uefi_main() -> EfiStatus {
             unsafe { mem::init_with(efi::boot::alloc_runtime_pages) }
         },
         || {
+            #[cfg(feature = "stage1-only")]
+            {
+                EfiStatus::SUCCESS
+            }
+            #[cfg(not(feature = "stage1-only"))]
             // SAFETY: `efi::boot::find_boot_info` and `mem::init_with` have
             // succeeded; caller upholds `hva::load_from_disk` preconditions.
             unsafe { hva::load_from_disk() }
@@ -334,15 +385,15 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             strings(&[
-                "log:hyper-reV: locating boot volume",
+                "log:hyper-v: locating boot volume",
                 "stage:find_boot_info",
-                "log:hyper-reV: initializing memory",
+                "log:hyper-v: initializing memory",
                 "stage:init_mem",
-                "log:hyper-reV: reading attachment",
+                "log:hyper-v: reading attachment",
                 "stage:load_hva",
-                "log:hyper-reV: starting Windows boot manager",
+                "log:hyper-v: starting Windows boot manager",
                 "stage:restore_and_start_hooked",
-                "log:hyper-reV: Windows boot manager returned: Success (0x0)",
+                "log:hyper-v: Windows boot manager returned: Success (0x0)",
             ])
         );
     }
@@ -384,16 +435,16 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             strings(&[
-                "log:hyper-reV: standalone firmware launch",
-                "log:hyper-reV: locating boot volume",
+                "log:hyper-v: standalone firmware launch",
+                "log:hyper-v: locating boot volume",
                 "stage:find_boot_info",
-                "log:hyper-reV: initializing memory",
+                "log:hyper-v: initializing memory",
                 "stage:init_mem",
-                "log:hyper-reV: reading attachment",
+                "log:hyper-v: reading attachment",
                 "stage:load_hva",
-                "log:hyper-reV: starting Windows boot manager",
+                "log:hyper-v: starting Windows boot manager",
                 "stage:start_hooked",
-                "log:hyper-reV: Windows boot manager returned: Success (0x0)",
+                "log:hyper-v: Windows boot manager returned: Success (0x0)",
             ])
         );
     }
@@ -402,13 +453,13 @@ mod tests {
     fn boot_volume_error_short_circuits_before_memory_hva_and_bootmgfw() {
         let err = EfiStatus::NOT_FOUND;
         let expected_err_line = format!(
-            "log:hyper-reV: boot volume failed: Not Found (0x{:X})",
+            "log:hyper-v: boot volume failed: Not Found (0x{:X})",
             err.value()
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
             expected_err_line,
-            "log:hyper-reV: boot volume failed: Not Found (0x800000000000000E)"
+            "log:hyper-v: boot volume failed: Not Found (0x800000000000000E)"
         );
 
         // Standard mode short-circuit.
@@ -447,7 +498,7 @@ mod tests {
         assert_eq!(
             *std_events.borrow(),
             vec![
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: locating boot volume"),
                 String::from("stage:find_boot_info"),
                 expected_err_line.clone(),
             ]
@@ -493,8 +544,8 @@ mod tests {
         assert_eq!(
             *standalone_events.borrow(),
             vec![
-                String::from("log:hyper-reV: standalone firmware launch"),
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: standalone firmware launch"),
+                String::from("log:hyper-v: locating boot volume"),
                 String::from("stage:find_boot_info"),
                 expected_err_line,
             ]
@@ -505,13 +556,13 @@ mod tests {
     fn memory_init_error_short_circuits_before_hva_and_bootmgfw() {
         let err = EfiStatus::OUT_OF_RESOURCES;
         let expected_err_line = format!(
-            "log:hyper-reV: memory initialization failed: Out of Resources (0x{:X})",
+            "log:hyper-v: memory initialization failed: Out of Resources (0x{:X})",
             err.value()
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
             expected_err_line,
-            "log:hyper-reV: memory initialization failed: Out of Resources (0x8000000000000009)"
+            "log:hyper-v: memory initialization failed: Out of Resources (0x8000000000000009)"
         );
 
         let events = RefCell::new(Vec::<String>::new());
@@ -548,9 +599,9 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             vec![
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: locating boot volume"),
                 String::from("stage:find_boot_info"),
-                String::from("log:hyper-reV: initializing memory"),
+                String::from("log:hyper-v: initializing memory"),
                 String::from("stage:init_mem"),
                 expected_err_line,
             ]
@@ -561,13 +612,13 @@ mod tests {
     fn attachment_load_error_short_circuits_before_bootmgfw() {
         let err = EfiStatus::ABORTED;
         let expected_err_line = format!(
-            "log:hyper-reV: attachment load failed: Aborted (0x{:X})",
+            "log:hyper-v: attachment load failed: Aborted (0x{:X})",
             err.value()
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
             expected_err_line,
-            "log:hyper-reV: attachment load failed: Aborted (0x8000000000000015)"
+            "log:hyper-v: attachment load failed: Aborted (0x8000000000000015)"
         );
 
         let events = RefCell::new(Vec::<String>::new());
@@ -604,12 +655,12 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             vec![
-                String::from("log:hyper-reV: standalone firmware launch"),
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: standalone firmware launch"),
+                String::from("log:hyper-v: locating boot volume"),
                 String::from("stage:find_boot_info"),
-                String::from("log:hyper-reV: initializing memory"),
+                String::from("log:hyper-v: initializing memory"),
                 String::from("stage:init_mem"),
-                String::from("log:hyper-reV: reading attachment"),
+                String::from("log:hyper-v: reading attachment"),
                 String::from("stage:load_hva"),
                 expected_err_line,
             ]
@@ -621,13 +672,13 @@ mod tests {
         // Standard path returning `NO_MEDIA`.
         let std_err = EfiStatus::NO_MEDIA;
         let expected_std_line = format!(
-            "log:hyper-reV: Windows boot manager returned: No Media (0x{:X})",
+            "log:hyper-v: Windows boot manager returned: No Media (0x{:X})",
             std_err.value()
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
             expected_std_line,
-            "log:hyper-reV: Windows boot manager returned: No Media (0x800000000000000C)"
+            "log:hyper-v: Windows boot manager returned: No Media (0x800000000000000C)"
         );
 
         let std_events = RefCell::new(Vec::<String>::new());
@@ -665,13 +716,13 @@ mod tests {
         assert_eq!(
             *std_events.borrow(),
             vec![
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: locating boot volume"),
                 String::from("stage:find_boot_info"),
-                String::from("log:hyper-reV: initializing memory"),
+                String::from("log:hyper-v: initializing memory"),
                 String::from("stage:init_mem"),
-                String::from("log:hyper-reV: reading attachment"),
+                String::from("log:hyper-v: reading attachment"),
                 String::from("stage:load_hva"),
-                String::from("log:hyper-reV: starting Windows boot manager"),
+                String::from("log:hyper-v: starting Windows boot manager"),
                 String::from("stage:restore_and_start_hooked"),
                 expected_std_line,
             ]
@@ -680,13 +731,13 @@ mod tests {
         // Standalone path returning `BUFFER_TOO_SMALL`.
         let standalone_err = EfiStatus::BUFFER_TOO_SMALL;
         let expected_standalone_line = format!(
-            "log:hyper-reV: Windows boot manager returned: Buffer Too Small (0x{:X})",
+            "log:hyper-v: Windows boot manager returned: Buffer Too Small (0x{:X})",
             standalone_err.value()
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
             expected_standalone_line,
-            "log:hyper-reV: Windows boot manager returned: Buffer Too Small (0x8000000000000005)"
+            "log:hyper-v: Windows boot manager returned: Buffer Too Small (0x8000000000000005)"
         );
 
         let standalone_events = RefCell::new(Vec::<String>::new());
@@ -728,14 +779,14 @@ mod tests {
         assert_eq!(
             *standalone_events.borrow(),
             vec![
-                String::from("log:hyper-reV: standalone firmware launch"),
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: standalone firmware launch"),
+                String::from("log:hyper-v: locating boot volume"),
                 String::from("stage:find_boot_info"),
-                String::from("log:hyper-reV: initializing memory"),
+                String::from("log:hyper-v: initializing memory"),
                 String::from("stage:init_mem"),
-                String::from("log:hyper-reV: reading attachment"),
+                String::from("log:hyper-v: reading attachment"),
                 String::from("stage:load_hva"),
-                String::from("log:hyper-reV: starting Windows boot manager"),
+                String::from("log:hyper-v: starting Windows boot manager"),
                 String::from("stage:start_hooked"),
                 expected_standalone_line,
             ]
@@ -783,15 +834,15 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             strings(&[
-                "log:hyper-reV: locating boot volume",
+                "log:hyper-v: locating boot volume",
                 "stage:find_boot_info",
-                "log:hyper-reV: initializing memory",
+                "log:hyper-v: initializing memory",
                 "stage:init_mem",
-                "log:hyper-reV: reading attachment",
+                "log:hyper-v: reading attachment",
                 "stage:load_hva",
-                "log:hyper-reV: starting Windows boot manager",
+                "log:hyper-v: starting Windows boot manager",
                 "stage:restore_and_start_hooked",
-                "log:hyper-reV: Windows boot manager returned: Warning Unknown Glyph (0x1)",
+                "log:hyper-v: Windows boot manager returned: Warning Unknown Glyph (0x1)",
             ])
         );
 
@@ -809,18 +860,18 @@ mod tests {
         );
         assert_eq!(err_stat, unknown_err);
         let expected_unknown_line = format!(
-            "log:hyper-reV: boot volume failed: 000000FF (0x{:X})",
+            "log:hyper-v: boot volume failed: 000000FF (0x{:X})",
             unknown_err.value()
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(
             expected_unknown_line,
-            "log:hyper-reV: boot volume failed: 000000FF (0x80000000000000FF)"
+            "log:hyper-v: boot volume failed: 000000FF (0x80000000000000FF)"
         );
         assert_eq!(
             *err_events.borrow(),
             vec![
-                String::from("log:hyper-reV: locating boot volume"),
+                String::from("log:hyper-v: locating boot volume"),
                 expected_unknown_line,
             ]
         );

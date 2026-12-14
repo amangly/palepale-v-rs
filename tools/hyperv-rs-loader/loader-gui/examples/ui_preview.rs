@@ -373,7 +373,7 @@ impl PreviewApp {
                             .text_size(theme::type_scale::body())
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
-                            .child("hyper-v-rs"),
+            .child("palepale-v"),
                     )
                     .child(
                         div()
@@ -1502,7 +1502,10 @@ fn parse_launch_flags(args: impl Iterator<Item = String>) -> LaunchConfig {
 fn main() {
     let cfg = parse_launch_flags(std::env::args().skip(1));
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new()
+        .with_assets(loader_gui::assets::Assets)
+        .run(move |cx: &mut App| {
+        let _ = loader_gui::assets::register_fonts(cx);
         cx.bind_keys([
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),

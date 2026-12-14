@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Build all hyper-v-rs Phase H secure-chain Rust artifacts at HIGH integrity and
+  Build all palepale-v Phase H secure-chain Rust artifacts at HIGH integrity and
   assemble an unsigned staged bundle folder outside the Low-integrity workspace.
 
 .WHY
@@ -215,7 +215,7 @@ foreach ($item in $artifactMap) {
 
 # --- 5. Write STAGING-README.md ---
 $stagingReadme = @'
-# `hyper-v-rs` Secure-Chain Staged Build Bundle (Phase H)
+# `palepale-v` Secure-Chain Staged Build Bundle (Phase H)
 
 > **BUILD ARTIFACTS ONLY — NOT DEPLOYED OR SIGNED**
 >
@@ -232,7 +232,7 @@ $stagingReadme = @'
 | File | Built From | Role |
 |---|---|---|
 | `ib-loader.efi` | `secure-chain` (`--release --features resident-payload`) | Outer UEFI loader (embeds `.sbat` for shim 16+). Drives the two-boot TCG 2.0 -> 1.2 transition, restores the backed-up `bootmgfw.efi`, wipes staged files, replays the recorded TCG event log into zeroed SHA-256 PCR0-PCR7 via TPM 2.0 CRB, installs a fake `EFI_TCG2_PROTOCOL`, clears MOK/SBAT/SSP NVRAM residue and restores TCG 2.0, hand-maps and runs `uefi-boot-ib-payload.efi` (keeping its pages resident on `EFI_SUCCESS`), then chain-loads `bootmgfw.efi`. |
-| `uefi-boot-ib-payload.efi` | `crates/uefi-boot` (`--release --target x86_64-unknown-uefi --features ib-payload`) | `hyper-v-rs` UEFI payload launched by `ib-loader.efi` (staged as `\ib-load.efi` at deploy time). Locates the ESP volume, initializes the runtime bump heap and identity page tables, loads and relocates `\ib-hva.dll` (and deletes `\ib-hva.dll` from the ESP immediately after reading), arms a one-shot Boot Services `StartImage` detour so `winload.efi` / `hvloader.dll` / Hyper-V hooks attach when `ib-loader.efi` starts `bootmgfw.efi`, and returns `EFI_SUCCESS` to `ib-loader.efi`. |
+| `uefi-boot-ib-payload.efi` | `crates/uefi-boot` (`--release --target x86_64-unknown-uefi --features ib-payload`) | `palepale-v` UEFI payload launched by `ib-loader.efi` (staged as `\ib-load.efi` at deploy time). Locates the ESP volume, initializes the runtime bump heap and identity page tables, loads and relocates `\ib-hva.dll` (and deletes `\ib-hva.dll` from the ESP immediately after reading), arms a one-shot Boot Services `StartImage` detour so `winload.efi` / `hvloader.dll` / Hyper-V hooks attach when `ib-loader.efi` starts `bootmgfw.efi`, and returns `EFI_SUCCESS` to `ib-loader.efi`. |
 | `hyperv-attachment.dll` | `crates/hyperv-attachment` (`cargo build-hva-intel`, `hva-release`) | Ring -1 Intel VT-x (VMX) Hyper-V attachment payload for Intel CPUs (stage on the ESP root as `\ib-hva.dll` at deploy time; self-deleted by `uefi-boot-ib-payload.efi` after read). |
 | `hyperv-attachment.amd.dll` | `crates/hyperv-attachment` (`cargo build-hva-amd`, `hva-release`) | Ring -1 AMD-V (SVM) Hyper-V attachment payload for AMD CPUs (stage on the ESP root as `\ib-hva.dll` at deploy time for AMD hosts; self-deleted by `uefi-boot-ib-payload.efi` after read). |
 | `ib-install.exe` | `secure-chain/host/ib-install` (`--release --target x86_64-pc-windows-msvc`) | Host Windows CLI tool for the separate consent-gated deploy step: probes AMI `Setup` NVRAM writability, loads/generates an RSA-2048 MOK keypair, Authenticode-signs `ib-loader.efi` in pure Rust, writes `MokNew`/`MokAuth`, backs up `bootmgfw.efi`, and stages the chain on the ESP. |
@@ -262,7 +262,7 @@ shim (MS-signed)
 
 ## 3. External Inputs Required Before Any Real Deploy
 
-Per `docs/INSECURE_BOOT_INTEGRATION.md` §6.2, this build bundle does **not** include the following external / machine-specific inputs, which the user must supply separately before any real deployment:
+Per `docs/ARCHITECTURE.md` (Path C) and `docs/CONTRIBUTOR.md`, this build bundle does **not** include the following external / machine-specific inputs, which the user must supply separately before any real deployment:
 
 1. **Red Hat `shim` + `MokManager` binaries (`shimx64.efi` and `mmx64.efi`):**
    - Obtain Microsoft-UEFI-CA-signed binaries from `https://github.com/rhboot/shim` releases (must be **shim 16+** matching `SHIM_LOCK` GUID `{605DAB50-E046-4300-ABB6-3DD810DD8B23}`).

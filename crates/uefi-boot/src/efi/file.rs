@@ -259,21 +259,66 @@ impl File {
         Ok(size)
     }
 
-    /// Queries the file's size via [`Self::get_info`], allocates a buffer of
-    /// that size, and reads the file contents (`efi::file::read()`,
-    /// `file.cpp:56-66`).
+    /// Reads the file contents into an owned byte vector in 64 KiB chunks until
+    /// EOF, using [`Self::size`] only as a capacity hint so firmware reporting
+    /// `FileSize == 0` still streams the file.
     pub fn read_all(&self) -> Result<Vec<u8>, EfiStatus> {
-        let file_size = self.size()?;
-        let len = usize::try_from(file_size).map_err(|_| EfiStatus::OUT_OF_RESOURCES)?;
+        const CHUNK_SIZE: usize = 64 * 1024;
+        const MAX_TOTAL_SIZE: usize = 64 * 1024 * 1024;
 
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len)
+        if self.inner.native().is_null() {
+            return Err(raw::EFI_INVALID_PARAMETER);
+        }
+
+        let hint = match self.size() {
+            Ok(file_size) => {
+                crate::uefi_log!("file: size -> {}", file_size);
+                usize::try_from(file_size)
+                    .unwrap_or(MAX_TOTAL_SIZE)
+                    .min(MAX_TOTAL_SIZE)
+            }
+            Err(stat) => {
+                crate::uefi_log!("file: size hint err=0x{:x}", stat.value());
+                0
+            }
+        };
+
+        let mut bytes = Vec::new();
+        if hint > 0 {
+            let _ = bytes.try_reserve(hint);
+        }
+
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(CHUNK_SIZE)
             .map_err(|_| EfiStatus::OUT_OF_RESOURCES)?;
-        buf.resize(len, 0u8);
+        scratch.resize(CHUNK_SIZE, 0u8);
 
-        let actual = self.read(&mut buf)?;
-        buf.truncate(actual);
-        Ok(buf)
+        while bytes.len() < MAX_TOTAL_SIZE {
+            let to_read = (MAX_TOTAL_SIZE - bytes.len()).min(scratch.len());
+            match self.read(&mut scratch[..to_read]) {
+                Ok(0) => {
+                    crate::uefi_log!("file: chunk 0 -> {}", bytes.len());
+                    break;
+                }
+                Ok(actual) => {
+                    bytes
+                        .try_reserve(actual)
+                        .map_err(|_| EfiStatus::OUT_OF_RESOURCES)?;
+                    bytes.extend_from_slice(&scratch[..actual]);
+                    crate::uefi_log!("file: chunk {} -> {}", actual, bytes.len());
+                }
+                Err(stat) => {
+                    crate::uefi_log!("file: chunk err=0x{:x} -> {}", stat.value(), bytes.len());
+                    if bytes.is_empty() {
+                        return Err(stat);
+                    }
+                    break;
+                }
+            }
+        }
+
+        Ok(bytes)
     }
 
     /// Writes `buf` to the file and returns the number of bytes actually
@@ -375,6 +420,11 @@ impl File {
                 ptr::null_mut(),
             )
         };
+        crate::uefi_log!(
+            "file: probe required_size={} status=0x{:x}",
+            required_size,
+            probe_stat.value()
+        );
 
         if probe_stat != EfiStatus::BUFFER_TOO_SMALL {
             return Err(if probe_stat.is_error() {
@@ -403,6 +453,7 @@ impl File {
                 buf.as_mut_ptr().cast::<c_void>(),
             )
         };
+        crate::uefi_log!("file: out_size={} status=0x{:x}", out_size, stat.value());
 
         if !stat.is_ok() {
             return Err(stat);
@@ -412,7 +463,33 @@ impl File {
         }
 
         buf.truncate(out_size);
-        Ok(FileInfoBuf { raw: buf })
+        let info_buf = FileInfoBuf { raw: buf };
+        if let Some(parsed) = info_buf.parsed() {
+            crate::uefi_log!(
+                "file: info file_size={} phys={} attr=0x{:x} size_field={}",
+                parsed.header.file_size,
+                parsed.header.physical_size,
+                parsed.header.attribute,
+                parsed.header.size_of_info
+            );
+            let mut name_buf = [0u8; 96];
+            let mut name_len = 0usize;
+            for unit in parsed.file_name_units() {
+                if name_len >= name_buf.len() {
+                    break;
+                }
+                name_buf[name_len] = if (0x20..=0x7E).contains(&unit) {
+                    unit as u8
+                } else {
+                    b'.'
+                };
+                name_len += 1;
+            }
+            if let Ok(name_ascii) = core::str::from_utf8(&name_buf[..name_len]) {
+                crate::uefi_log!("file: name={}", name_ascii);
+            }
+        }
+        Ok(info_buf)
     }
 
     /// Updates `EFI_FILE_INFO` on this handle (`efi::file::set_info`,
@@ -651,6 +728,7 @@ mod tests {
 
     struct MockFileState {
         data: Vec<u8>,
+        read_pos: usize,
         read_limit: Option<usize>,
         read_overreport: Option<usize>,
         read_status: EfiStatus,
@@ -680,6 +758,7 @@ mod tests {
         fn new(data: &[u8]) -> Self {
             Self {
                 data: data.to_vec(),
+                read_pos: 0,
                 read_limit: None,
                 read_overreport: None,
                 read_status: EfiStatus::SUCCESS,
@@ -793,16 +872,22 @@ mod tests {
 
         // SAFETY: `buffer_size` is a valid in/out pointer from `File::read`.
         let req = unsafe { ptr::read(buffer_size) };
-        let avail = match st.read_limit {
+        let end = match st.read_limit {
             Some(lim) => st.data.len().min(lim),
             None => st.data.len(),
         };
+        let avail = end.saturating_sub(st.read_pos);
         let to_copy = req.min(avail);
         if to_copy > 0 {
             // SAFETY: `buffer` has at least `req >= to_copy` writable bytes.
             unsafe {
-                ptr::copy_nonoverlapping(st.data.as_ptr(), buffer.cast::<u8>(), to_copy);
+                ptr::copy_nonoverlapping(
+                    st.data.as_ptr().add(st.read_pos),
+                    buffer.cast::<u8>(),
+                    to_copy,
+                );
             }
+            st.read_pos += to_copy;
         }
         let reported = st.read_overreport.unwrap_or(to_copy);
         // SAFETY: `buffer_size` is writable.
@@ -978,7 +1063,9 @@ mod tests {
         // Short read truncates `read_all` cleanly; overreported read fails.
         // SAFETY: No active call.
         unsafe {
-            (*ptr::addr_of_mut!((*child_cell.get()).state)).read_limit = Some(5);
+            let st = &mut *ptr::addr_of_mut!((*child_cell.get()).state);
+            st.read_pos = 0;
+            st.read_limit = Some(5);
         }
         assert_eq!(child.read_all().expect("short read_all"), b"hello");
 

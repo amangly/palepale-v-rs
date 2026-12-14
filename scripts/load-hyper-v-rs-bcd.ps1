@@ -1,13 +1,13 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Clean-BCD installer for the hyper-v-rs standalone UEFI boot chain.
+    Clean-BCD installer for the palepale-v standalone UEFI boot chain.
 
 .DESCRIPTION
     Installs uefi-boot.efi (as \EFI\hyper-reV\uefi-boot-standalone.efi) and
     hyperv-attachment.dll into <ESP>\EFI\hyper-reV\, reuses any existing firmware
     BCD entry whose path already points to \EFI\hyper-reV\uefi-boot-standalone.efi
-    (only falling back to creating "hyper-v-rs (clean)" when none exists), and
+    (only falling back to creating "palepale-v (clean)" when none exists), and
     ensures hypervisorlaunchtype is auto. Microsoft's \EFI\Microsoft\Boot\bootmgfw.efi
     is NEVER modified or renamed.
 
@@ -22,7 +22,7 @@
     Automatically chooses the highest unused letter (Z:..D:) if omitted.
 
 .PARAMETER BootOnce
-    Also set `{fwbootmgr} bootsequence {guid}` so the next boot uses hyper-v-rs
+    Also set `{fwbootmgr} bootsequence {guid}` so the next boot uses palepale-v
     once and automatically reverts to Windows Boot Manager on subsequent boots.
 
 .PARAMETER DryRun
@@ -40,7 +40,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$BcdDescription = "hyper-v-rs (clean)"
+$BcdDescription = "palepale-v (clean)"
 $LoaderRelPath  = "\EFI\hyper-reV\uefi-boot-standalone.efi"
 $HvaRelPath     = "\EFI\hyper-reV\hyperv-attachment.dll"
 

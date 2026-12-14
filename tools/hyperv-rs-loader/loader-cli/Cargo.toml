@@ -3,7 +3,7 @@ name = "loader-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI frontend for the hyper-v-rs clean-BCD loader toolchain"
+description = "CLI frontend for the palepale-v clean-BCD loader toolchain"
 
 [[bin]]
 name = "loader-cli"

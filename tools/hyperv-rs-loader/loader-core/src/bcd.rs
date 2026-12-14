@@ -1,10 +1,10 @@
 use crate::build::BuildOutput;
 use crate::detect::detect_token_info;
 use crate::embedded::{EmbeddedArtifacts, sha256, sha256_hex};
+use crate::process::command_no_window;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 /// Artifact source for [`install_clean`]: either on-disk build/sibling files
 /// or verified byte slices embedded inside the executable.
@@ -84,7 +84,7 @@ impl<'a> InstallSource<'a> {
 }
 
 /// Fallback BCD display name used only when no existing entry points to [`LOADER_REL_PATH`].
-pub const BCD_DESCRIPTION: &str = "hyper-v-rs (clean)";
+pub const BCD_DESCRIPTION: &str = "palepale-v (clean)";
 
 /// ESP-relative path for the standalone `uefi-boot` image.
 pub const LOADER_REL_PATH: &str = r"\EFI\hyper-reV\uefi-boot-standalone.efi";
@@ -173,7 +173,7 @@ fn build_install_commands(
 }
 
 /// Computes (and when `mode == ExecMode::Execute`, performs) the clean-BCD
-/// installation for the standalone `hyper-v-rs` chain from either on-disk files
+/// installation for the standalone `palepale-v` chain from either on-disk files
 /// (`&BuildOutput`) or verified embedded bytes (`InstallSource::Embedded`).
 ///
 /// In [`ExecMode::DryRun`], no `mountvol`, `bcdedit`, or filesystem writes occur.
@@ -319,7 +319,7 @@ pub fn plan_boot_once(p: &InstallPlan) -> Vec<String> {
     vec![format!("bcdedit /set {{fwbootmgr}} bootsequence {guid}")]
 }
 
-/// Schedules a one-time boot into the clean `hyper-v-rs` firmware entry (auto-reverts
+/// Schedules a one-time boot into the clean `palepale-v` firmware entry (auto-reverts
 /// to the default Windows Boot Manager on subsequent boots).
 ///
 /// In [`ExecMode::DryRun`], returns the exact command list without running `bcdedit`.
@@ -356,7 +356,7 @@ pub fn plan_uninstall(esp_letter: Option<&str>, bcd_guid: Option<&str>) -> Vec<S
     ]
 }
 
-/// Removes the `"hyper-v-rs (clean)"` BCD entry and `<ESP>\EFI\hyper-reV` directory,
+/// Removes the `"palepale-v (clean)"` BCD entry and `<ESP>\EFI\hyper-reV` directory,
 /// leaving Microsoft's `\EFI\Microsoft\Boot\bootmgfw.efi` untouched.
 ///
 /// In [`ExecMode::DryRun`], returns the exact command list without touching BCD or ESP.
@@ -581,7 +581,7 @@ fn query_existing_bcd_guids() -> Result<Vec<String>, String> {
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    let out = command_no_window(program)
         .args(args)
         .output()
         .map_err(|e| format!("failed to execute '{program} {}': {e}", args.join(" ")))?;
@@ -612,7 +612,7 @@ impl EspMountGuard {
 
 impl Drop for EspMountGuard {
     fn drop(&mut self) {
-        let _ = Command::new("mountvol")
+        let _ = command_no_window("mountvol")
             .args([self.letter.as_str(), "/D"])
             .output();
     }
@@ -656,8 +656,9 @@ Firmware Application (101fffff)
 identifier              {11111111-2222-3333-4444-555555555555}
 device                  partition=\Device\HarddiskVolume1
 path                    \EFI\hyper-reV\uefi-boot-standalone.efi
-description             hyper-v-rs (clean)
+description             palepale-v (clean)
 "#;
+        assert_eq!(BCD_DESCRIPTION, "palepale-v (clean)");
         let found = find_bcd_guids_by_description(sample, BCD_DESCRIPTION);
         assert_eq!(found, vec!["{11111111-2222-3333-4444-555555555555}"]);
     }
@@ -677,7 +678,7 @@ Windows Boot Manager
 identifier              {f2963976-ca6f-11f1-9e95-d4d0ec430e64}
 device                  partition=\Device\HarddiskVolume1
 path                    \EFI\hyper-reV\loader.efi
-description             hyper-v-rs (clean)
+description             palepale-v (clean)
 
 Firmware Application (101fffff)
 -------------------------------
@@ -731,7 +732,11 @@ description             hyper-reV standalone EFI (one-time)
             .commands
             .iter()
             .all(|c| !c.to_ascii_lowercase().contains("bootmgfw")));
-        assert!(plan.commands.iter().any(|c| c.contains("/copy {bootmgr}")));
+        assert!(
+            plan.commands
+                .iter()
+                .any(|c| c == r#"bcdedit /copy {bootmgr} /d "palepale-v (clean)""#)
+        );
         assert!(plan
             .commands
             .iter()
@@ -755,26 +760,40 @@ description             hyper-reV standalone EFI (one-time)
 
     #[test]
     fn dry_run_install_from_embedded_matches_clean_bcd_contract() {
-        use crate::embedded::{EmbeddedCategory, EmbeddedFile};
+        use crate::embedded::{ChildImageMode, EmbeddedCategory, EmbeddedFile};
 
-        let mk = |name: &'static str, bytes: &'static [u8]| EmbeddedFile {
+        let mk = |name: &'static str,
+                  category: EmbeddedCategory,
+                  child_mode: Option<ChildImageMode>,
+                  bytes: &'static [u8]| EmbeddedFile {
             name,
-            category: EmbeddedCategory::Standalone,
+            category,
+            child_mode,
             bytes,
             expected_len: bytes.len(),
             expected_sha256: sha256(bytes),
         };
         let artifacts = EmbeddedArtifacts {
-            uefi_boot_standalone: mk("uefi-boot-standalone.efi", b"MZ_EFI_BYTES"),
-            hva_intel: mk("hyperv-attachment.dll", b"MZ_INTEL_BYTES"),
-            hva_amd: mk("hyperv-attachment.amd.dll", b"MZ_AMD_BYTES"),
-            usermode_exe: mk("hyper-v-rs.exe", b"MZ_UM_BYTES"),
+            uefi_boot_ib_payload: mk(
+                "uefi-boot-ib-payload.efi",
+                EmbeddedCategory::ChildImage,
+                Some(ChildImageMode::IbPayload),
+                b"MZ_IB_PAYLOAD_BYTES",
+            ),
+            uefi_boot_standalone: mk(
+                "uefi-boot-standalone.efi",
+                EmbeddedCategory::ChildImage,
+                Some(ChildImageMode::Standalone),
+                b"MZ_EFI_BYTES",
+            ),
+            hva_intel: mk("hyperv-attachment.dll", EmbeddedCategory::Standalone, None, b"MZ_INTEL_BYTES"),
+            hva_amd: mk("hyperv-attachment.amd.dll", EmbeddedCategory::Standalone, None, b"MZ_AMD_BYTES"),
+            usermode_exe: mk("hyper-v-rs.exe", EmbeddedCategory::Standalone, None, b"MZ_UM_BYTES"),
+            jonas_dxe_efi: mk("jonas_dxe_rust.efi", EmbeddedCategory::Firmware, None, b"MZ_DXE_BYTES"),
+            fpt_exe: mk("FPTW64.exe", EmbeddedCategory::VendorTool, None, b"MZ_FPT_BYTES"),
+            fpt_support_dlls: &[],
             load_bcd_ps1: None,
             unload_bcd_ps1: None,
-            sc_ib_loader: None,
-            sc_uefi_boot_ib_payload: None,
-            sc_ib_install: None,
-            sc_ib_tcg_dump: None,
         };
 
         let intel_plan =

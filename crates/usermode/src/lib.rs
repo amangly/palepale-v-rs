@@ -1,4 +1,4 @@
-//! Library surface for `hyper-v-rs` usermode components.
+//! Library surface for `palepale-v` usermode components.
 //!
 //! Reference source: `reference-hyper-reV/usermode/src/`.
 

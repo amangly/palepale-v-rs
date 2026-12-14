@@ -1,13 +1,55 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_SC_DIST_DIR: &str = r"C:\Users\Administrator\hyper-v-rs-securechain-dist";
+const DEFAULT_DXE_DRIVER_PATH: &str =
+    r"C:\Users\Administrator\hvrs-name\x86_64-unknown-uefi\release\jonas_dxe_rust.efi";
+const DEFAULT_FPT_DIR: &str = r"C:\Users\Administrator\Documents\jonas-hv\test-artifacts\spi\fpt_v16.1";
+
+#[derive(Clone, Copy)]
+enum ChildModeSpec {
+    IbPayload,
+    Standalone,
+}
+
+impl ChildModeSpec {
+    const fn rust_expr(self) -> &'static str {
+        match self {
+            Self::IbPayload => "Some(loader_core::ChildImageMode::IbPayload)",
+            Self::Standalone => "Some(loader_core::ChildImageMode::Standalone)",
+        }
+    }
+
+    const fn expected_hva_marker(self) -> &'static str {
+        match self {
+            Self::IbPayload => r"\ib-hva.dll",
+            Self::Standalone => r"\EFI\hyper-reV\hyperv-attachment.dll",
+        }
+    }
+
+    const fn forbidden_hva_marker(self) -> &'static str {
+        match self {
+            Self::IbPayload => r"\EFI\hyper-reV\hyperv-attachment.dll",
+            Self::Standalone => r"\ib-hva.dll",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::IbPayload => "ib-payload",
+            Self::Standalone => "standalone",
+        }
+    }
+}
 
 struct ArtifactSpec {
     const_name: &'static str,
     file_name: &'static str,
+    category: &'static str,
+    child_mode: Option<ChildModeSpec>,
     is_pe: bool,
+    expected_pe_subsystem: Option<u16>,
     required: bool,
     source_kind: SourceKind,
 }
@@ -16,85 +58,106 @@ struct ArtifactSpec {
 enum SourceKind {
     StandaloneDist,
     ScriptDist,
-    SecureChainDist,
+    DxeDriver,
+    VendorToolDir,
 }
 
 const ARTIFACTS: &[ArtifactSpec] = &[
     ArtifactSpec {
+        const_name: "UEFI_BOOT_IB_PAYLOAD",
+        file_name: "uefi-boot-ib-payload.efi",
+        category: "ChildImage",
+        child_mode: Some(ChildModeSpec::IbPayload),
+        is_pe: true,
+        expected_pe_subsystem: None,
+        required: true,
+        source_kind: SourceKind::StandaloneDist,
+    },
+    ArtifactSpec {
         const_name: "UEFI_BOOT_STANDALONE",
         file_name: "uefi-boot-standalone.efi",
+        category: "ChildImage",
+        child_mode: Some(ChildModeSpec::Standalone),
         is_pe: true,
+        expected_pe_subsystem: None,
         required: true,
         source_kind: SourceKind::StandaloneDist,
     },
     ArtifactSpec {
         const_name: "HYPERV_ATTACHMENT_INTEL",
         file_name: "hyperv-attachment.dll",
+        category: "Standalone",
+        child_mode: None,
         is_pe: true,
+        expected_pe_subsystem: None,
         required: true,
         source_kind: SourceKind::StandaloneDist,
     },
     ArtifactSpec {
         const_name: "HYPERV_ATTACHMENT_AMD",
         file_name: "hyperv-attachment.amd.dll",
+        category: "Standalone",
+        child_mode: None,
         is_pe: true,
+        expected_pe_subsystem: None,
         required: true,
         source_kind: SourceKind::StandaloneDist,
     },
     ArtifactSpec {
-        const_name: "HYPER_V_RS_EXE",
-        file_name: "hyper-v-rs.exe",
+        const_name: "PALEPALE_V_RS_EXE",
+        file_name: "palepale-v-rs.exe",
+        category: "Standalone",
+        child_mode: None,
         is_pe: true,
+        expected_pe_subsystem: None,
         required: true,
         source_kind: SourceKind::StandaloneDist,
+    },
+    ArtifactSpec {
+        const_name: "JONAS_DXE_EFI",
+        file_name: "jonas_dxe_rust.efi",
+        category: "Firmware",
+        child_mode: None,
+        is_pe: true,
+        expected_pe_subsystem: Some(11), // IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
+        required: true,
+        source_kind: SourceKind::DxeDriver,
+    },
+    ArtifactSpec {
+        const_name: "FPTW64_EXE",
+        file_name: "FPTW64.exe",
+        category: "VendorTool",
+        child_mode: None,
+        is_pe: true,
+        expected_pe_subsystem: None,
+        required: true,
+        source_kind: SourceKind::VendorToolDir,
     },
     ArtifactSpec {
         const_name: "LOAD_BCD_PS1",
         file_name: "load-hyper-v-rs-bcd.ps1",
+        category: "Script",
+        child_mode: None,
         is_pe: false,
+        expected_pe_subsystem: None,
         required: false,
         source_kind: SourceKind::ScriptDist,
     },
     ArtifactSpec {
         const_name: "UNLOAD_BCD_PS1",
         file_name: "unload-hyper-v-rs-bcd.ps1",
+        category: "Script",
+        child_mode: None,
         is_pe: false,
+        expected_pe_subsystem: None,
         required: false,
         source_kind: SourceKind::ScriptDist,
-    },
-    ArtifactSpec {
-        const_name: "SC_IB_LOADER",
-        file_name: "ib-loader.efi",
-        is_pe: true,
-        required: false,
-        source_kind: SourceKind::SecureChainDist,
-    },
-    ArtifactSpec {
-        const_name: "SC_UEFI_BOOT_IB_PAYLOAD",
-        file_name: "uefi-boot-ib-payload.efi",
-        is_pe: true,
-        required: false,
-        source_kind: SourceKind::SecureChainDist,
-    },
-    ArtifactSpec {
-        const_name: "SC_IB_INSTALL",
-        file_name: "ib-install.exe",
-        is_pe: true,
-        required: false,
-        source_kind: SourceKind::SecureChainDist,
-    },
-    ArtifactSpec {
-        const_name: "SC_IB_TCG_DUMP",
-        file_name: "ib-tcg-dump.exe",
-        is_pe: true,
-        required: false,
-        source_kind: SourceKind::SecureChainDist,
     },
 ];
 
 struct ResolvedArtifact {
-    const_name: &'static str,
-    file_name: &'static str,
+    const_name: String,
+    file_name: String,
     embedded_path: PathBuf,
     len: usize,
     sha256: [u8; 32],
@@ -102,22 +165,64 @@ struct ResolvedArtifact {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=app.manifest");
-    println!("cargo:rerun-if-env-changed=HVRS_SECURECHAIN_DIST_DIR");
+    for resource in [
+        "resources/app.rc",
+        "resources/app.manifest",
+        "resources/icon.ico",
+    ] {
+        println!("cargo:rerun-if-changed={resource}");
+    }
+    println!("cargo:rerun-if-changed=embedded");
+    println!("cargo:rerun-if-env-changed=HVRS_DXE_DRIVER_PATH");
+    println!("cargo:rerun-if-env-changed=HVRS_FPT_DIR");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    if target_os == "windows" && target_env == "msvc" {
-        let manifest = manifest_dir.join("app.manifest");
-        println!("cargo:rustc-link-arg-bin=loader-gui=/MANIFEST:EMBED");
-        // Authored `app.manifest` supplies the UAC `trustInfo` fragment.
-        println!("cargo:rustc-link-arg-bin=loader-gui=/MANIFESTUAC:NO");
-        println!(
-            "cargo:rustc-link-arg-bin=loader-gui=/MANIFESTINPUT:{}",
-            manifest.display()
-        );
+    if target_os == "windows" {
+        let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+        let numeric_version: Vec<String> = [
+            "CARGO_PKG_VERSION_MAJOR",
+            "CARGO_PKG_VERSION_MINOR",
+            "CARGO_PKG_VERSION_PATCH",
+        ]
+        .into_iter()
+        .map(|key| {
+            env::var(key)
+                .expect("package version component")
+                .parse::<u16>()
+                .expect("Windows version component fits u16")
+                .to_string()
+        })
+        .chain(std::iter::once("0".to_string()))
+        .collect();
+        let resource = fs::read_to_string(manifest_dir.join("resources/app.rc"))
+            .expect("read palepale-v resource template")
+            .replace("@VERSION_NUM@", &numeric_version.join(","))
+            .replace("@VERSION@", &version)
+            .replace(
+                "@ICON@",
+                &manifest_dir
+                    .join("resources/icon.ico")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            )
+            .replace(
+                "@MANIFEST@",
+                &manifest_dir
+                    .join("resources/app.manifest")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
+        let resource_path = out_dir.join("loader-gui.rc");
+        fs::write(&resource_path, resource).expect("write generated loader-gui.rc");
+        // GPUI's windows-manifest feature stays disabled: this is the sole
+        // RT_MANIFEST for loader-gui, carrying requireAdministrator, PerMonitorV2,
+        // SegmentHeap, Common-Controls 6, and Windows compatibility GUIDs.
+        embed_resource::compile_for(&resource_path, ["loader-gui"], embed_resource::NONE)
+            .manifest_required()
+            .expect("embed palepale-v icon, version, and elevation manifest");
     }
 
     let repo_root = manifest_dir
@@ -125,16 +230,24 @@ fn main() {
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .expect("resolve hyper-v-rs repo root from loader-gui manifest dir");
+        .expect("resolve palepale-v repo root from loader-gui manifest dir");
     let dist_dir = repo_root.join("dist");
     let scripts_dir = repo_root.join("scripts");
-    let sc_dist_dir = env::var("HVRS_SECURECHAIN_DIST_DIR")
+    let dxe_driver_src = env::var("HVRS_DXE_DRIVER_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_SC_DIST_DIR));
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_DXE_DRIVER_PATH));
+    let fpt_dir = env::var("HVRS_FPT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_FPT_DIR));
+    if fpt_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", fpt_dir.display());
+    }
+
     let embedded_dir = manifest_dir.join("embedded");
     fs::create_dir_all(&embedded_dir)
         .unwrap_or_else(|e| panic!("failed to create {}: {e}", embedded_dir.display()));
 
+    let mut embedded_names = BTreeSet::<String>::new();
     let mut resolved: Vec<Option<ResolvedArtifact>> = Vec::with_capacity(ARTIFACTS.len());
     for spec in ARTIFACTS {
         let embedded_path = embedded_dir.join(spec.file_name);
@@ -156,40 +269,20 @@ fn main() {
                     None
                 }
             }
-            SourceKind::SecureChainDist => {
-                let p = sc_dist_dir.join(spec.file_name);
+            SourceKind::DxeDriver => {
+                if dxe_driver_src.is_file() {
+                    Some(dxe_driver_src.clone())
+                } else {
+                    None
+                }
+            }
+            SourceKind::VendorToolDir => {
+                let p = fpt_dir.join(spec.file_name);
                 if p.is_file() { Some(p) } else { None }
             }
         };
 
-        let expected_from_source = if let Some(src_path) = candidate_source {
-            println!("cargo:rerun-if-changed={}", src_path.display());
-            let src_bytes = fs::read(&src_path)
-                .unwrap_or_else(|e| panic!("failed to read source {}: {e}", src_path.display()));
-            assert!(
-                !src_bytes.is_empty(),
-                "source artifact {} is empty",
-                src_path.display()
-            );
-            let src_hash = sha256(&src_bytes);
-
-            let needs_copy = match fs::read(&embedded_path) {
-                Ok(existing) => existing.len() != src_bytes.len() || sha256(&existing) != src_hash,
-                Err(_) => true,
-            };
-            if needs_copy {
-                fs::write(&embedded_path, &src_bytes).unwrap_or_else(|e| {
-                    panic!(
-                        "failed to copy {} -> {}: {e}",
-                        src_path.display(),
-                        embedded_path.display()
-                    )
-                });
-            }
-            Some((src_bytes.len(), src_hash))
-        } else {
-            None
-        };
+        let expected_from_source = sync_from_source(candidate_source.as_deref(), &embedded_path);
 
         if !embedded_path.is_file() {
             if spec.required {
@@ -203,95 +296,285 @@ fn main() {
             continue;
         }
 
-        // Verify the in-crate embedded copy's bytes, length, PE magic, and SHA-256.
-        let dst_bytes = fs::read(&embedded_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", embedded_path.display()));
-        assert!(
-            !dst_bytes.is_empty(),
-            "embedded artifact {} is empty",
-            embedded_path.display()
+        let (len, dst_hash) = verify_embedded_copy(
+            &embedded_path,
+            spec.file_name,
+            spec.is_pe,
+            spec.expected_pe_subsystem,
+            spec.child_mode,
+            expected_from_source,
         );
-        if spec.is_pe {
-            assert!(
-                dst_bytes.len() >= 0x40 && &dst_bytes[..2] == b"MZ",
-                "embedded PE artifact {} missing MZ header",
-                embedded_path.display()
-            );
-        }
-        let dst_hash = sha256(&dst_bytes);
-        if let Some((src_len, src_hash)) = expected_from_source {
-            assert_eq!(
-                dst_bytes.len(),
-                src_len,
-                "embedded artifact {} length mismatch after copy",
-                spec.file_name
-            );
-            assert_eq!(
-                dst_hash, src_hash,
-                "embedded artifact {} SHA-256 mismatch after copy",
-                spec.file_name
-            );
-        }
 
+        embedded_names.insert(spec.file_name.to_ascii_lowercase());
         resolved.push(Some(ResolvedArtifact {
-            const_name: spec.const_name,
-            file_name: spec.file_name,
+            const_name: spec.const_name.to_string(),
+            file_name: spec.file_name.to_string(),
             embedded_path,
-            len: dst_bytes.len(),
+            len,
             sha256: dst_hash,
         }));
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let generated = generate_module(&resolved);
+    // Collect any companion DLLs present alongside FPTW64.exe in `fpt_dir`.
+    let mut fpt_dlls: Vec<ResolvedArtifact> = Vec::new();
+    let mut dll_sources: Vec<(String, Option<PathBuf>)> = Vec::new();
+    if fpt_dir.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&fpt_dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", fpt_dir.display()))
+            .filter_map(|res| res.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+            })
+            .collect();
+        entries.sort();
+        for src in entries {
+            let fname = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("UTF-8 DLL filename")
+                .to_string();
+            dll_sources.push((fname, Some(src)));
+        }
+    }
+
+    for (idx, (fname, src)) in dll_sources.into_iter().enumerate() {
+        let embedded_path = embedded_dir.join(&fname);
+        println!("cargo:rerun-if-changed=embedded/{fname}");
+        let expected_from_source = sync_from_source(src.as_deref(), &embedded_path);
+        let (len, dst_hash) =
+            verify_embedded_copy(&embedded_path, &fname, true, None, None, expected_from_source);
+        embedded_names.insert(fname.to_ascii_lowercase());
+        fpt_dlls.push(ResolvedArtifact {
+            const_name: format!("FPT_SUPPORT_DLL_{idx}"),
+            file_name: fname,
+            embedded_path,
+            len,
+            sha256: dst_hash,
+        });
+    }
+
+    if let (Some(ib), Some(standalone)) = (&resolved[0], &resolved[1]) {
+        assert_ne!(
+            ib.sha256, standalone.sha256,
+            "uefi-boot-ib-payload.efi and uefi-boot-standalone.efi must be distinct builds"
+        );
+    }
+
+    // Enforce directory consistency: fail build if stale/unreferenced files sit in embedded/.
+    let mut stray_files = Vec::new();
+    for entry in fs::read_dir(&embedded_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", embedded_dir.display()))
+        .flatten()
+    {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && !embedded_names.contains(&name.to_ascii_lowercase())
+        {
+            stray_files.push(name.to_string());
+        }
+    }
+    stray_files.sort();
+    assert!(
+        stray_files.is_empty(),
+        "loader-gui/embedded/ contains unreferenced/legacy file(s) not present in EMBEDDED_ARTIFACTS: {:?}",
+        stray_files
+    );
+
+    let generated = generate_module(&resolved, &fpt_dlls);
     fs::write(out_dir.join("embedded_artifacts.rs"), generated)
         .expect("write OUT_DIR/embedded_artifacts.rs");
 }
 
-fn generate_module(resolved: &[Option<ResolvedArtifact>]) -> String {
+fn sync_from_source(src_path: Option<&Path>, embedded_path: &Path) -> Option<(usize, [u8; 32])> {
+    let src_path = src_path?;
+    println!("cargo:rerun-if-changed={}", src_path.display());
+    let src_bytes = fs::read(src_path)
+        .unwrap_or_else(|e| panic!("failed to read source {}: {e}", src_path.display()));
+    assert!(
+        !src_bytes.is_empty(),
+        "source artifact {} is empty",
+        src_path.display()
+    );
+    let src_hash = sha256(&src_bytes);
+
+    let needs_copy = match fs::read(embedded_path) {
+        Ok(existing) => existing.len() != src_bytes.len() || sha256(&existing) != src_hash,
+        Err(_) => true,
+    };
+    if needs_copy {
+        fs::write(embedded_path, &src_bytes).unwrap_or_else(|e| {
+            panic!(
+                "failed to copy {} -> {}: {e}",
+                src_path.display(),
+                embedded_path.display()
+            )
+        });
+    }
+    Some((src_bytes.len(), src_hash))
+}
+
+fn verify_embedded_copy(
+    embedded_path: &Path,
+    file_name: &str,
+    is_pe: bool,
+    expected_pe_subsystem: Option<u16>,
+    child_mode: Option<ChildModeSpec>,
+    expected_from_source: Option<(usize, [u8; 32])>,
+) -> (usize, [u8; 32]) {
+    let dst_bytes = fs::read(embedded_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", embedded_path.display()));
+    assert!(
+        !dst_bytes.is_empty(),
+        "embedded artifact {} is empty",
+        embedded_path.display()
+    );
+    if is_pe {
+        verify_pe32plus(&dst_bytes, embedded_path, expected_pe_subsystem);
+    }
+    if let Some(mode) = child_mode {
+        let expected_marker = encode_utf16le(mode.expected_hva_marker());
+        let forbidden_marker = encode_utf16le(mode.forbidden_hva_marker());
+        assert!(
+            contains_subslice(&dst_bytes, &expected_marker),
+            "embedded child artifact {file_name} (mode={}) missing expected UTF-16LE HVA marker '{}'",
+            mode.label(),
+            mode.expected_hva_marker()
+        );
+        assert!(
+            !contains_subslice(&dst_bytes, &forbidden_marker),
+            "embedded child artifact {file_name} (mode={}) unexpectedly contains '{}' marker",
+            mode.label(),
+            mode.forbidden_hva_marker()
+        );
+    }
+    let dst_hash = sha256(&dst_bytes);
+    if let Some((src_len, src_hash)) = expected_from_source {
+        assert_eq!(
+            dst_bytes.len(),
+            src_len,
+            "embedded artifact {file_name} length mismatch after copy"
+        );
+        assert_eq!(
+            dst_hash, src_hash,
+            "embedded artifact {file_name} SHA-256 mismatch after copy"
+        );
+    }
+    (dst_bytes.len(), dst_hash)
+}
+
+fn encode_utf16le(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn verify_pe32plus(bytes: &[u8], path: &Path, expected_subsystem: Option<u16>) {
+    assert!(
+        bytes.len() >= 0x40 && &bytes[..2] == b"MZ",
+        "embedded PE artifact {} missing MZ header",
+        path.display()
+    );
+    let lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    assert!(
+        lfanew + 24 + 70 <= bytes.len() && &bytes[lfanew..lfanew + 4] == b"PE\0\0",
+        "embedded PE artifact {} missing valid PE\\0\\0 header",
+        path.display()
+    );
+    let machine = u16::from_le_bytes([bytes[lfanew + 4], bytes[lfanew + 5]]);
+    let opt_magic = u16::from_le_bytes([bytes[lfanew + 24], bytes[lfanew + 25]]);
+    assert!(
+        machine == 0x8664 && opt_magic == 0x020B,
+        "embedded PE artifact {} expected X64 PE32+ (0x8664/0x020b), got 0x{machine:04x}/0x{opt_magic:04x}",
+        path.display()
+    );
+    if let Some(exp_subsys) = expected_subsystem {
+        let subsys = u16::from_le_bytes([bytes[lfanew + 24 + 68], bytes[lfanew + 24 + 69]]);
+        assert_eq!(
+            subsys,
+            exp_subsys,
+            "embedded PE artifact {} subsystem mismatch: got {subsys}, expected {exp_subsys}",
+            path.display()
+        );
+    }
+}
+
+fn emit_const_block(s: &mut String, art: &ResolvedArtifact) {
+    let escaped_path = art.embedded_path.display().to_string();
+    let hex = sha256_hex(&art.sha256);
+    let bytes_lit = art
+        .sha256
+        .iter()
+        .map(|b| format!("0x{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    s.push_str(&format!(
+        "pub const {name}: &[u8] = include_bytes!(r#\"{path}\"#);\n",
+        name = art.const_name,
+        path = escaped_path
+    ));
+    s.push_str(&format!(
+        "pub const {name}_LEN: usize = {len};\n",
+        name = art.const_name,
+        len = art.len
+    ));
+    s.push_str(&format!(
+        "pub const {name}_SHA256: [u8; 32] = [{bytes_lit}];\n",
+        name = art.const_name
+    ));
+    s.push_str(&format!(
+        "pub const {name}_SHA256_HEX: &str = \"{hex}\";\n",
+        name = art.const_name
+    ));
+    s.push_str(&format!(
+        "const _: () = assert!({name}.len() == {name}_LEN);\n\n",
+        name = art.const_name
+    ));
+}
+
+fn generate_module(resolved: &[Option<ResolvedArtifact>], fpt_dlls: &[ResolvedArtifact]) -> String {
     let mut s = String::new();
     s.push_str("// @generated by loader-gui/build.rs — do not edit by hand.\n\n");
 
     for art in resolved.iter().flatten() {
-        let escaped_path = art.embedded_path.display().to_string();
-        let hex = sha256_hex(&art.sha256);
-        let bytes_lit = art
-            .sha256
-            .iter()
-            .map(|b| format!("0x{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        s.push_str(&format!(
-            "pub const {name}: &[u8] = include_bytes!(r#\"{path}\"#);\n",
-            name = art.const_name,
-            path = escaped_path
-        ));
-        s.push_str(&format!(
-            "pub const {name}_LEN: usize = {len};\n",
-            name = art.const_name,
-            len = art.len
-        ));
-        s.push_str(&format!(
-            "pub const {name}_SHA256: [u8; 32] = [{bytes_lit}];\n",
-            name = art.const_name
-        ));
-        s.push_str(&format!(
-            "pub const {name}_SHA256_HEX: &str = \"{hex}\";\n",
-            name = art.const_name
-        ));
-        s.push_str(&format!(
-            "const _: () = assert!({name}.len() == {name}_LEN);\n\n",
-            name = art.const_name
-        ));
+        emit_const_block(&mut s, art);
+    }
+    for dll in fpt_dlls {
+        emit_const_block(&mut s, dll);
     }
 
-    let entry_expr = |idx: usize, category: &str, optional: bool| -> String {
+    s.push_str("pub static FPT_SUPPORT_DLLS: &[loader_core::EmbeddedFile] = &[\n");
+    for dll in fpt_dlls {
+        s.push_str(&format!(
+            "    loader_core::EmbeddedFile {{ name: \"{fname}\", category: loader_core::EmbeddedCategory::VendorTool, child_mode: None, bytes: {cname}, expected_len: {cname}_LEN, expected_sha256: {cname}_SHA256 }},\n",
+            fname = dll.file_name,
+            cname = dll.const_name,
+        ));
+    }
+    s.push_str("];\n\n");
+
+    let entry_expr = |idx: usize, optional: bool| -> String {
+        let spec = &ARTIFACTS[idx];
+        let child_mode_expr = spec
+            .child_mode
+            .map(ChildModeSpec::rust_expr)
+            .unwrap_or("None");
         match &resolved[idx] {
             Some(art) => {
                 let inner = format!(
-                    "loader_core::EmbeddedFile {{ name: \"{fname}\", category: loader_core::EmbeddedCategory::{category}, bytes: {cname}, expected_len: {cname}_LEN, expected_sha256: {cname}_SHA256 }}",
+                    "loader_core::EmbeddedFile {{ name: \"{fname}\", category: loader_core::EmbeddedCategory::{category}, child_mode: {child_mode_expr}, bytes: {cname}, expected_len: {cname}_LEN, expected_sha256: {cname}_SHA256 }}",
                     fname = art.file_name,
+                    category = spec.category,
                     cname = art.const_name,
                 );
                 if optional {
@@ -306,44 +589,41 @@ fn generate_module(resolved: &[Option<ResolvedArtifact>]) -> String {
 
     s.push_str("pub static EMBEDDED_ARTIFACTS: loader_core::EmbeddedArtifacts = loader_core::EmbeddedArtifacts {\n");
     s.push_str(&format!(
+        "    uefi_boot_ib_payload: {},\n",
+        entry_expr(0, false)
+    ));
+    s.push_str(&format!(
         "    uefi_boot_standalone: {},\n",
-        entry_expr(0, "Standalone", false)
+        entry_expr(1, false)
     ));
     s.push_str(&format!(
         "    hva_intel: {},\n",
-        entry_expr(1, "Standalone", false)
+        entry_expr(2, false)
     ));
     s.push_str(&format!(
         "    hva_amd: {},\n",
-        entry_expr(2, "Standalone", false)
+        entry_expr(3, false)
     ));
     s.push_str(&format!(
         "    usermode_exe: {},\n",
-        entry_expr(3, "Standalone", false)
+        entry_expr(4, false)
     ));
     s.push_str(&format!(
+        "    jonas_dxe_efi: {},\n",
+        entry_expr(5, false)
+    ));
+    s.push_str(&format!(
+        "    fpt_exe: {},\n",
+        entry_expr(6, false)
+    ));
+    s.push_str("    fpt_support_dlls: FPT_SUPPORT_DLLS,\n");
+    s.push_str(&format!(
         "    load_bcd_ps1: {},\n",
-        entry_expr(4, "Script", true)
+        entry_expr(7, true)
     ));
     s.push_str(&format!(
         "    unload_bcd_ps1: {},\n",
-        entry_expr(5, "Script", true)
-    ));
-    s.push_str(&format!(
-        "    sc_ib_loader: {},\n",
-        entry_expr(6, "SecureChain", true)
-    ));
-    s.push_str(&format!(
-        "    sc_uefi_boot_ib_payload: {},\n",
-        entry_expr(7, "SecureChain", true)
-    ));
-    s.push_str(&format!(
-        "    sc_ib_install: {},\n",
-        entry_expr(8, "SecureChain", true)
-    ));
-    s.push_str(&format!(
-        "    sc_ib_tcg_dump: {},\n",
-        entry_expr(9, "SecureChain", true)
+        entry_expr(8, true)
     ));
     s.push_str("};\n\n");
 
@@ -378,8 +658,8 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
     let compress = |st: &mut [u32; 8], block: &[u8; 64]| {
         let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -423,13 +703,11 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         st[7] = st[7].wrapping_add(h);
     };
 
-    let mut chunks = data.chunks_exact(64);
-    for chunk in chunks.by_ref() {
-        let block: &[u8; 64] = chunk.try_into().expect("64-byte chunk");
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
         compress(&mut state, block);
     }
 
-    let rem = chunks.remainder();
     let mut pad = [0u8; 128];
     pad[..rem.len()].copy_from_slice(rem);
     pad[rem.len()] = 0x80;

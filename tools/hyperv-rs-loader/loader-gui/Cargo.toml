@@ -6,8 +6,25 @@ name = "loader-gui"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "GPUI desktop control panel for the hyper-v-rs clean-BCD loader"
+description = "GPUI desktop control panel for the palepale-v loader"
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+# The application owns its elevation/DPI/SegmentHeap manifest via resources/app.rc;
+# enabling GPUI's windows-manifest feature would embed a conflicting RT_MANIFEST.
+gpui = { version = "0.2.2", default-features = false }
 loader-core = { path = "../loader-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }

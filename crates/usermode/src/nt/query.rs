@@ -524,7 +524,7 @@ fn report_query_failure(info_class: u32, status: i32, size: u32) {
                             ));
                             if rid < SECURITY_MANDATORY_MEDIUM_RID {
                                 emit_error_log(format_args!(
-                                    "Low Integrity blocks kernel-module enumeration even with administrator privileges. Launch the deployed debugger from %LOCALAPPDATA%\\hyper-reV\\bin."
+                                    "Low Integrity blocks kernel-module enumeration even with administrator privileges. Launch the deployed debugger from %LOCALAPPDATA%\\hyper-v\\bin."
                                 ));
                             }
                         }
@@ -1021,7 +1021,7 @@ mod tests {
         compute_next_retry_size, query_system_information,
     };
 
-    const LOW_INTEGRITY_ADVICE: &str = "Low Integrity blocks kernel-module enumeration even with administrator privileges. Launch the deployed debugger from %LOCALAPPDATA%\\hyper-reV\\bin.";
+    const LOW_INTEGRITY_ADVICE: &str = "Low Integrity blocks kernel-module enumeration even with administrator privileges. Launch the deployed debugger from %LOCALAPPDATA%\\hyper-v\\bin.";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct QueryCallRecord {

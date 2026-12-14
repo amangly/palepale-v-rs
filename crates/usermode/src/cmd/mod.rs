@@ -483,7 +483,7 @@ impl SubcommandKind {
             Self::Gva => "get the numerical value of an alias",
             Self::Hgpp => "hide a physical page's real contents from the guest",
             Self::Fl => "flush trap frame logs from hooks",
-            Self::Hfpc => "get hyperv-attachment's heap free page count",
+            Self::Hfpc => "get hyper-v attachment's heap free page count",
             Self::Lkm => "print list of loaded kernel modules",
             Self::Kme => "list the exports of a loaded kernel module (when given the name)",
             Self::Dkm => "dump kernel module to a file on disk",

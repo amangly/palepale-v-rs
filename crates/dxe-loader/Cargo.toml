@@ -1,0 +1,24 @@
+[package]
+name = "dxe-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jonas_dxe_rust"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Optional: delete `\EFI\BOOT\jonas.efi` immediately after reading it.
+# Reopening with `FileMode::ALL` (read+write+create) is always performed after
+# the read-only existence check so delete-after-read works cleanly when enabled.
+delete-payload = []
+# Optional: minimal DXE loader variant (first SFS volume, no FAT32 BPB check,
+# single chunked read loop, no log output, stay resident).
+simple = []
+
+[dependencies]
+pe.workspace = true
+uefi-boot = { path = "../uefi-boot" }

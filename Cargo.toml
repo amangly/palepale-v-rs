@@ -7,6 +7,7 @@ members = [
     "crates/pe",
     "crates/hyperv-attachment",
     "crates/uefi-boot",
+    "crates/dxe-loader",
     "crates/usermode",
 ]
 # Host-native default members (`cargo check` / `cargo test` without extra flags).
@@ -25,6 +26,7 @@ exclude = ["secure-chain"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/amangly/palepale-v-rs"
 
 [workspace.dependencies]
 shared = { path = "crates/shared" }

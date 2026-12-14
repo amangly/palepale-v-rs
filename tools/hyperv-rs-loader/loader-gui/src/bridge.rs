@@ -1,220 +1,84 @@
 //! Thin, explicit adapter between `loader-gui`, `loader-core`, and the
-//! `hyper-v-rs.exe` usermode binary.
+//! `palepale-v-rs.exe` usermode binary.
 //!
 //! All calls into `loader-core` live here so reviewers can verify at a glance
 //! that every boot-mutating action defaults to [`ExecMode::DryRun`] and that
-//! [`ExecMode::Execute`] is only reachable via an explicit modal confirmation.
+//! [`ExecMode::Execute`] is only reachable on the second click after a
+//! successful dry-run preview.
 
-use std::io::{Read, Write};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-pub use loader_core::secure_chain::{SetupByteProbe, probe_setup_byte_at_readonly};
-#[cfg(test)]
-pub use loader_core::secure_chain::SetupTcgSpecByte;
 pub use loader_core::{
-    DEFAULT_SECURE_CHAIN_DIST, DEFAULT_SETUP_OFFSET, EmbeddedArtifacts, ExecMode, ExistingEntry,
-    LITE_PROFILE_SENTINEL, LOADER_REL_PATH, SECURE_CHAIN_MOK_PASSWORD, SecureChainExecuteOptions,
-    SecureChainPrereqs, SigResult, SystemStatus,
+    EmbeddedArtifacts, ExecMode, ExistingEntry, LOADER_REL_PATH, SetupAllConfig, SetupAllOutcome,
+    SetupEvent, SigResult, SystemStatus,
+};
+#[cfg(test)]
+pub use loader_core::{
+    CREATE_NO_WINDOW, CreationFlagsExt, SetupStepFailure, SetupStepId, apply_no_window_flags,
+    setup_step_labels,
 };
 
-/// Typed confirmation phrase required in the Secure-Chain modal before arming Execute.
-pub const SECURE_CHAIN_CONFIRM_PHRASE: &str = "DEPLOY";
+/// Shared child-process command helper used by every `loader-gui` spawn site so
+/// child processes never create or flash a console window on Windows.
+pub fn no_window_command<S: AsRef<OsStr>>(program: S) -> Command {
+    loader_core::command_no_window(program)
+}
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// Reboot command executed after `boot_once(..., Execute)` succeeds when the
-/// user confirms the "Deploy & Reboot" modal.
+/// Reboot command executed after `boot_once(..., Execute)` succeeds for
+/// "Deploy & Reboot".
 pub const REBOOT_COMMAND_DISPLAY: &str =
-    r#"shutdown /r /t 5 /c "hyper-v-rs one-shot clean-BCD boot""#;
+    r#"shutdown /r /t 5 /c "palepale-v one-shot clean-BCD boot""#;
 
-/// Identifies one of the boot-mutating actions gated behind in-GUI
-/// confirmation modals.
+/// Identifies one of the boot-mutating actions gated behind inline two-step
+/// dry-run confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutatingAction {
+    /// Runs the full end-to-end deployment sequence behind two-step confirm:
+    /// verify local build artifacts & checksums, apply FV insert, flash &
+    /// readback-verify BIOS region via FPTW64, stage ESP payloads (removing
+    /// stale attempt file), and reboot.
+    SetupAll,
     /// Builds (`detect().arch_feature`), stages clean BCD + ESP files,
     /// schedules one-shot `{fwbootmgr} bootsequence`, and reboots.
+    #[allow(dead_code)]
     DeployAndReboot,
-    /// Runs the Phase H Secure-Chain pipeline (`ib-tcg-dump.exe`, genuine-backup
-    /// guard, `ib-install.exe`, `\ib-hva.dll` staging, saving `{fwbootmgr} displayorder`
-    /// to `\ib-bootorder.sav` and promoting `{bootmgr}` first persistently plus
-    /// one-shot `bootsequence {bootmgr}`, reboot).
-    DeploySecureChainAndReboot,
-    /// Removes the `hyper-v-rs` clean-BCD entry and `\EFI\hyper-reV\`.
+    /// Removes the `palepale-v` clean-BCD entry, `\EFI\hyper-reV\`, and any
+    /// `Setup All`-staged ESP files (`bootmgfw.efi` untouched).
     Revert,
 }
 
 impl MutatingAction {
     pub fn title(self) -> &'static str {
         match self {
+            Self::SetupAll => "Setup All",
             Self::DeployAndReboot => "Deploy & Reboot",
-            Self::DeploySecureChainAndReboot => "Deploy Secure-Chain & Reboot",
-            Self::Revert => "Revert Clean-BCD Entry",
-        }
-    }
-
-    pub fn risk_summary(self) -> &'static str {
-        match self {
-            Self::DeployAndReboot => {
-                "Builds uefi-boot + hyperv-attachment, mounts the physical ESP, stages \
-                 \\EFI\\hyper-reV\\uefi-boot-standalone.efi and hyperv-attachment.dll, \
-                 reuses or creates the clean BCD entry, schedules a ONE-SHOT {fwbootmgr} \
-                 bootsequence (auto-reverts to Windows Boot Manager on the following boot), \
-                 and initiates a 5-second Windows reboot. Microsoft's bootmgfw.efi is NOT \
-                 modified, but physical-boot errors or active Secure Boot can block boot \
-                 until power-cycled."
-            }
-            Self::DeploySecureChainAndReboot => {
-                "Runs ib-tcg-dump.exe to record tcglog.ib on this machine, verifies \
-                 \\EFI\\Microsoft\\Boot\\bootmgfw.efi is a genuine Windows Boot Manager \
-                 (preserving any existing genuine \\ib-bootmgfw.efi backup instead of \
-                 overwriting it with shim), invokes ib-install.exe with the AMI Setup \
-                 offset to sign ib-loader.efi, write MokNew/MokAuth NVRAM variables, \
-                 back up genuine bootmgfw.efi to \\ib-bootmgfw.efi, and stage shimx64.efi \
-                 + mmx64.efi + grubx64.efi + \\ib-load.efi + \\ib-config.bin + \\tcglog.ib \
-                 onto the ESP, copies the arch-matching HVA DLL to \\ib-hva.dll, sets \
-                 hypervisorlaunchtype auto, saves the current {fwbootmgr} displayorder \
-                 to \\ib-bootorder.sav and moves {bootmgr} first persistently (preserving \
-                 all existing entries as fallbacks so both Boot 1 and Boot 2 launch shim) \
-                 plus one-shot {fwbootmgr} bootsequence {bootmgr}, and schedules a \
-                 5-second reboot. On next boot you MUST complete one-time MokManager \
-                 firmware-screen enrollment with password \"1234\"."
-            }
-            Self::Revert => {
-                "Deletes the fallback \"hyper-v-rs (clean)\" BCD entry and removes \
-                 \\EFI\\hyper-reV\\ from the physical EFI System Partition (ESP). \
-                 Microsoft's Windows Boot Manager remains untouched."
-            }
-        }
-    }
-
-    pub fn confirm_label(self) -> &'static str {
-        match self {
-            Self::DeployAndReboot => "Confirm & Reboot",
-            Self::DeploySecureChainAndReboot => "Confirm Secure-Chain & Reboot",
-            Self::Revert => "Confirm Revert",
+            Self::Revert => "Revert",
         }
     }
 }
 
-/// Asynchronous read-only verification state for the candidate AMI `Setup`
-/// NVRAM byte offset displayed in the Secure-Chain confirmation modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SetupOffsetProbeState {
-    /// Background read of `Setup[offset]` is currently in flight.
-    Probing { offset: u16 },
-    /// Background read completed with a decoded, out-of-range, or unreadable outcome.
-    Ready(SetupByteProbe),
-}
-
-/// Formats a `u16` AMI `Setup` offset for display/default input (e.g. `0x1B`).
-pub fn format_setup_offset(offset: u16) -> String {
-    format!("0x{offset:X}")
-}
-
-/// Parses an AMI `Setup` byte offset entered as hex (`0x..` / `0X..`) or decimal into `u16`.
-pub fn parse_setup_offset(raw: &str) -> Result<u16, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("enter a hex (0x..) or decimal byte offset (0..=65535)".to_string());
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if hex.is_empty() {
-            return Err("missing hex digits after 0x".to_string());
-        }
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("invalid hex offset '{trimmed}'"));
-        }
-        return u16::from_str_radix(hex, 16)
-            .map_err(|_| format!("offset '{trimmed}' exceeds u16 max (0xFFFF / 65535)"));
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "invalid offset '{trimmed}' (expected hex 0x.. or decimal)"
-        ));
-    }
-    trimmed
-        .parse::<u16>()
-        .map_err(|_| format!("offset '{trimmed}' exceeds u16 max (0xFFFF / 65535)"))
-}
-
-/// Detected prerequisite states and enrollment details for the Secure-Chain modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecureChainPreviewInfo {
-    pub dist_dir: PathBuf,
-    pub setup_offset: u16,
-    pub offset_input: String,
-    pub parsed_offset: Result<u16, String>,
-    pub setup_byte_probe: SetupOffsetProbeState,
-    pub mok_password: String,
-    pub lite: bool,
-    pub prereqs: SecureChainPrereqs,
-    pub missing_gates: Vec<String>,
-    pub normal_commands: Vec<String>,
-    pub lite_commands: Vec<String>,
-}
-
-impl SecureChainPreviewInfo {
-    /// Returns `true` when the Setup offset gate is satisfied for Execute:
-    /// always `true` in lite mode, and in normal mode ONLY when `offset_input`
-    /// parses to a `u16` matching `setup_offset`/`prereqs.setup_offset` AND the
-    /// read-only `Setup` byte probe for that exact offset decoded `0x01` or `0x02`.
-    pub fn is_offset_ready_for_execute(&self) -> bool {
-        if self.lite {
-            return true;
-        }
-        let Ok(offset) = self.parsed_offset else {
-            return false;
-        };
-        if self.prereqs.setup_offset != Some(offset) || self.setup_offset != offset {
-            return false;
-        }
-        matches!(
-            &self.setup_byte_probe,
-            SetupOffsetProbeState::Ready(probe)
-                if probe.offset() == offset && probe.is_valid_tcg_spec()
-        )
-    }
-}
-
-/// Resolved arguments passed from a confirmed Secure-Chain modal into
-/// [`execute_secure_chain_confirmed_embedded_with_profile`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedSecureChainExecArgs {
-    pub dist_dir: PathBuf,
-    pub feature: String,
-    pub setup_offset: u16,
-    pub lite: bool,
-}
-
-/// Preview generated in [`ExecMode::DryRun`] before displaying the confirmation modal.
+/// Preview generated in [`ExecMode::DryRun`] on the first click before arming execution.
 #[derive(Debug, Clone)]
 pub struct DryRunPreview {
+    #[allow(dead_code)]
     pub action: MutatingAction,
     pub feature: String,
     pub commands: Vec<String>,
     pub notes: Vec<String>,
-    pub secure_chain: Option<SecureChainPreviewInfo>,
 }
 
-/// Result returned when the user explicitly confirms [`ExecMode::Execute`] in the modal.
+/// Result returned when the user clicks the armed action a second time to run [`ExecMode::Execute`].
 #[derive(Debug, Clone)]
 pub struct ExecuteOutcome {
     pub commands: Vec<String>,
     pub summary: String,
 }
 
-/// Result of running read-only `hyper-v-rs.exe --check`.
+/// Result of running read-only `palepale-v-rs.exe --check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeResult {
     pub is_live: bool,
@@ -225,7 +89,32 @@ pub struct ProbeResult {
     pub subline: String,
 }
 
-/// Discovers the `hyper-v-rs` repository root containing `Cargo.toml` and
+impl ProbeResult {
+    /// Returns `true` only when the read-only `--check` probe exited with code
+    /// `0`, reported the live `0x1337` sentinel, and observed a non-zero guest
+    /// CR3 indicating a healthy attachment.
+    pub fn is_healthy_attachment(&self) -> bool {
+        self.exit_code == Some(0)
+            && self.is_live
+            && has_nonzero_hex_u64(self.guest_cr3.as_deref())
+    }
+}
+
+fn has_nonzero_hex_u64(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && u64::from_str_radix(hex, 16).is_ok_and(|cr3| cr3 != 0)
+}
+
+/// Discovers the `palepale-v` repository root containing `Cargo.toml` and
 /// `crates/uefi-boot/Cargo.toml`.
 pub fn discover_port_root() -> PathBuf {
     let mut candidates = Vec::new();
@@ -257,12 +146,12 @@ pub fn discover_port_root() -> PathBuf {
 }
 
 /// Canonical path to the port's release usermode binary:
-/// `<port_root>\target\release\hyper-v-rs.exe`.
+/// `<port_root>\target\release\palepale-v-rs.exe`.
 pub fn usermode_exe_path(port_root: &Path) -> PathBuf {
     port_root
         .join("target")
         .join("release")
-        .join("hyper-v-rs.exe")
+        .join("palepale-v-rs.exe")
 }
 
 /// Read-only host environment detection (`loader_core::detect`).
@@ -280,8 +169,8 @@ pub fn detect_existing_bcd_entries() -> Result<Vec<ExistingEntry>, String> {
     loader_core::detect_existing_entries()
 }
 
-/// Resolves `hyper-v-rs.exe`: when embedded companion artifacts are present,
-/// verifies and stages the embedded `hyper-v-rs.exe` into a content-addressed
+/// Resolves `palepale-v-rs.exe`: when embedded companion artifacts are present,
+/// verifies and stages the embedded `palepale-v-rs.exe` into a content-addressed
 /// temp path (requiring no sibling file); otherwise falls back to the repo
 /// release build path.
 pub fn resolve_usermode_exe(
@@ -302,7 +191,7 @@ pub fn resolve_usermode_exe(
     }
 }
 
-/// Read-only probe via `<port_root>\target\release\hyper-v-rs.exe --check`.
+/// Read-only probe via `<port_root>\target\release\palepale-v-rs.exe --check`.
 ///
 /// Treats the hypervisor as LIVE when the probe line reports `0x1337`.
 #[allow(dead_code)]
@@ -310,7 +199,7 @@ pub fn probe_hypervisor(port_root: &Path) -> ProbeResult {
     probe_hypervisor_with_embedded(port_root, None)
 }
 
-/// Read-only probe via embedded (staged to temp) or local `hyper-v-rs.exe --check`.
+/// Read-only probe via embedded (staged to temp) or local `palepale-v-rs.exe --check`.
 pub fn probe_hypervisor_with_embedded(
     port_root: &Path,
     embedded: Option<&EmbeddedArtifacts>,
@@ -329,12 +218,8 @@ pub fn probe_hypervisor_with_embedded(
         }
     };
 
-    let mut cmd = Command::new(&exe);
+    let mut cmd = no_window_command(&exe);
     cmd.arg("--check");
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     match cmd.output() {
         Ok(out) => {
@@ -344,7 +229,7 @@ pub fn probe_hypervisor_with_embedded(
         }
         Err(err) => {
             let msg = if err.raw_os_error() == Some(740) {
-                "Elevation required (run loader-gui as Administrator)".to_string()
+                "Elevation required (run palepale-v as Administrator)".to_string()
             } else {
                 format!("Failed to run {}: {err}", exe.display())
             };
@@ -360,7 +245,7 @@ pub fn probe_hypervisor_with_embedded(
     }
 }
 
-/// Parses `hyper-v-rs.exe --check` output without false-matching `(expected 0x1337)`.
+/// Parses `palepale-v-rs.exe --check` output without false-matching `(expected 0x1337)`.
 pub fn parse_probe_output(stdout: &str, stderr: &str, exit_code: Option<i32>) -> ProbeResult {
     let mut raw_lines = Vec::new();
     for line in stdout.lines() {
@@ -381,7 +266,9 @@ pub fn parse_probe_output(stdout: &str, stderr: &str, exit_code: Option<i32>) ->
 
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("hyper-reV probe:")
+        if let Some(rest) = trimmed
+            .strip_prefix("hyper-v probe:")
+            .or_else(|| trimmed.strip_prefix("hyper-reV probe:"))
             && let Some(token) = rest.split_whitespace().next()
         {
             probe_value = Some(token.to_string());
@@ -435,6 +322,16 @@ pub fn preview_dry_run(
     let mut notes = Vec::new();
 
     match action {
+        MutatingAction::SetupAll => {
+            let cfg = SetupAllConfig::self_contained(arch);
+            let plan = loader_core::plan_setup_all(&cfg, None)?;
+            Ok(DryRunPreview {
+                action,
+                feature: arch.to_string(),
+                commands: plan.commands,
+                notes: plan.notes,
+            })
+        }
         MutatingAction::DeployAndReboot => {
             let expected = loader_core::expected_build_output(port_root, arch);
             let install_plan = loader_core::install_clean(&expected, ExecMode::DryRun)?;
@@ -461,288 +358,27 @@ pub fn preview_dry_run(
                 feature: arch.to_string(),
                 commands,
                 notes,
-                secure_chain: None,
             })
         }
-        MutatingAction::DeploySecureChainAndReboot => preview_secure_chain_dry_run(
-            Path::new(DEFAULT_SECURE_CHAIN_DIST),
-            None,
-            arch,
-            DEFAULT_SETUP_OFFSET,
-        ),
         MutatingAction::Revert => {
-            let commands = loader_core::uninstall_clean(ExecMode::DryRun)?;
+            let mut commands = loader_core::uninstall_clean(ExecMode::DryRun)?;
+            commands.extend(loader_core::plan_revert_setup_all_esp(None));
+            notes.push(
+                "Removes both clean-BCD / \\EFI\\hyper-reV\\ and Setup All ESP files (\\EFI\\BOOT\\jonas.efi, jonas.cnt, \\ib-hva.dll). SPI firmware rollback uses your untouched baseline dump1.rom."
+                    .to_string(),
+            );
             Ok(DryRunPreview {
                 action,
                 feature: arch.to_string(),
                 commands,
                 notes,
-                secure_chain: None,
             })
         }
     }
 }
 
-fn format_plan_steps(plan: &loader_core::SecureChainPlan) -> Vec<String> {
-    plan.steps
-        .iter()
-        .map(|step| match &step.command {
-            Some(cmd) => format!("[Step {}] {} — {cmd}", step.ordinal, step.description),
-            None => format!(
-                "[Step {}] {} (<manual firmware step>)",
-                step.ordinal, step.description
-            ),
-        })
-        .collect()
-}
-
-/// Returns `Some(reason)` when the editable Setup offset or its live read-only
-/// byte verification blocks Secure-Chain Execute in normal mode, or `None` when
-/// satisfied (or skipped in lite mode).
-pub fn setup_offset_blocking_reason(sc: &SecureChainPreviewInfo) -> Option<String> {
-    if sc.lite {
-        return None;
-    }
-    let offset = match &sc.parsed_offset {
-        Ok(off) => *off,
-        Err(err) => return Some(format!("AMI Setup offset input is invalid: {err}")),
-    };
-    if sc.prereqs.setup_offset.is_none() {
-        return None;
-    }
-    match &sc.setup_byte_probe {
-        SetupOffsetProbeState::Probing { .. } => Some(format!(
-            "verifying AMI Setup byte at 0x{offset:X} (read-only)…"
-        )),
-        SetupOffsetProbeState::Ready(probe) if probe.offset() != offset => Some(format!(
-            "verifying AMI Setup byte at 0x{offset:X} (read-only)…"
-        )),
-        SetupOffsetProbeState::Ready(probe) => probe.blocking_reason(),
-    }
-}
-
-/// Recomputes `sc.missing_gates` from `sc.prereqs` plus the editable Setup offset
-/// parse and live read-only byte-decode gate.
-pub fn recompute_secure_chain_missing_gates(sc: &mut SecureChainPreviewInfo) {
-    let mut gates = sc.prereqs.missing_gates_for_profile(sc.lite);
-    if !sc.lite {
-        if let Err(err) = &sc.parsed_offset {
-            gates.retain(|g| !g.starts_with("AMI Setup offset not provided"));
-            gates.push(format!("AMI Setup offset input is invalid: {err}"));
-        } else if let Some(reason) = setup_offset_blocking_reason(sc) {
-            gates.push(reason);
-        }
-    }
-    sc.missing_gates = gates;
-}
-
-/// Updates `sc.offset_input`, parses it into `u16`, updates `sc.setup_offset` /
-/// `sc.prereqs.setup_offset`, marks `setup_byte_probe` as `Probing` when the
-/// parsed offset needs a fresh read-only probe, and recomputes `sc.missing_gates`.
-///
-/// Returns `Some(offset)` when the caller should spawn an async read-only probe
-/// for `offset`.
-pub fn update_secure_chain_offset_input(
-    sc: &mut SecureChainPreviewInfo,
-    new_input: String,
-) -> Option<u16> {
-    sc.offset_input = new_input;
-    sc.parsed_offset = parse_setup_offset(&sc.offset_input);
-    let need_probe = match sc.parsed_offset {
-        Ok(offset) => {
-            sc.setup_offset = offset;
-            sc.prereqs.setup_offset = Some(offset);
-            let already_probed = matches!(
-                &sc.setup_byte_probe,
-                SetupOffsetProbeState::Ready(probe) if probe.offset() == offset
-            );
-            if already_probed {
-                None
-            } else {
-                sc.setup_byte_probe = SetupOffsetProbeState::Probing { offset };
-                Some(offset)
-            }
-        }
-        Err(_) => {
-            sc.prereqs.setup_offset = None;
-            None
-        }
-    };
-    recompute_secure_chain_missing_gates(sc);
-    need_probe
-}
-
-/// Marks the currently parsed Setup offset as `Probing` (used for manual Verify /
-/// Enter re-read) and recomputes `sc.missing_gates`, returning `Some(offset)` to
-/// re-probe on the background executor.
-pub fn mark_secure_chain_offset_probing(sc: &mut SecureChainPreviewInfo) -> Option<u16> {
-    let Ok(offset) = sc.parsed_offset else {
-        return None;
-    };
-    sc.setup_offset = offset;
-    sc.prereqs.setup_offset = Some(offset);
-    sc.setup_byte_probe = SetupOffsetProbeState::Probing { offset };
-    recompute_secure_chain_missing_gates(sc);
-    Some(offset)
-}
-
-/// Applies a completed read-only `SetupByteProbe` if it still matches the
-/// currently parsed offset, and recomputes `sc.missing_gates`.
-pub fn apply_secure_chain_offset_probe(sc: &mut SecureChainPreviewInfo, probe: SetupByteProbe) {
-    if sc.parsed_offset == Ok(probe.offset()) {
-        sc.setup_byte_probe = SetupOffsetProbeState::Ready(probe);
-        recompute_secure_chain_missing_gates(sc);
-    }
-}
-
-/// Resolves and validates the final Secure-Chain execution arguments from `sc`
-/// so the user-edited, live-verified `u16` offset flows to
-/// [`execute_secure_chain_confirmed_embedded_with_profile`].
-pub fn resolve_secure_chain_exec_args(
-    sc: &SecureChainPreviewInfo,
-    feature: &str,
-) -> Result<ResolvedSecureChainExecArgs, String> {
-    let setup_offset = if sc.lite {
-        sc.setup_offset
-    } else {
-        let offset = sc
-            .parsed_offset
-            .clone()
-            .map_err(|err| format!("invalid AMI Setup offset: {err}"))?;
-        if !sc.is_offset_ready_for_execute() {
-            let reason = setup_offset_blocking_reason(sc)
-                .unwrap_or_else(|| "AMI Setup offset byte has not been verified".to_string());
-            return Err(reason);
-        }
-        offset
-    };
-    Ok(ResolvedSecureChainExecArgs {
-        dist_dir: sc.dist_dir.clone(),
-        feature: feature.to_string(),
-        setup_offset,
-        lite: sc.lite,
-    })
-}
-
-/// Toggles an already-computed Secure-Chain [`DryRunPreview`] between the
-/// standard (`lite = false`) and lite (`lite = true`) profiles, updating the
-/// displayed command plan and active prerequisite gates without re-probing.
-pub fn set_secure_chain_preview_lite(preview: &mut DryRunPreview, lite: bool) {
-    if let Some(sc) = preview.secure_chain.as_mut() {
-        sc.lite = lite;
-        recompute_secure_chain_missing_gates(sc);
-        preview.commands = if lite {
-            sc.lite_commands.clone()
-        } else {
-            sc.normal_commands.clone()
-        };
-    }
-}
-
-/// Computes the read-only [`ExecMode::DryRun`] preview and prerequisite snapshot
-/// for the Secure-Chain profile (against `dist_dir` and optional `embedded` bundle).
-pub fn preview_secure_chain_dry_run(
-    dist_dir: &Path,
-    embedded: Option<&EmbeddedArtifacts>,
-    feature: &str,
-    setup_offset: u16,
-) -> Result<DryRunPreview, String> {
-    let arch = if feature.eq_ignore_ascii_case("amd") {
-        "amd"
-    } else {
-        "intel"
-    };
-    let plan = loader_core::plan_secure_chain_install_with_embedded(
-        dist_dir,
-        embedded,
-        ExecMode::DryRun,
-    )?;
-    let lite_plan = loader_core::plan_secure_chain_install_lite_with_embedded(
-        dist_dir,
-        embedded,
-        ExecMode::DryRun,
-    )?;
-    let prereqs = loader_core::evaluate_secure_chain_prereqs(
-        dist_dir,
-        embedded,
-        arch,
-        Some(setup_offset),
-    );
-    let setup_byte_probe = SetupOffsetProbeState::Ready(probe_setup_byte_at_readonly(setup_offset));
-
-    let normal_commands = format_plan_steps(&plan);
-    let lite_commands = format_plan_steps(&lite_plan);
-    let commands = normal_commands.clone();
-
-    let mut sc_info = SecureChainPreviewInfo {
-        dist_dir: dist_dir.to_path_buf(),
-        setup_offset,
-        offset_input: format_setup_offset(setup_offset),
-        parsed_offset: Ok(setup_offset),
-        setup_byte_probe,
-        mok_password: SECURE_CHAIN_MOK_PASSWORD.to_string(),
-        lite: false,
-        prereqs,
-        missing_gates: Vec::new(),
-        normal_commands,
-        lite_commands,
-    };
-    recompute_secure_chain_missing_gates(&mut sc_info);
-
-    let sb_label = match sc_info.prereqs.secure_boot {
-        Some(true) => "ON",
-        Some(false) => "OFF",
-        None => "Unknown",
-    };
-    let tpm_label = if sc_info.prereqs.tpm_present {
-        match sc_info.prereqs.tpm_spec_version.as_deref() {
-            Some(ver) => format!("Present ({ver})"),
-            None => "Present".to_string(),
-        }
-    } else {
-        "Missing".to_string()
-    };
-
-    let mut notes = vec![
-        format!(
-            "Prerequisites — Integrity: {} (elevated={}), Secure Boot: {sb_label}, TPM: {tpm_label}, Setup offset: 0x{setup_offset:X}, shimx64.efi: {}, mmx64.efi: {}, tcglog.ib: {}.",
-            sc_info.prereqs.integrity_level,
-            sc_info.prereqs.is_elevated,
-            if sc_info.prereqs.shim_path.is_some() {
-                "present"
-            } else {
-                "MISSING"
-            },
-            if sc_info.prereqs.mokmanager_path.is_some() {
-                "present"
-            } else {
-                "MISSING"
-            },
-            if sc_info.prereqs.tcglog_path.is_some() {
-                "present"
-            } else {
-                "MISSING"
-            },
-        ),
-        format!(
-            "Reboot notice: this machine will reboot; complete the one-time MokManager firmware-screen enrollment on next boot using enrollment password \"{SECURE_CHAIN_MOK_PASSWORD}\"."
-        ),
-    ];
-    for gap in &sc_info.missing_gates {
-        notes.push(format!("Blocked: {gap}"));
-    }
-
-    Ok(DryRunPreview {
-        action: MutatingAction::DeploySecureChainAndReboot,
-        feature: arch.to_string(),
-        commands,
-        notes,
-        secure_chain: Some(sc_info),
-    })
-}
-
 /// Computes the [`ExecMode::DryRun`] command preview using the embedded
-/// verified companion binaries (requiring no Cargo build or sibling files).
+/// verified companion binaries (requiring no repo checkout or external scripts).
 pub fn preview_dry_run_embedded(
     action: MutatingAction,
     embedded: &EmbeddedArtifacts,
@@ -756,6 +392,16 @@ pub fn preview_dry_run_embedded(
     let mut notes = Vec::new();
 
     match action {
+        MutatingAction::SetupAll => {
+            let cfg = SetupAllConfig::self_contained(arch);
+            let plan = loader_core::plan_setup_all(&cfg, Some(embedded))?;
+            Ok(DryRunPreview {
+                action,
+                feature: arch.to_string(),
+                commands: plan.commands,
+                notes: plan.notes,
+            })
+        }
         MutatingAction::DeployAndReboot => {
             let install_plan =
                 loader_core::install_clean_embedded(embedded, arch, ExecMode::DryRun)?;
@@ -791,99 +437,29 @@ pub fn preview_dry_run_embedded(
                 feature: arch.to_string(),
                 commands,
                 notes,
-                secure_chain: None,
             })
         }
-        MutatingAction::DeploySecureChainAndReboot => preview_secure_chain_dry_run(
-            Path::new(DEFAULT_SECURE_CHAIN_DIST),
-            Some(embedded),
-            arch,
-            DEFAULT_SETUP_OFFSET,
-        ),
         MutatingAction::Revert => {
-            let commands = loader_core::uninstall_clean(ExecMode::DryRun)?;
+            let mut commands = loader_core::uninstall_clean(ExecMode::DryRun)?;
+            commands.extend(loader_core::plan_revert_setup_all_esp(None));
+            notes.push(
+                "Removes both clean-BCD / \\EFI\\hyper-reV\\ and Setup All ESP files (\\EFI\\BOOT\\jonas.efi, jonas.cnt, \\ib-hva.dll). SPI firmware rollback uses your untouched BIOS backup."
+                    .to_string(),
+            );
             Ok(DryRunPreview {
                 action,
                 feature: arch.to_string(),
                 commands,
                 notes,
-                secure_chain: None,
             })
         }
     }
 }
 
-/// Executes the confirmed Secure-Chain deployment using the verified embedded
-/// companion bundle and caller-supplied `dist_dir` / `setup_offset`.
-///
-/// Must ONLY be called after Dry-Run preview, all prerequisite checks passing,
-/// and the user typing [`SECURE_CHAIN_CONFIRM_PHRASE`] (`"DEPLOY"`).
-#[allow(dead_code)]
-pub fn execute_secure_chain_confirmed_embedded(
-    dist_dir: &Path,
-    embedded: &EmbeddedArtifacts,
-    feature: &str,
-    setup_offset: u16,
-    confirm: bool,
-) -> Result<ExecuteOutcome, String> {
-    execute_secure_chain_confirmed_embedded_with_profile(
-        dist_dir,
-        embedded,
-        feature,
-        setup_offset,
-        false,
-        confirm,
-    )
-}
-
-/// Executes the confirmed Secure-Chain deployment for either the standard
-/// (`lite = false`) or lite compatibility (`lite = true`) profile.
-///
-/// Must ONLY be called after Dry-Run preview, all active prerequisite checks
-/// passing, and the user typing [`SECURE_CHAIN_CONFIRM_PHRASE`] (`"DEPLOY"`).
-pub fn execute_secure_chain_confirmed_embedded_with_profile(
-    dist_dir: &Path,
-    embedded: &EmbeddedArtifacts,
-    feature: &str,
-    setup_offset: u16,
-    lite: bool,
-    confirm: bool,
-) -> Result<ExecuteOutcome, String> {
-    let arch = if feature.eq_ignore_ascii_case("amd") {
-        "amd"
-    } else {
-        "intel"
-    };
-    let opts = SecureChainExecuteOptions {
-        dist_dir,
-        embedded: Some(embedded),
-        feature: arch,
-        setup_offset: if lite { None } else { Some(setup_offset) },
-        lite,
-        confirm,
-    };
-    let res = loader_core::execute_secure_chain_install(&opts, ExecMode::Execute)?;
-    let mut commands = res.logs;
-    commands.extend(res.commands);
-    let profile_note = if lite {
-        format!("lite profile, sentinel=0x{LITE_PROFILE_SENTINEL:X}")
-    } else {
-        format!("offset=0x{setup_offset:X}")
-    };
-    Ok(ExecuteOutcome {
-        commands,
-        summary: format!(
-            "Deployed Secure-Chain ({arch}, ESP={}, {profile_note}) and scheduled 5-second reboot. Complete one-time MokManager enrollment on next boot (password: \"{SECURE_CHAIN_MOK_PASSWORD}\").",
-            res.esp_letter
-        ),
-    })
-}
-
 /// Executes a mutating action in [`ExecMode::Execute`] using the embedded
 /// verified companion binaries (no Cargo build or sibling files needed).
 ///
-/// Must ONLY be called from the confirmation modal's confirmed button after
-/// the user reviews the Dry-Run preview and checks the risk acknowledgement.
+/// Must ONLY be called on the second click after a successful Dry-Run preview.
 pub fn execute_confirmed_embedded(
     action: MutatingAction,
     embedded: &EmbeddedArtifacts,
@@ -896,6 +472,10 @@ pub fn execute_confirmed_embedded(
     };
 
     match action {
+        MutatingAction::SetupAll => Err(
+            "Setup All must be executed via SetupRunSession::spawn_execute so step output streams live into the console"
+                .to_string(),
+        ),
         MutatingAction::DeployAndReboot => {
             // 1. Clean-BCD install directly from verified embedded companion bytes
             let plan = loader_core::install_clean_embedded(embedded, arch, ExecMode::Execute)?;
@@ -904,8 +484,8 @@ pub fn execute_confirmed_embedded(
             let boot_cmds = loader_core::boot_once(&plan, ExecMode::Execute)?;
 
             // 3. Trigger Windows reboot (5-second delay)
-            let status = Command::new("shutdown")
-                .args(["/r", "/t", "5", "/c", "hyper-v-rs one-shot clean-BCD boot"])
+            let status = no_window_command("shutdown")
+            .args(["/r", "/t", "5", "/c", "palepale-v one-shot clean-BCD boot"])
                 .status()
                 .map_err(|e| {
                     format!("install/boot_once succeeded, but failed to invoke shutdown: {e}")
@@ -928,24 +508,84 @@ pub fn execute_confirmed_embedded(
                 ),
             })
         }
-        MutatingAction::DeploySecureChainAndReboot => Err(format!(
-            "{}: use execute_secure_chain_confirmed_embedded via the typed-DEPLOY modal",
-            loader_core::EXECUTE_USER_GATED_ERR
-        )),
         MutatingAction::Revert => {
-            let commands = loader_core::uninstall_clean(ExecMode::Execute)?;
+            let mut commands = loader_core::uninstall_clean(ExecMode::Execute)?;
+            let setup_esp_cmds = loader_core::revert_setup_all_esp(ExecMode::Execute, None)?;
+            commands.extend(setup_esp_cmds);
             Ok(ExecuteOutcome {
                 commands,
-                summary: "Reverted clean-BCD entry and removed \\EFI\\hyper-reV\\.".to_string(),
+                summary: "Reverted clean-BCD entry, \\EFI\\hyper-reV\\, and Setup All ESP files."
+                    .to_string(),
             })
+        }
+    }
+}
+
+/// Streaming background runner for `Setup All` so every step header, command,
+/// stdout line, stderr line, and failure report streams into the GUI console
+/// pane in real time.
+pub struct SetupRunSession {
+    rx: Receiver<SetupEvent>,
+}
+
+impl SetupRunSession {
+    /// Spawns self-contained `Setup All` in [`ExecMode::DryRun`] on a background
+    /// thread so the first click streams the full 5-step dry-run plan into the
+    /// output pane without mutating files, SPI flash, or the ESP.
+    pub fn spawn_dry_run(
+        embedded: &'static EmbeddedArtifacts,
+        feature: String,
+    ) -> Self {
+        let config = SetupAllConfig::self_contained(&feature);
+        Self::spawn_with_config(config, Some(embedded), ExecMode::DryRun)
+    }
+
+    /// Spawns self-contained `Setup All` in [`ExecMode::Execute`] on a background thread.
+    ///
+    /// Must ONLY be called on the second click after the Dry-Run preview succeeds.
+    pub fn spawn_execute(
+        embedded: &'static EmbeddedArtifacts,
+        feature: String,
+    ) -> Self {
+        let config = SetupAllConfig::self_contained(&feature);
+        Self::spawn_with_config(config, Some(embedded), ExecMode::Execute)
+    }
+
+    /// Spawns `Setup All` with an explicit [`SetupAllConfig`] and [`ExecMode`].
+    pub fn spawn_with_config(
+        config: SetupAllConfig,
+        embedded: Option<&'static EmbeddedArtifacts>,
+        mode: ExecMode,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("setup-all-runner".to_string())
+            .spawn(move || {
+                let _outcome: SetupAllOutcome =
+                    loader_core::run_setup_all(&config, embedded, mode, |ev| {
+                        let _ = tx.send(ev);
+                    });
+            });
+        Self { rx }
+    }
+
+    /// Non-blockingly drains all pending [`SetupEvent`] items.
+    /// Returns `(events, channel_closed)`.
+    pub fn drain_events(&self) -> (Vec<SetupEvent>, bool) {
+        let mut events = Vec::new();
+        loop {
+            match self.rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(TryRecvError::Empty) => return (events, false),
+                Err(TryRecvError::Disconnected) => return (events, true),
+            }
         }
     }
 }
 
 /// Executes a mutating action in [`ExecMode::Execute`].
 ///
-/// Must ONLY be called from the confirmation modal's confirmed button after
-/// the user reviews the Dry-Run preview and checks the risk acknowledgement.
+/// Must ONLY be called on the second click after a successful Dry-Run preview.
 #[allow(dead_code)]
 pub fn execute_confirmed(
     action: MutatingAction,
@@ -959,6 +599,10 @@ pub fn execute_confirmed(
     };
 
     match action {
+        MutatingAction::SetupAll => Err(
+            "Setup All must be executed via SetupRunSession::spawn_execute so step output streams live into the console"
+                .to_string(),
+        ),
         MutatingAction::DeployAndReboot => {
             // 1. Build standalone UEFI bootloader + arch-specific HVA DLL
             let build_out = loader_core::build(port_root, arch)?;
@@ -970,8 +614,8 @@ pub fn execute_confirmed(
             let boot_cmds = loader_core::boot_once(&plan, ExecMode::Execute)?;
 
             // 4. Trigger Windows reboot (5-second delay)
-            let status = Command::new("shutdown")
-                .args(["/r", "/t", "5", "/c", "hyper-v-rs one-shot clean-BCD boot"])
+            let status = no_window_command("shutdown")
+            .args(["/r", "/t", "5", "/c", "palepale-v one-shot clean-BCD boot"])
                 .status()
                 .map_err(|e| {
                     format!("build/install/boot_once succeeded, but failed to invoke shutdown: {e}")
@@ -998,240 +642,30 @@ pub fn execute_confirmed(
                 ),
             })
         }
-        MutatingAction::DeploySecureChainAndReboot => Err(format!(
-            "{}: use execute_secure_chain_confirmed_embedded via the typed-DEPLOY modal",
-            loader_core::EXECUTE_USER_GATED_ERR
-        )),
         MutatingAction::Revert => {
-            let commands = loader_core::uninstall_clean(ExecMode::Execute)?;
+            let mut commands = loader_core::uninstall_clean(ExecMode::Execute)?;
+            let setup_esp_cmds = loader_core::revert_setup_all_esp(ExecMode::Execute, None)?;
+            commands.extend(setup_esp_cmds);
             Ok(ExecuteOutcome {
                 commands,
-                summary: "Reverted clean-BCD entry and removed \\EFI\\hyper-reV\\.".to_string(),
+                summary: "Reverted clean-BCD entry, \\EFI\\hyper-reV\\, and Setup All ESP files."
+                    .to_string(),
             })
         }
-    }
-}
-
-// ── Persistent Usermode REPL Session ────────────────────────────────────────
-
-/// Event streamed from the persistent `hyper-v-rs.exe` child's stdout/stderr.
-#[derive(Debug, Clone)]
-pub enum ReplEvent {
-    Stdout(String),
-    Stderr(String),
-    Ready,
-}
-
-/// Persistent interactive `hyper-v-rs.exe` subprocess with piped stdio.
-pub struct ReplSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    rx: Receiver<ReplEvent>,
-    exe_path: PathBuf,
-}
-
-impl ReplSession {
-    /// Spawns `<port_root>\target\release\hyper-v-rs.exe` with no arguments
-    /// (interactive REPL mode) and background reader threads for stdout/stderr.
-    #[allow(dead_code)]
-    pub fn spawn(port_root: &Path) -> Result<Self, String> {
-        Self::spawn_with_embedded(port_root, None)
-    }
-
-    /// Spawns embedded (staged to verified temp path) or local `hyper-v-rs.exe`
-    /// with no arguments (interactive REPL mode).
-    pub fn spawn_with_embedded(
-        port_root: &Path,
-        embedded: Option<&EmbeddedArtifacts>,
-    ) -> Result<Self, String> {
-        let exe_path = resolve_usermode_exe(port_root, embedded)?;
-
-        let mut cmd = Command::new(&exe_path);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.raw_os_error() == Some(740) {
-                "Elevation required — launch loader-gui as Administrator to run hyper-v-rs.exe"
-                    .to_string()
-            } else {
-                format!("Failed to spawn {}: {err}", exe_path.display())
-            }
-        })?;
-
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let (tx, rx) = mpsc::channel();
-        if let Some(out) = stdout {
-            let tx_out = tx.clone();
-            let _ = thread::Builder::new()
-                .name("repl-stdout".to_string())
-                .spawn(move || stream_pipe(out, tx_out, false));
-        }
-        if let Some(err) = stderr {
-            let tx_err = tx.clone();
-            let _ = thread::Builder::new()
-                .name("repl-stderr".to_string())
-                .spawn(move || stream_pipe(err, tx_err, true));
-        }
-        drop(tx);
-
-        Ok(Self {
-            child,
-            stdin,
-            rx,
-            exe_path,
-        })
-    }
-
-    pub fn exe_path(&self) -> &Path {
-        &self.exe_path
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    /// Writes a single command line + `\n` to the child's piped stdin and flushes.
-    pub fn send_line(&mut self, line: &str) -> Result<(), String> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err("REPL stdin is closed".to_string());
-        };
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|e| format!("Failed writing to REPL stdin: {e}"))
-    }
-
-    /// Non-blockingly drains all pending stdout/stderr events.
-    /// Returns `(events, channel_closed)`.
-    pub fn drain_events(&self) -> (Vec<ReplEvent>, bool) {
-        let mut events = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(ev) => events.push(ev),
-                Err(TryRecvError::Empty) => return (events, false),
-                Err(TryRecvError::Disconnected) => return (events, true),
-            }
-        }
-    }
-
-    /// Non-blocking exit check for reaping a child that already terminated.
-    pub fn try_exit_status(&mut self) -> Option<String> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Some(format!("{status}")),
-            Ok(None) => None,
-            Err(err) => Some(format!("wait error: {err}")),
-        }
-    }
-
-    /// Gracefully requests exit (`"exit\n"` + closing stdin) so `AppState::drop`
-    /// can disarm any active SLAT hooks, then force-kills after a short timeout.
-    pub fn stop_and_reap(mut self) -> String {
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.write_all(b"exit\n");
-            let _ = stdin.flush();
-            drop(stdin);
-        }
-
-        let deadline = Instant::now() + Duration::from_millis(350);
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return format!("stopped cleanly ({status})");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        let _ = self.child.kill();
-        match self.child.wait() {
-            Ok(status) => format!("terminated ({status})"),
-            Err(err) => format!("terminated (wait error: {err})"),
-        }
-    }
-}
-
-impl Drop for ReplSession {
-    fn drop(&mut self) {
-        self.stdin.take();
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-/// Streams a pipe into newline-delimited events while gracefully consuming
-/// `hyper-v-rs.exe`'s unbuffered `"> "` prompt without blocking for `\n`.
-fn stream_pipe<R: Read>(mut reader: R, tx: Sender<ReplEvent>, is_stderr: bool) {
-    let mut buf = [0u8; 2048];
-    let mut pending = String::new();
-
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let chunk = String::from_utf8_lossy(&buf[..n]);
-                pending.push_str(&chunk);
-
-                while let Some(nl_pos) = pending.find('\n') {
-                    let mut line = pending[..nl_pos].to_string();
-                    pending.drain(..=nl_pos);
-                    if line.ends_with('\r') {
-                        line.pop();
-                    }
-                    let ev = if is_stderr {
-                        ReplEvent::Stderr(line)
-                    } else {
-                        ReplEvent::Stdout(line)
-                    };
-                    if tx.send(ev).is_err() {
-                        return;
-                    }
-                }
-
-                // `hyper-v-rs.exe` interactive mode prints `"> "` and flushes
-                // before blocking on `stdin.read_line`. Consume bare prompts as
-                // a Ready marker so they do not prefix the next command's output.
-                if !is_stderr && pending == "> " {
-                    pending.clear();
-                    if tx.send(ReplEvent::Ready).is_err() {
-                        return;
-                    }
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    let trailing = pending.trim_end_matches('\r');
-    if !trailing.is_empty() && !(!is_stderr && trailing == "> ") {
-        let ev = if is_stderr {
-            ReplEvent::Stderr(trailing.to_string())
-        } else {
-            ReplEvent::Stdout(trailing.to_string())
-        };
-        let _ = tx.send(ev);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn parse_probe_live_extracts_cr3() {
         let out = "\
-hyper-reV probe: 0x1337 (expected 0x1337)
+hyper-v probe: 0x1337 (expected 0x1337)
 guest CR3: 0x2cd07000
-hyper-reV attachment is loaded and responding
+hyper-v attachment is loaded and responding
 ";
         let res = parse_probe_output(out, "", Some(0));
         assert!(res.is_live);
@@ -1243,14 +677,70 @@ hyper-reV attachment is loaded and responding
     #[test]
     fn parse_probe_not_loaded_does_not_false_match_expected() {
         let out = "\
-hyper-reV probe: 0x0 (expected 0x1337)
-hyper-reV attachment did not respond to the presence probe
+hyper-v probe: 0x0 (expected 0x1337)
+hyper-v attachment did not respond to the presence probe
 ";
         let res = parse_probe_output(out, "", Some(2));
         assert!(!res.is_live);
         assert_eq!(res.probe_value.as_deref(), Some("0x0"));
         assert_eq!(res.guest_cr3, None);
         assert!(res.subline.contains("0x0"));
+    }
+
+    #[test]
+    fn probe_result_healthy_attachment_requires_exit_zero_sentinel_and_nonzero_cr3() {
+        let healthy = parse_probe_output(
+            "hyper-v probe: 0x1337 (expected 0x1337)\nguest CR3: 0x2cd07000\nhyper-v attachment is loaded and responding\n",
+            "",
+            Some(0),
+        );
+        assert!(healthy.is_healthy_attachment());
+
+        // Presence probe passed (0x1337), but CR3 query returned zero (exit code 3).
+        let zero_cr3 = parse_probe_output(
+            "hyper-v probe: 0x1337 (expected 0x1337)\nguest CR3: 0x0\nhyper-v presence probe passed, but the CR3 query returned zero\n",
+            "",
+            Some(3),
+        );
+        assert!(!zero_cr3.is_healthy_attachment());
+
+        // Exit code 0 without a non-zero CR3 must not count as healthy.
+        let zero_cr3_exit_zero = parse_probe_output(
+            "hyper-v probe: 0x1337 (expected 0x1337)\nguest CR3: 0x0\n",
+            "",
+            Some(0),
+        );
+        assert!(!zero_cr3_exit_zero.is_healthy_attachment());
+
+        let missing_cr3 =
+            parse_probe_output("hyper-v probe: 0x1337 (expected 0x1337)\n", "", Some(0));
+        assert!(!missing_cr3.is_healthy_attachment());
+
+        // Non-zero exit code fails even if output contained a valid CR3.
+        let nonzero_exit = parse_probe_output(
+            "hyper-v probe: 0x1337 (expected 0x1337)\nguest CR3: 0x2cd07000\n",
+            "",
+            Some(1),
+        );
+        assert!(!nonzero_exit.is_healthy_attachment());
+
+        // Not loaded and failed-to-spawn cases are never healthy.
+        let not_loaded = parse_probe_output(
+            "hyper-v probe: 0x0 (expected 0x1337)\nhyper-v attachment did not respond to the presence probe\n",
+            "",
+            Some(2),
+        );
+        assert!(!not_loaded.is_healthy_attachment());
+
+        let spawn_failed = ProbeResult {
+            is_live: false,
+            probe_value: None,
+            guest_cr3: None,
+            exit_code: None,
+            raw_lines: vec!["Elevation required".to_string()],
+            subline: "Elevation required".to_string(),
+        };
+        assert!(!spawn_failed.is_healthy_attachment());
     }
 
     #[test]
@@ -1306,260 +796,199 @@ hyper-reV attachment did not respond to the presence probe
     }
 
     #[test]
-    fn dry_run_embedded_secure_chain_preview_includes_ordered_plan_prereqs_and_password() {
+    fn dry_run_setup_all_preview_includes_all_five_steps_and_calls_no_external_scripts() {
         let preview = preview_dry_run_embedded(
-            MutatingAction::DeploySecureChainAndReboot,
+            MutatingAction::SetupAll,
             &crate::embedded::EMBEDDED_ARTIFACTS,
             "intel",
         )
-        .expect("embedded secure-chain dry-run preview");
-
-        assert_eq!(preview.action, MutatingAction::DeploySecureChainAndReboot);
-        assert_eq!(preview.feature, "intel");
-        assert_eq!(preview.commands.len(), 6);
-        assert!(preview.commands[0].contains("ib-tcg-dump.exe"));
-        assert!(preview.commands[1].contains("ib-install.exe"));
-        assert!(preview.commands[2].contains("MokManager"));
-        assert!(preview.commands[3].contains(r"\ib-hva.dll"));
-        assert!(preview.commands[5].contains("shutdown /r"));
-
-        let sc = preview
-            .secure_chain
-            .as_ref()
-            .expect("secure_chain preview metadata must be populated");
-        assert_eq!(sc.setup_offset, DEFAULT_SETUP_OFFSET);
-        assert_eq!(sc.mok_password, SECURE_CHAIN_MOK_PASSWORD);
-        assert!(preview
-            .notes
-            .iter()
-            .any(|n| n.contains(SECURE_CHAIN_MOK_PASSWORD)));
-        assert!(preview.notes.iter().any(|n| n.contains("0x1B")));
-        assert!(preview.notes.iter().any(|n| n.contains("shimx64.efi")));
-        assert!(preview.notes.iter().any(|n| n.contains("tcglog.ib")));
-    }
-
-    #[test]
-    fn execute_secure_chain_embedded_refuses_without_confirm() {
-        let err = execute_secure_chain_confirmed_embedded(
-            Path::new(DEFAULT_SECURE_CHAIN_DIST),
-            &crate::embedded::EMBEDDED_ARTIFACTS,
-            "intel",
-            DEFAULT_SETUP_OFFSET,
-            false,
-        )
-        .expect_err("confirm=false must be rejected");
-        assert_eq!(err, loader_core::EXECUTE_USER_GATED_ERR);
-
-        let err_lite = execute_secure_chain_confirmed_embedded_with_profile(
-            Path::new(DEFAULT_SECURE_CHAIN_DIST),
-            &crate::embedded::EMBEDDED_ARTIFACTS,
-            "intel",
-            DEFAULT_SETUP_OFFSET,
-            true,
-            false,
-        )
-        .expect_err("lite confirm=false must also be rejected");
-        assert_eq!(err_lite, loader_core::EXECUTE_USER_GATED_ERR);
-    }
-
-    #[test]
-    fn toggling_secure_chain_preview_lite_switches_dry_run_plan_and_preserves_normal() {
-        let mut preview = preview_dry_run_embedded(
-            MutatingAction::DeploySecureChainAndReboot,
-            &crate::embedded::EMBEDDED_ARTIFACTS,
-            "intel",
-        )
-        .expect("embedded secure-chain dry-run preview");
-
-        let normal_cmds = preview.commands.clone();
-        assert_eq!(normal_cmds.len(), 6);
-        assert!(normal_cmds[0].contains("ib-tcg-dump.exe"));
-        assert!(!preview.secure_chain.as_ref().expect("sc").lite);
-
-        set_secure_chain_preview_lite(&mut preview, true);
-        assert!(preview.secure_chain.as_ref().expect("sc").lite);
-        assert_eq!(preview.commands.len(), 4);
-        assert!(preview.commands.iter().all(|c| {
-            c.split_once(" — ")
-                .is_none_or(|(_, cmd)| !cmd.contains("ib-tcg-dump.exe"))
+        .expect("setup-all dry-run preview");
+        assert_eq!(preview.action, MutatingAction::SetupAll);
+        assert!(preview.commands.iter().any(|c| c.starts_with("[1/5]")));
+        assert!(preview.commands.iter().any(|c| c.contains("embedded:jonas_dxe_rust.efi")));
+        assert!(preview.commands.iter().any(|c| c.contains("embedded:uefi-boot-ib-payload.efi")));
+        assert!(preview.commands.iter().any(|c| c.contains(r"\EFI\BOOT\jonas.efi")));
+        assert!(preview.commands.iter().any(|c| c.contains(r"\ib-hva.dll")));
+        assert!(
+            preview
+                .commands
+                .iter()
+                .all(|c| !c.contains("uefi-boot-standalone.efi")),
+            "Setup All preview must stage ib-payload, never standalone: {:?}",
+            preview.commands
+        );
+        assert!(preview.commands.iter().any(|c| c.contains("embedded:FPTW64.exe")));
+        assert!(preview.commands.iter().any(|c| c.contains("[in-process]")));
+        assert!(preview.commands.iter().any(|c| c.contains("-BIOS")));
+        assert!(preview.commands.iter().any(|c| c.contains("jonas.cnt")));
+        assert!(preview.commands.iter().any(|c| {
+            c.starts_with("[5/5]")
+                && c.contains("shutdown")
+                && c.contains("palepale-v Setup All complete")
         }));
         assert!(
-            preview.commands[0].contains("ib-install.exe")
-                && preview.commands[0].contains("--lite")
+            preview
+                .notes
+                .iter()
+                .all(|n| !n.contains("Missing prerequisite")),
+            "self-contained Setup All must report zero missing prerequisites: {:?}",
+            preview.notes
         );
-
-        set_secure_chain_preview_lite(&mut preview, false);
-        assert!(!preview.secure_chain.as_ref().expect("sc").lite);
-        assert_eq!(preview.commands, normal_cmds);
-    }
-
-    #[test]
-    fn execute_confirmed_helpers_reject_secure_chain_action() {
-        let err_emb = execute_confirmed_embedded(
-            MutatingAction::DeploySecureChainAndReboot,
-            &crate::embedded::EMBEDDED_ARTIFACTS,
-            "intel",
-        )
-        .expect_err("execute_confirmed_embedded must reject DeploySecureChainAndReboot");
-        assert!(err_emb.contains(loader_core::EXECUTE_USER_GATED_ERR));
-        assert!(err_emb.contains("typed-DEPLOY"));
-
-        let err_plain = execute_confirmed(
-            MutatingAction::DeploySecureChainAndReboot,
-            Path::new(r"C:\repo\hyper-v-rs"),
-            "intel",
-        )
-        .expect_err("execute_confirmed must reject DeploySecureChainAndReboot");
-        assert!(err_plain.contains(loader_core::EXECUTE_USER_GATED_ERR));
-        assert!(err_plain.contains("typed-DEPLOY"));
-    }
-
-    #[test]
-    fn parse_setup_offset_accepts_hex_and_decimal_and_rejects_invalid() {
-        assert_eq!(parse_setup_offset("0x1B"), Ok(0x1B));
-        assert_eq!(parse_setup_offset("0x1f"), Ok(0x1F));
-        assert_eq!(parse_setup_offset(" 0X001F "), Ok(0x1F));
-        assert_eq!(parse_setup_offset("0x0"), Ok(0));
-        assert_eq!(parse_setup_offset("0xFFFF"), Ok(0xFFFF));
-        assert_eq!(parse_setup_offset("27"), Ok(27));
-        assert_eq!(parse_setup_offset(" 31 "), Ok(31));
-        assert_eq!(parse_setup_offset("0"), Ok(0));
-        assert_eq!(parse_setup_offset("65535"), Ok(65535));
-
-        for bad in [
-            "",
-            "   ",
-            "0x",
-            "0X",
-            "0x10000",
-            "65536",
-            "-1",
-            "+31",
-            "0x+1F",
-            "0x1G",
-            "1F",
-            "abc",
-        ] {
+        assert!(
+            preview
+                .commands
+                .iter()
+                .all(|c| !c.to_ascii_lowercase().contains("bootmgfw"))
+        );
+        for forbidden in ["fv_scan.py", "fv_patch.py", "apply.ps1", "python", "powershell"] {
             assert!(
-                parse_setup_offset(bad).is_err(),
-                "expected parse_setup_offset({bad:?}) to fail"
+                preview
+                    .commands
+                    .iter()
+                    .all(|c| !c.to_ascii_lowercase().contains(forbidden)),
+                "Setup All dry-run must never reference external script/interpreter '{forbidden}': {:?}",
+                preview.commands
             );
         }
     }
 
     #[test]
-    fn edited_setup_offset_updates_preview_gates_and_resolves_to_execute_args() {
-        let prereqs = SecureChainPrereqs {
-            is_elevated: true,
-            integrity_level: "High".to_string(),
-            integrity_at_least_high: true,
-            secure_boot: Some(true),
-            tpm_present: true,
-            tpm_spec_version: Some("2.0".to_string()),
-            setup_offset: Some(DEFAULT_SETUP_OFFSET),
-            shim_path: Some(PathBuf::from("shimx64.efi")),
-            mokmanager_path: Some(PathBuf::from("mmx64.efi")),
-            tcglog_path: Some(PathBuf::from("tcglog.ib")),
-            arch_feature: "intel".to_string(),
-            missing_artifacts: Vec::new(),
-        };
-        let mut sc = SecureChainPreviewInfo {
-            dist_dir: PathBuf::from(r"C:\dist"),
-            setup_offset: DEFAULT_SETUP_OFFSET,
-            offset_input: format_setup_offset(DEFAULT_SETUP_OFFSET),
-            parsed_offset: Ok(DEFAULT_SETUP_OFFSET),
-            setup_byte_probe: SetupOffsetProbeState::Ready(SetupByteProbe::Decoded {
-                offset: DEFAULT_SETUP_OFFSET,
-                setup_len: 64,
-                decoded: SetupTcgSpecByte::Invalid(0x00),
-            }),
-            mok_password: SECURE_CHAIN_MOK_PASSWORD.to_string(),
-            lite: false,
-            prereqs,
-            missing_gates: Vec::new(),
-            normal_commands: vec!["normal".to_string()],
-            lite_commands: vec!["lite".to_string()],
-        };
-        recompute_secure_chain_missing_gates(&mut sc);
-
-        // Default 0x1B holds 0x00 -> blocked.
-        assert!(!sc.is_offset_ready_for_execute());
-        assert!(sc.missing_gates.iter().any(|g| g.contains("0x1B") && g.contains("INVALID")));
-        assert!(resolve_secure_chain_exec_args(&sc, "intel").is_err());
-
-        // User enters board's verified offset 0x1F -> triggers async probe and stays blocked until Ready.
-        let need_probe = update_secure_chain_offset_input(&mut sc, "0x1F".to_string());
-        assert_eq!(need_probe, Some(0x1F));
-        assert_eq!(sc.setup_offset, 0x1F);
-        assert_eq!(sc.prereqs.setup_offset, Some(0x1F));
-        assert_eq!(sc.setup_byte_probe, SetupOffsetProbeState::Probing { offset: 0x1F });
-        assert!(!sc.is_offset_ready_for_execute());
-        assert!(resolve_secure_chain_exec_args(&sc, "intel").is_err());
-
-        // Stale probe for old offset 0x1B must be ignored.
-        apply_secure_chain_offset_probe(
-            &mut sc,
-            SetupByteProbe::Decoded {
-                offset: 0x1B,
-                setup_len: 64,
-                decoded: SetupTcgSpecByte::Tcg20,
-            },
+    fn dry_run_revert_preview_covers_clean_bcd_and_setup_all_esp_without_bootmgfw() {
+        let preview = preview_dry_run_embedded(
+            MutatingAction::Revert,
+            &crate::embedded::EMBEDDED_ARTIFACTS,
+            "intel",
+        )
+        .expect("revert dry-run preview");
+        assert!(preview.commands.iter().any(|c| c.contains("hyper-reV")));
+        assert!(preview.commands.iter().any(|c| c.contains("jonas.efi")));
+        assert!(preview.commands.iter().any(|c| c.contains("jonas.cnt")));
+        assert!(preview.commands.iter().any(|c| c.contains("ib-hva.dll")));
+        assert!(
+            preview
+                .commands
+                .iter()
+                .all(|c| !c.to_ascii_lowercase().contains("bootmgfw"))
         );
-        assert_eq!(sc.setup_byte_probe, SetupOffsetProbeState::Probing { offset: 0x1F });
-        assert!(!sc.is_offset_ready_for_execute());
+    }
 
-        // Matching probe for 0x1F with 0x02 (TCG 2.0) unblocks and flows 0x1F to execute args.
-        apply_secure_chain_offset_probe(
-            &mut sc,
-            SetupByteProbe::Decoded {
-                offset: 0x1F,
-                setup_len: 64,
-                decoded: SetupTcgSpecByte::Tcg20,
-            },
+    #[test]
+    fn execute_confirmed_rejects_non_streaming_setup_all() {
+        let err = execute_confirmed_embedded(
+            MutatingAction::SetupAll,
+            &crate::embedded::EMBEDDED_ARTIFACTS,
+            "intel",
+        )
+        .expect_err("SetupAll must stream via SetupRunSession");
+        assert!(err.contains("SetupRunSession"));
+    }
+
+    #[test]
+    fn setup_run_session_dry_run_streams_all_five_steps_without_mutations() {
+        let session = SetupRunSession::spawn_dry_run(
+            &crate::embedded::EMBEDDED_ARTIFACTS,
+            "intel".to_string(),
         );
-        assert!(sc.is_offset_ready_for_execute());
-        assert!(sc.missing_gates.is_empty(), "unexpected gates: {:?}", sc.missing_gates);
-        let args = resolve_secure_chain_exec_args(&sc, "intel")
-            .expect("verified offset 0x1F must resolve");
-        assert_eq!(args.setup_offset, 0x1F);
-        assert_eq!(args.feature, "intel");
-        assert!(!args.lite);
+        let mut all_events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (batch, closed) = session.drain_events();
+            all_events.extend(batch);
+            if closed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "SetupRunSession dry-run timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
 
-        // Equivalent decimal input "31" reuses the already-verified probe for 0x1F without extra probe.
-        assert_eq!(update_secure_chain_offset_input(&mut sc, "31".to_string()), None);
-        assert!(sc.is_offset_ready_for_execute());
+        assert!(all_events.iter().any(|e| matches!(
+            e,
+            SetupEvent::PlanAnnounced { mode: ExecMode::DryRun, steps, .. }
+            if *steps == setup_step_labels()
+        )));
+        let started_count = all_events
+            .iter()
+            .filter(|e| matches!(e, SetupEvent::StepStarted { .. }))
+            .count();
+        assert_eq!(started_count, 5);
+        assert!(all_events.iter().any(|e| matches!(
+            e,
+            SetupEvent::Finished { mode: ExecMode::DryRun, completed_steps: 5, total_steps: 5, .. }
+        )));
+    }
+
+    #[test]
+    fn no_window_spawn_helper_sets_create_no_window_flag() {
+        #[derive(Default)]
+        struct RecordingCommand {
+            flags: Option<u32>,
+        }
+
+        impl CreationFlagsExt for RecordingCommand {
+            fn set_creation_flags(&mut self, flags: u32) -> &mut Self {
+                self.flags = Some(flags);
+                self
+            }
+        }
+
+        let mut rec = RecordingCommand::default();
+        apply_no_window_flags(&mut rec);
         assert_eq!(
-            resolve_secure_chain_exec_args(&sc, "intel")
-                .expect("decimal 31 resolves to 0x1F")
-                .setup_offset,
-            0x1F
+            rec.flags,
+            Some(CREATE_NO_WINDOW),
+            "spawn helper must set Windows CREATE_NO_WINDOW (0x08000000)"
+        );
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+
+        #[cfg(windows)]
+        {
+            let out = no_window_command("cmd")
+                .args(["/C", "echo bridge-no-window-ok"])
+                .output()
+                .expect("no_window_command must execute child cleanly with piped stdio");
+            assert!(out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("bridge-no-window-ok"),
+                "stdout capture must stay intact with CREATE_NO_WINDOW"
+            );
+        }
+    }
+
+    #[test]
+    fn usermode_exe_lookup_and_embedded_staging_use_palepale_v_rs_exe() {
+        let path = usermode_exe_path(Path::new(r"C:\repo\palepale-v-rs"));
+        assert_eq!(
+            path,
+            Path::new(r"C:\repo\palepale-v-rs\target\release\palepale-v-rs.exe")
         );
 
-        // Invalid input blocks execute and reports parse error.
+        let staged = resolve_usermode_exe(
+            Path::new(r"C:\nonexistent"),
+            Some(&crate::embedded::EMBEDDED_ARTIFACTS),
+        )
+        .expect("stage embedded palepale-v-rs.exe");
         assert_eq!(
-            update_secure_chain_offset_input(&mut sc, "0xZZ".to_string()),
-            None
+            staged.file_name().and_then(|s| s.to_str()),
+            Some("palepale-v-rs.exe")
         );
-        assert!(sc.parsed_offset.is_err());
-        assert!(!sc.is_offset_ready_for_execute());
-        assert!(sc.missing_gates.iter().any(|g| g.contains("invalid")));
-        assert!(resolve_secure_chain_exec_args(&sc, "intel").is_err());
+        assert!(staged.is_file());
+        let bytes = std::fs::read(&staged).expect("read staged palepale-v-rs.exe");
+        assert_eq!(bytes.len(), crate::embedded::PALEPALE_V_RS_EXE_LEN);
+        assert_eq!(
+            loader_core::sha256(&bytes),
+            crate::embedded::PALEPALE_V_RS_EXE_SHA256
+        );
 
-        // Manual re-probe on valid offset transitions to Probing and blocks until Ready.
-        assert_eq!(
-            update_secure_chain_offset_input(&mut sc, "0x1F".to_string()),
-            None
-        );
-        assert_eq!(mark_secure_chain_offset_probing(&mut sc), Some(0x1F));
-        assert!(!sc.is_offset_ready_for_execute());
-        apply_secure_chain_offset_probe(
-            &mut sc,
-            SetupByteProbe::OutOfRange {
-                offset: 0x1F,
-                setup_len: 16,
-            },
-        );
-        assert!(!sc.is_offset_ready_for_execute());
-        assert!(sc.missing_gates.iter().any(|g| g.contains("out of range")));
+        #[cfg(windows)]
+        {
+            let probe = probe_hypervisor_with_embedded(
+                Path::new(r"C:\nonexistent"),
+                Some(&crate::embedded::EMBEDDED_ARTIFACTS),
+            );
+            assert!(
+                probe.exit_code.is_some() || probe.subline.contains("Elevation required"),
+                "embedded palepale-v-rs.exe --check should execute cleanly: {probe:?}"
+            );
+        }
     }
 }

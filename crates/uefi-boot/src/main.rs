@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Pure-Rust UEFI boot driver entry point for `hyper-v-rs` (`x86_64-unknown-uefi`).
+//! Pure-Rust UEFI boot driver entry point for `palepale-v` (`x86_64-unknown-uefi`).
 //!
 //! Reference source: `reference-hyper-reV/uefi-boot/src/main.cpp`.
 

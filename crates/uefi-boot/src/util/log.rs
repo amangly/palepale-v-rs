@@ -361,7 +361,7 @@ mod tests {
         let empty = collect_and_validate_chunks("");
         assert!(empty.is_empty());
 
-        let msg = "hyper-reV: locating boot volume";
+        let msg = "hyper-v: locating boot volume";
         let chunks = collect_and_validate_chunks(msg);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0], utf16_nul(msg));
@@ -480,7 +480,7 @@ mod tests {
         let mut input = String::new();
         let mut expected = String::new();
         for i in 0..25usize {
-            let line_ascii = "hyper-reV chunk boundary check 🦀 Ω";
+            let line_ascii = "hyper-v chunk boundary check 🦀 Ω";
             input.push_str(line_ascii);
             expected.push_str(line_ascii);
             if i % 2 == 0 {

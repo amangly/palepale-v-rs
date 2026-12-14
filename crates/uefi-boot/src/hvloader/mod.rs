@@ -264,6 +264,68 @@ unsafe fn launch_hv_detour_with<O: LaunchHvOps>(
     }
 }
 
+#[cfg(target_os = "uefi")]
+#[inline]
+pub(crate) unsafe fn com1_write_bytes(bytes: &[u8]) {
+    for &b in bytes {
+        let mut spins = 0u32;
+        while spins < 10_000 {
+            let lsr: u8;
+            // SAFETY: CPL 0 post-ExitBootServices hardware COM1 LSR poll.
+            unsafe {
+                core::arch::asm!(
+                    "in al, dx",
+                    in("dx") 0x3FDu16,
+                    out("al") lsr,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            if (lsr & 0x20) != 0 {
+                break;
+            }
+            spins += 1;
+        }
+        // SAFETY: CPL 0 post-ExitBootServices hardware COM1 THR write.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") 0x3F8u16,
+                in("al") b,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "uefi")]
+#[inline]
+pub(crate) unsafe fn com1_write_hex_line(prefix: &[u8], val: usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 20];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut started = false;
+    let mut pos = 2usize;
+    let mut shift = (usize::BITS - 4) as i32;
+    while shift >= 0 {
+        let nibble = ((val >> (shift as u32)) & 0xf) as usize;
+        if nibble != 0 || started || shift == 0 {
+            started = true;
+            buf[pos] = HEX[nibble];
+            pos += 1;
+        }
+        shift -= 4;
+    }
+    buf[pos] = b'\r';
+    buf[pos + 1] = b'\n';
+    pos += 2;
+    // SAFETY: Caller upholds CPL 0 COM1 port I/O preconditions.
+    unsafe {
+        com1_write_bytes(prefix);
+        com1_write_bytes(&buf[..pos]);
+    }
+}
+
 struct HardwareLaunchHvOps;
 
 impl LaunchHvOps for HardwareLaunchHvOps {
@@ -280,6 +342,11 @@ impl LaunchHvOps for HardwareLaunchHvOps {
 
     #[inline]
     unsafe fn load_identity_cr3(&mut self) -> Cr3 {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            com1_write_bytes(b"ib-payload: launch_hv load_identity_cr3\r\n");
+        }
         // SAFETY: Identity page tables were built during Boot Services and map
         // the active UEFI driver code/stack compatibly across the switch.
         unsafe { page_tables::load_identity_cr3() }
@@ -307,9 +374,44 @@ impl LaunchHvOps for HardwareLaunchHvOps {
 
     #[inline]
     unsafe fn place_hyperv_hooks(&mut self, entry_point: *mut c_void) -> EfiStatus {
+        #[cfg(feature = "no-hyperv-hooks")]
+        let status = {
+            let _ = entry_point;
+            let bi = shared::boot_info::BootInfo {
+                orig_vmexit_handler: ptr::null_mut(),
+                vmcb_gadget: ptr::null_mut(),
+                boot_img: shared::boot_info::PhysRange {
+                    base: crate::efi::boot::curr_phys_base() as usize,
+                    size: crate::efi::boot::curr_img_size() as usize,
+                },
+                heap_range: shared::boot_info::PhysRange {
+                    base: crate::mem::heap::base() as usize,
+                    size: crate::mem::heap::size(),
+                },
+                usable_heap_base: crate::mem::heap::curr() as usize,
+                curr_cpu_id_gs_off: 0,
+                cpu_count: crate::efi::boot::cpu_count(),
+            };
+            // SAFETY: `hyperv_cr3` is active with identity maps in PML4[0] and
+            // PML4[255], and `bi` is a live, initialized `BootInfo` populated
+            // from the Boot Services environment snapshot.
+            let detour = unsafe { crate::hva::call_entry_point(&bi) };
+            if detour.is_null() {
+                EfiStatus::NOT_FOUND
+            } else {
+                EfiStatus::SUCCESS
+            }
+        };
+        #[cfg(not(feature = "no-hyperv-hooks"))]
         // SAFETY: `hyperv_cr3` is active with identity maps in PML4[0] and
         // PML4[255], and `entry_point` is Hyper-V's entry point.
-        unsafe { crate::hyperv::place_hooks(entry_point) }
+        let status = unsafe { crate::hyperv::place_hooks(entry_point) };
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            com1_write_hex_line(b"ib-payload: launch_hv hyper-v hooks -> ", status.value());
+        }
+        status
     }
 
     #[inline]
@@ -320,6 +422,20 @@ impl LaunchHvOps for HardwareLaunchHvOps {
         jmp_gadget: *mut c_void,
         kernel_cr3: Cr3,
     ) {
+        #[cfg(feature = "debug-markers")]
+        {
+            // SAFETY: Single-core post-ExitBootServices BSP with `orig_cr3`
+            // restored (the same CR3 context in which `record_stage(0x40)` ran).
+            if let Some(info) = unsafe { crate::hyperv::last_info() } {
+                crate::efi::record_info(info);
+            }
+            crate::efi::flush_queued_stages();
+        }
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            com1_write_bytes(b"ib-payload: launch_hv calling orig\r\n");
+        }
         // SAFETY: Single-core post-ExitBootServices BSP; `LAUNCH_HV_HK` was
         // initialized by `place_hooks` and restored by `disable_hook`.
         let target = unsafe { ptr::read(LAUNCH_HV_HK.get()).target() };
@@ -330,6 +446,11 @@ impl LaunchHvOps for HardwareLaunchHvOps {
         // have all been restored.
         unsafe {
             orig(hyperv_cr3, hyperv_entry_point, jmp_gadget, kernel_cr3);
+        }
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+        unsafe {
+            com1_write_bytes(b"ib-payload: launch_hv orig returned\r\n");
         }
     }
 }
@@ -342,6 +463,13 @@ unsafe extern "efiapi" fn launch_hv_detour(
     jmp_gadget: *mut c_void,
     kernel_cr3: Cr3,
 ) {
+    #[cfg(target_os = "uefi")]
+    // SAFETY: Post-ExitBootServices CPL 0 COM1 diagnostic log.
+    unsafe {
+        com1_write_bytes(b"ib-payload: launch_hv_detour entered\r\n");
+    }
+    #[cfg(feature = "debug-markers")]
+    crate::efi::record_stage(0x40);
     let mut ops = HardwareLaunchHvOps;
     // SAFETY: Invoked by `hvloader.dll` post-ExitBootServices on the single-core
     // BSP at CPL 0 after `place_hooks`, `mem::init_with`, and `hva::load_from_disk`.
@@ -375,28 +503,88 @@ pub(crate) unsafe fn place_hooks_with(
 ) -> EfiStatus {
     // SAFETY: Caller upholds mapped PE header readability for `img`.
     let Some(image_size) = (unsafe { probe_mapped_pe_size(img.cast_const()) }) else {
+        #[cfg(target_os = "uefi")]
+        // SAFETY: Called from `winload::load_pe_image_detour` at CPL 0 where
+        // winload's page tables are active and UEFI `ConOut` is unmapped;
+        // write directly to COM1 without invoking Boot Services.
+        unsafe {
+            com1_write_bytes(b"ib-payload: hvloader probe_mapped_pe_size failed\r\n");
+        }
         return EfiStatus::NOT_FOUND;
     };
 
     // Scope `&[u8]` and `ImageRef` strictly before `create_hook` mutates target
     // bytes (`PORTING.md` §5 #73).
-    let target_off = {
+    let (target_off, sig_bytes, sig_len) = {
         // SAFETY: `probe_mapped_pe_size` validated non-null `img`,
         // `image_size <= isize::MAX`, and non-wrapping bounds; caller
         // guarantees `[img, img + image_size)` is live initialized PE bytes
         // with no conflicting writes during this read-only scan scope.
         let bytes = unsafe { slice::from_raw_parts(img.cast_const(), image_size) };
         let Some(pe_img) = ImageRef::from_bytes(bytes) else {
+            #[cfg(target_os = "uefi")]
+            // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+            unsafe {
+                com1_write_bytes(b"ib-payload: hvloader ImageRef::from_bytes failed\r\n");
+            }
             return EfiStatus::NOT_FOUND;
         };
         let Some(off) = sig::HVLOADER_LAUNCH_HV.find(&pe_img) else {
+            #[cfg(target_os = "uefi")]
+            // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+            unsafe {
+                com1_write_bytes(b"ib-payload: hvloader sig not found\r\n");
+            }
             return EfiStatus::NOT_FOUND;
         };
         if off.checked_add(STUB_SIZE).is_none_or(|end| end > image_size) {
+            #[cfg(target_os = "uefi")]
+            // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+            unsafe {
+                com1_write_bytes(b"ib-payload: hvloader sig out of bounds\r\n");
+            }
             return EfiStatus::NOT_FOUND;
         }
-        off
+        let avail = (bytes.len() - off).min(16);
+        let mut preview = [0u8; 16];
+        preview[..avail].copy_from_slice(&bytes[off..off + avail]);
+        (off, preview, avail)
     };
+
+    #[cfg(target_os = "uefi")]
+    {
+        // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+        unsafe {
+            com1_write_hex_line(b"ib-payload: hvloader sig offset = ", target_off);
+        }
+        let mut hex_buf = [0u8; 48];
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while idx < sig_len {
+            if idx > 0 {
+                hex_buf[pos] = b' ';
+                pos += 1;
+            }
+            let b = sig_bytes[idx];
+            hex_buf[pos] = HEX[(b >> 4) as usize];
+            hex_buf[pos + 1] = HEX[(b & 0x0f) as usize];
+            pos += 2;
+            idx += 1;
+        }
+        if let Ok(hex_str) = core::str::from_utf8(&hex_buf[..pos]) {
+            // SAFETY: CPL 0 COM1 diagnostic log under winload page tables.
+            unsafe {
+                com1_write_bytes(b"ib-payload: hvloader sig bytes = ");
+                com1_write_bytes(hex_str.as_bytes());
+                com1_write_bytes(b"\r\n");
+            }
+        }
+    }
+    #[cfg(not(target_os = "uefi"))]
+    {
+        let _ = (sig_bytes, sig_len);
+    }
 
     // All shared `&[u8]` and `ImageRef` borrows have been dropped.
     // SAFETY: `target_off + STUB_SIZE <= image_size` inside `img`; derived
@@ -432,10 +620,18 @@ pub unsafe fn place_hooks(img: *mut u8) -> EfiStatus {
             img,
             LAUNCH_HV_DETOUR_FN as *const () as *const u8,
             |target, detour| {
+                #[cfg(feature = "no-launch-detour")]
+                {
+                    let _ = (target, detour);
+                    Hook::empty()
+                }
+                #[cfg(not(feature = "no-launch-detour"))]
                 // SAFETY: `target` lies inside `hvloader.dll`'s code section
                 // with at least `STUB_SIZE` bytes available; caller upholds
                 // CPL 0 `CR0.WP` and quiescence contracts.
-                Hook::create(target, detour)
+                {
+                    Hook::create(target, detour)
+                }
             },
         )
     }

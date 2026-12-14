@@ -133,6 +133,17 @@ pub const EFI_FILE_ARCHIVE: u64 = 0x0000_0000_0000_0020;
 /// `EFI_FILE_VALID_ATTR`.
 pub const EFI_FILE_VALID_ATTR: u64 = 0x0000_0000_0000_0037;
 
+// --- UEFI Variable Attributes (`UefiMultiPhase.h`, UEFI 2.10 Section 8.2) ---
+
+/// `EFI_VARIABLE_NON_VOLATILE` (`0x00000001`).
+pub const EFI_VARIABLE_NON_VOLATILE: u32 = 0x0000_0001;
+
+/// `EFI_VARIABLE_BOOTSERVICE_ACCESS` (`0x00000002`).
+pub const EFI_VARIABLE_BOOTSERVICE_ACCESS: u32 = 0x0000_0002;
+
+/// `EFI_VARIABLE_RUNTIME_ACCESS` (`0x00000004`).
+pub const EFI_VARIABLE_RUNTIME_ACCESS: u32 = 0x0000_0004;
+
 /// `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION` (`SimpleFileSystem.h:72`).
 pub const EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION: u64 = 0x0001_0000;
 
@@ -345,6 +356,33 @@ impl SimpleTextOutputProtocol {
     }
 }
 
+/// Function pointer signature for `EFI_RUNTIME_SERVICES::SetVariable`
+/// (UEFI 2.10 Section 8.2, `UefiSpec.h`).
+pub type SetVariableFn = unsafe extern "efiapi" fn(
+    variable_name: *mut u16,
+    vendor_guid: *mut Guid,
+    attributes: u32,
+    data_size: usize,
+    data: *mut c_void,
+) -> EfiStatus;
+
+/// UEFI Runtime Services Table prefix through `SetVariable`
+/// (`EFI_RUNTIME_SERVICES`, UEFI 2.10 Section 4.5, `UefiSpec.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RuntimeServices {
+    pub hdr: TableHeader,
+    pub get_time: *const c_void,
+    pub set_time: *const c_void,
+    pub get_wakeup_time: *const c_void,
+    pub set_wakeup_time: *const c_void,
+    pub set_virtual_address_map: *const c_void,
+    pub convert_pointer: *const c_void,
+    pub get_variable: *const c_void,
+    pub get_next_variable_name: *const c_void,
+    pub set_variable: Option<SetVariableFn>,
+}
+
 /// UEFI System Table (`EFI_SYSTEM_TABLE`, `UefiSpec.h:1963-2024`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -358,7 +396,7 @@ pub struct SystemTable {
     pub con_out: *mut SimpleTextOutputProtocol,
     pub standard_error_handle: Handle,
     pub std_err: *mut SimpleTextOutputProtocol,
-    pub runtime_services: *mut c_void,
+    pub runtime_services: *mut RuntimeServices,
     pub boot_services: *mut BootServices,
     pub number_of_table_entries: usize,
     pub configuration_table: *mut c_void,
@@ -1495,6 +1533,15 @@ const _: () = {
     assert!(offset_of!(SystemTable, boot_services) == 96);
     assert!(offset_of!(SystemTable, number_of_table_entries) == 104);
     assert!(offset_of!(SystemTable, configuration_table) == 112);
+
+    // RuntimeServices prefix through SetVariable (UEFI 2.10 Section 4.5)
+    assert!(size_of::<Option<SetVariableFn>>() == 8);
+    assert!(align_of::<RuntimeServices>() == 8);
+    assert!(offset_of!(RuntimeServices, hdr) == 0x00);
+    assert!(offset_of!(RuntimeServices, get_time) == 0x18);
+    assert!(offset_of!(RuntimeServices, get_variable) == 0x48);
+    assert!(offset_of!(RuntimeServices, get_next_variable_name) == 0x50);
+    assert!(offset_of!(RuntimeServices, set_variable) == 0x58);
 
     // BootServices (`UefiSpec.h:1850-1943`)
     assert!(size_of::<BootServices>() == 376);

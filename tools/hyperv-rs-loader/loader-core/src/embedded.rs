@@ -9,20 +9,57 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Explicit boot-chain mode tag for embedded UEFI child (`uefi-boot`) variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChildImageMode {
+    /// Hook-mode `ib-payload` (`uefi-boot-ib-payload.efi`) — default for `Setup All`:
+    /// staged to `\EFI\BOOT\jonas.efi`, loads `\ib-hva.dll`, and hooks
+    /// `BootServices->StartImage` so the firmware boot manager loads Windows Boot
+    /// Manager at application TPL.
+    #[default]
+    IbPayload,
+    /// Standalone-boot mode (`uefi-boot-standalone.efi`) — deliberate opt-in only
+    /// (for clean-BCD `\EFI\hyper-reV\uefi-boot-standalone.efi` +
+    /// `\EFI\hyper-reV\hyperv-attachment.dll`; must never be written to
+    /// `\EFI\BOOT\jonas.efi`).
+    Standalone,
+}
+
+impl ChildImageMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IbPayload => "ib-payload",
+            Self::Standalone => "standalone",
+        }
+    }
+
+    /// Expected ESP-relative HVA attachment path paired with this child mode.
+    pub const fn expected_hva_rel_path(self) -> &'static str {
+        match self {
+            Self::IbPayload => crate::setup_all::IB_HVA_REL_PATH,
+            Self::Standalone => crate::setup_all::STANDALONE_HVA_REL_PATH,
+        }
+    }
+}
+
 /// Logical grouping of an embedded companion file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EmbeddedCategory {
+    ChildImage,
     Standalone,
+    Firmware,
+    VendorTool,
     Script,
-    SecureChain,
 }
 
 impl EmbeddedCategory {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ChildImage => "child-image",
             Self::Standalone => "standalone",
+            Self::Firmware => "firmware",
+            Self::VendorTool => "vendor-tool",
             Self::Script => "script",
-            Self::SecureChain => "secure-chain",
         }
     }
 }
@@ -33,6 +70,9 @@ impl EmbeddedCategory {
 pub struct EmbeddedFile {
     pub name: &'static str,
     pub category: EmbeddedCategory,
+    /// Explicit boot-chain mode tag for UEFI child images (`Some(IbPayload)` or
+    /// `Some(Standalone)`), or `None` for non-child companion artifacts.
+    pub child_mode: Option<ChildImageMode>,
     pub bytes: &'static [u8],
     pub expected_len: usize,
     pub expected_sha256: [u8; 32],
@@ -84,6 +124,7 @@ impl EmbeddedFile {
         EmbeddedFileReport {
             name: self.name.to_string(),
             category: self.category.as_str().to_string(),
+            child_mode: self.child_mode.map(|m| m.as_str().to_string()),
             size: self.bytes.len(),
             expected_size: self.expected_len,
             sha256: sha256_hex(&actual),
@@ -98,6 +139,8 @@ impl EmbeddedFile {
 pub struct EmbeddedFileReport {
     pub name: String,
     pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_mode: Option<String>,
     pub size: usize,
     pub expected_size: usize,
     pub sha256: String,
@@ -106,23 +149,46 @@ pub struct EmbeddedFileReport {
 }
 
 /// Collection of companion binaries and scripts embedded into the self-contained
-/// `hyper-v-rs-loader.exe` executable.
+/// `palepale-v` (`loader-gui.exe`) executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddedArtifacts {
+    /// Default DXE-chain hook-mode child image (`uefi-boot-ib-payload.efi`,
+    /// tagged [`ChildImageMode::IbPayload`]).
+    pub uefi_boot_ib_payload: EmbeddedFile,
+    /// Opt-in standalone-boot child image (`uefi-boot-standalone.efi`,
+    /// tagged [`ChildImageMode::Standalone`]).
     pub uefi_boot_standalone: EmbeddedFile,
     pub hva_intel: EmbeddedFile,
     pub hva_amd: EmbeddedFile,
     pub usermode_exe: EmbeddedFile,
+    pub jonas_dxe_efi: EmbeddedFile,
+    pub fpt_exe: EmbeddedFile,
+    pub fpt_support_dlls: &'static [EmbeddedFile],
     pub load_bcd_ps1: Option<EmbeddedFile>,
     pub unload_bcd_ps1: Option<EmbeddedFile>,
-    pub sc_ib_loader: Option<EmbeddedFile>,
-    pub sc_uefi_boot_ib_payload: Option<EmbeddedFile>,
-    pub sc_ib_install: Option<EmbeddedFile>,
-    pub sc_ib_tcg_dump: Option<EmbeddedFile>,
 }
 
 impl EmbeddedArtifacts {
-    /// Returns the four core standalone companion binaries.
+    /// Returns both embedded UEFI child variants in deterministic order
+    /// (default `ib-payload` first, deliberate opt-in `standalone` second).
+    pub const fn child_files(&self) -> [&EmbeddedFile; 2] {
+        [&self.uefi_boot_ib_payload, &self.uefi_boot_standalone]
+    }
+
+    /// Selects the embedded UEFI child variant matching `mode`.
+    pub const fn child_for_mode(&self, mode: ChildImageMode) -> &EmbeddedFile {
+        match mode {
+            ChildImageMode::IbPayload => &self.uefi_boot_ib_payload,
+            ChildImageMode::Standalone => &self.uefi_boot_standalone,
+        }
+    }
+
+    /// Returns the default UEFI child image for `Setup All` (`ChildImageMode::IbPayload`).
+    pub const fn default_setup_child(&self) -> &EmbeddedFile {
+        self.child_for_mode(ChildImageMode::IbPayload)
+    }
+
+    /// Returns the four clean-BCD standalone companion binaries.
     pub const fn standalone_files(&self) -> [&EmbeddedFile; 4] {
         [
             &self.uefi_boot_standalone,
@@ -130,6 +196,20 @@ impl EmbeddedArtifacts {
             &self.hva_amd,
             &self.usermode_exe,
         ]
+    }
+
+    /// Returns the embedded DXE firmware driver image (`jonas_dxe_rust.efi`).
+    pub const fn firmware_files(&self) -> [&EmbeddedFile; 1] {
+        [&self.jonas_dxe_efi]
+    }
+
+    /// Returns the embedded vendor region-write tool (`FPTW64.exe`) and any
+    /// companion DLLs required beside it.
+    pub fn vendor_tool_files(&self) -> Vec<&EmbeddedFile> {
+        let mut out = Vec::with_capacity(1 + self.fpt_support_dlls.len());
+        out.push(&self.fpt_exe);
+        out.extend(self.fpt_support_dlls.iter());
+        out
     }
 
     /// Returns any embedded PowerShell helper scripts.
@@ -144,30 +224,16 @@ impl EmbeddedArtifacts {
         out
     }
 
-    /// Returns any embedded Phase H Secure-Chain companion binaries.
-    pub fn secure_chain_files(&self) -> Vec<&EmbeddedFile> {
-        let mut out = Vec::new();
-        if let Some(f) = &self.sc_ib_loader {
-            out.push(f);
-        }
-        if let Some(f) = &self.sc_uefi_boot_ib_payload {
-            out.push(f);
-        }
-        if let Some(f) = &self.sc_ib_install {
-            out.push(f);
-        }
-        if let Some(f) = &self.sc_ib_tcg_dump {
-            out.push(f);
-        }
-        out
-    }
-
-    /// Returns every embedded companion file in deterministic order.
+    /// Returns every embedded companion file in deterministic order (1-to-1 with `embedded/`).
     pub fn all_files(&self) -> Vec<&EmbeddedFile> {
-        let mut out = Vec::with_capacity(10);
-        out.extend(self.standalone_files());
+        let mut out = Vec::with_capacity(9 + self.fpt_support_dlls.len());
+        out.extend(self.child_files());
+        out.push(&self.hva_intel);
+        out.push(&self.hva_amd);
+        out.push(&self.usermode_exe);
+        out.extend(self.firmware_files());
+        out.extend(self.vendor_tool_files());
         out.extend(self.script_files());
-        out.extend(self.secure_chain_files());
         out
     }
 
@@ -212,10 +278,25 @@ impl EmbeddedArtifacts {
         })
     }
 
-    /// Runs a full runtime length + SHA-256 self-check over every embedded file.
+    /// Runs a full runtime length, SHA-256, and child-mode-tag self-check over
+    /// every embedded file.
     pub fn verify_all(&self) -> Result<Vec<EmbeddedFileReport>, String> {
         let mut reports = Vec::new();
         let mut failures = Vec::new();
+        if self.uefi_boot_ib_payload.child_mode != Some(ChildImageMode::IbPayload) {
+            failures.push(format!(
+                "{}: expected child_mode=ib-payload, got {:?}",
+                self.uefi_boot_ib_payload.name,
+                self.uefi_boot_ib_payload.child_mode.map(ChildImageMode::as_str)
+            ));
+        }
+        if self.uefi_boot_standalone.child_mode != Some(ChildImageMode::Standalone) {
+            failures.push(format!(
+                "{}: expected child_mode=standalone, got {:?}",
+                self.uefi_boot_standalone.name,
+                self.uefi_boot_standalone.child_mode.map(ChildImageMode::as_str)
+            ));
+        }
         for file in self.all_files() {
             let report = file.report();
             if !report.ok {
@@ -254,6 +335,118 @@ impl EmbeddedArtifacts {
     pub fn stage_usermode_exe(&self) -> Result<PathBuf, String> {
         self.stage_to_temp(&self.usermode_exe)
     }
+
+    /// Extracts the embedded vendor region-write tool (`FPTW64.exe`) and all
+    /// companion DLLs in `self.fpt_support_dlls` into a fresh temporary
+    /// directory, verifying every file's length and SHA-256 both in memory and
+    /// after writing to disk. The returned [`ExtractedToolDir`] removes the
+    /// temporary directory automatically when dropped.
+    pub fn extract_fpt_tool_temp(
+        &self,
+        parent_dir: Option<&std::path::Path>,
+    ) -> Result<ExtractedToolDir, String> {
+        extract_tool_bundle_temp(&self.fpt_exe, self.fpt_support_dlls, parent_dir)
+    }
+}
+
+/// RAII temporary directory holding a runtime-extracted embedded executable
+/// together with any companion DLLs required in the same directory.
+#[derive(Debug)]
+pub struct ExtractedToolDir {
+    dir: PathBuf,
+    exe_path: PathBuf,
+    companion_paths: Vec<PathBuf>,
+}
+
+impl ExtractedToolDir {
+    /// Directory containing the extracted executable and any companion DLLs.
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    /// Full path to the extracted executable (`FPTW64.exe`).
+    pub fn exe_path(&self) -> &std::path::Path {
+        &self.exe_path
+    }
+
+    /// Full paths to any extracted companion DLLs placed beside the executable.
+    pub fn companion_paths(&self) -> &[PathBuf] {
+        &self.companion_paths
+    }
+}
+
+impl Drop for ExtractedToolDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Verifies `exe` and every file in `companions`, writes them into a fresh
+/// per-invocation temporary directory, verifies the on-disk readback SHA-256
+/// of every file, and returns an [`ExtractedToolDir`] RAII guard.
+pub fn extract_tool_bundle_temp(
+    exe: &EmbeddedFile,
+    companions: &[EmbeddedFile],
+    parent_dir: Option<&std::path::Path>,
+) -> Result<ExtractedToolDir, String> {
+    exe.verify()?;
+    for dll in companions {
+        dll.verify()?;
+    }
+
+    let root = parent_dir
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let seq = TEMP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let hex = exe.expected_sha256_hex();
+    let dir = root.join(format!(
+        "hvrs_vendor_tool_{}_{}_{seq}",
+        &hex[..12],
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create vendor tool temp dir {}: {e}", dir.display()))?;
+
+    let write_verified = |file: &EmbeddedFile| -> Result<PathBuf, String> {
+        let dest = dir.join(file.name);
+        fs::write(&dest, file.bytes)
+            .map_err(|e| format!("failed to extract {} -> {}: {e}", file.name, dest.display()))?;
+        let readback = fs::read(&dest)
+            .map_err(|e| format!("failed to verify extracted {}: {e}", dest.display()))?;
+        if readback.len() != file.expected_len || sha256(&readback) != file.expected_sha256 {
+            return Err(format!(
+                "extracted file '{}' failed on-disk SHA-256 verification at {}",
+                file.name,
+                dest.display()
+            ));
+        }
+        Ok(dest)
+    };
+
+    let exe_path = match write_verified(exe) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
+    };
+
+    let mut companion_paths = Vec::with_capacity(companions.len());
+    for dll in companions {
+        match write_verified(dll) {
+            Ok(p) => companion_paths.push(p),
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(ExtractedToolDir {
+        dir,
+        exe_path,
+        companion_paths,
+    })
 }
 
 /// Materializes `file` inside `base_dir/<sha256_prefix_16>/<file.name>` after
@@ -441,10 +634,16 @@ mod tests {
         );
     }
 
-    fn make_file(name: &'static str, category: EmbeddedCategory, bytes: &'static [u8]) -> EmbeddedFile {
+    fn make_file(
+        name: &'static str,
+        category: EmbeddedCategory,
+        child_mode: Option<ChildImageMode>,
+        bytes: &'static [u8],
+    ) -> EmbeddedFile {
         EmbeddedFile {
             name,
             category,
+            child_mode,
             bytes,
             expected_len: bytes.len(),
             expected_sha256: sha256(bytes),
@@ -453,40 +652,61 @@ mod tests {
 
     fn sample_artifacts() -> EmbeddedArtifacts {
         EmbeddedArtifacts {
+            uefi_boot_ib_payload: make_file(
+                "uefi-boot-ib-payload.efi",
+                EmbeddedCategory::ChildImage,
+                Some(ChildImageMode::IbPayload),
+                b"MZ_UEFI_IB_PAYLOAD_TEST",
+            ),
             uefi_boot_standalone: make_file(
                 "uefi-boot-standalone.efi",
-                EmbeddedCategory::Standalone,
+                EmbeddedCategory::ChildImage,
+                Some(ChildImageMode::Standalone),
                 b"MZ_UEFI_STANDALONE_TEST",
             ),
             hva_intel: make_file(
                 "hyperv-attachment.dll",
                 EmbeddedCategory::Standalone,
+                None,
                 b"MZ_HVA_INTEL_TEST",
             ),
             hva_amd: make_file(
                 "hyperv-attachment.amd.dll",
                 EmbeddedCategory::Standalone,
+                None,
                 b"MZ_HVA_AMD_TEST",
             ),
             usermode_exe: make_file(
                 "hyper-v-rs.exe",
                 EmbeddedCategory::Standalone,
+                None,
                 b"MZ_USERMODE_TEST",
             ),
+            jonas_dxe_efi: make_file(
+                "jonas_dxe_rust.efi",
+                EmbeddedCategory::Firmware,
+                None,
+                b"MZ_JONAS_DXE_TEST",
+            ),
+            fpt_exe: make_file(
+                "FPTW64.exe",
+                EmbeddedCategory::VendorTool,
+                None,
+                b"MZ_FPTW64_TEST",
+            ),
+            fpt_support_dlls: &[],
             load_bcd_ps1: Some(make_file(
                 "load-hyper-v-rs-bcd.ps1",
                 EmbeddedCategory::Script,
+                None,
                 b"# load script\n",
             )),
             unload_bcd_ps1: Some(make_file(
                 "unload-hyper-v-rs-bcd.ps1",
                 EmbeddedCategory::Script,
+                None,
                 b"# unload script\n",
             )),
-            sc_ib_loader: None,
-            sc_uefi_boot_ib_payload: None,
-            sc_ib_install: None,
-            sc_ib_tcg_dump: None,
         }
     }
 
@@ -494,8 +714,46 @@ mod tests {
     fn embedded_verify_accepts_valid_and_rejects_tampered() {
         let artifacts = sample_artifacts();
         let reports = artifacts.verify_all().expect("valid artifacts verify");
-        assert_eq!(reports.len(), 6);
+        assert_eq!(reports.len(), 9);
         assert!(reports.iter().all(|r| r.ok));
+        assert!(reports.iter().any(|r| {
+            r.name == "uefi-boot-ib-payload.efi"
+                && r.category == "child-image"
+                && r.child_mode.as_deref() == Some("ib-payload")
+        }));
+        assert!(reports.iter().any(|r| {
+            r.name == "uefi-boot-standalone.efi"
+                && r.category == "child-image"
+                && r.child_mode.as_deref() == Some("standalone")
+        }));
+        assert!(reports.iter().any(|r| r.name == "jonas_dxe_rust.efi" && r.category == "firmware"));
+        assert!(reports.iter().any(|r| r.name == "FPTW64.exe" && r.category == "vendor-tool"));
+
+        // Default setup child is ib-payload; standalone is explicit opt-in via ChildImageMode.
+        assert_eq!(
+            artifacts.default_setup_child().name,
+            "uefi-boot-ib-payload.efi"
+        );
+        assert_eq!(
+            artifacts.default_setup_child().child_mode,
+            Some(ChildImageMode::IbPayload)
+        );
+        assert_eq!(
+            artifacts.child_for_mode(ChildImageMode::Standalone).name,
+            "uefi-boot-standalone.efi"
+        );
+        assert_eq!(
+            artifacts.child_for_mode(ChildImageMode::Standalone).child_mode,
+            Some(ChildImageMode::Standalone)
+        );
+
+        // Swapped child_mode tag must fail verify_all().
+        let mut swapped_mode = artifacts;
+        swapped_mode.uefi_boot_ib_payload.child_mode = Some(ChildImageMode::Standalone);
+        let err = swapped_mode
+            .verify_all()
+            .expect_err("mis-tagged child_mode must fail verify_all");
+        assert!(err.contains("child_mode=ib-payload"));
 
         // Corrupt expected_len
         let mut bad_len = artifacts.uefi_boot_standalone;
@@ -508,6 +766,44 @@ mod tests {
         bad_hash.expected_sha256[0] ^= 0x01;
         let err = bad_hash.verify().expect_err("sha256 mismatch must fail");
         assert!(err.contains("SHA-256 mismatch"));
+
+        // Corrupt DXE driver and vendor tool digests
+        let mut bad_dxe = artifacts.jonas_dxe_efi;
+        bad_dxe.expected_sha256[31] ^= 0x80;
+        assert!(bad_dxe.verify().is_err());
+
+        let mut bad_fpt = artifacts.fpt_exe;
+        bad_fpt.expected_len += 4;
+        assert!(bad_fpt.verify().is_err());
+    }
+
+    #[test]
+    fn extract_tool_bundle_temp_stages_exe_and_dlls_and_cleans_up_on_drop() {
+        let exe = make_file("FPTW64.exe", EmbeddedCategory::VendorTool, None, b"MZ_FPT_BIN");
+        let dll = make_file("helper.dll", EmbeddedCategory::VendorTool, None, b"MZ_DLL_BIN");
+        let base = std::env::temp_dir().join(format!(
+            "loader_core_tool_bundle_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let dir_path;
+        {
+            let extracted = extract_tool_bundle_temp(&exe, &[dll], Some(&base))
+                .expect("extract vendor tool bundle");
+            dir_path = extracted.dir().to_path_buf();
+            assert!(dir_path.is_dir());
+            assert_eq!(fs::read(extracted.exe_path()).unwrap(), exe.bytes);
+            assert_eq!(extracted.companion_paths().len(), 1);
+            assert_eq!(extracted.companion_paths()[0].parent(), Some(dir_path.as_path()));
+            assert_eq!(fs::read(&extracted.companion_paths()[0]).unwrap(), dll.bytes);
+        }
+        assert!(
+            !dir_path.exists(),
+            "ExtractedToolDir must remove temp dir on Drop"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -48,6 +48,7 @@ pub struct UiButton {
     loading: bool,
     selected: bool,
     tab_index: Option<isize>,
+    min_w: Option<gpui::Pixels>,
     focus_handle: Option<FocusHandle>,
     on_click: Option<ClickHandler>,
 }
@@ -63,6 +64,7 @@ impl UiButton {
             loading: false,
             selected: false,
             tab_index: None,
+            min_w: None,
             focus_handle: None,
             on_click: None,
         }
@@ -153,6 +155,11 @@ impl UiButton {
         self
     }
 
+    pub fn min_w(mut self, width: gpui::Pixels) -> Self {
+        self.min_w = Some(width);
+        self
+    }
+
     /// Binds an explicit [`FocusHandle`] so callers can programmatically focus
     /// this control (e.g., modal initial focus or focus restoration).
     pub fn focus_handle(mut self, handle: &FocusHandle) -> Self {
@@ -226,6 +233,7 @@ impl RenderOnce for UiButton {
         let mut el = div()
             .id(self.id)
             .flex_shrink_0()
+            .when_some(self.min_w, |d, w| d.min_w(w))
             .flex()
             .flex_row()
             .items_center()

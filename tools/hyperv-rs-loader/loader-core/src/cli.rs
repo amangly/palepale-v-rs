@@ -1,5 +1,5 @@
 //! Shared CLI frontend logic reused by both `loader-cli` and the merged
-//! single-executable `hyper-v-rs-loader.exe` (`loader-gui`).
+//! single-executable `palepale-v` (`loader-gui.exe`).
 
 use crate::bcd::{
     BCD_DESCRIPTION, ExecMode, ExistingEntry, InstallPlan, LOADER_REL_PATH, boot_once,
@@ -8,11 +8,7 @@ use crate::bcd::{
 use crate::build::{BuildOutput, build, expected_build_output};
 use crate::detect::{SystemStatus, detect};
 use crate::embedded::{EmbeddedArtifacts, EmbeddedFileReport};
-use crate::secure_chain::{
-    DEFAULT_SECURE_CHAIN_DIST, SecureChainPlan, SecureChainStatus, SetupVariableDump,
-    detect_secure_chain_with_embedded, dump_setup_variable_readonly, format_setup_hex_dump,
-    plan_secure_chain_install_with_embedded, plan_secure_chain_revert,
-};
+use crate::setup_all::{SetupAllConfig, SetupAllPlan, plan_setup_all};
 use crate::sig::{SigResult, verify_signatures};
 use serde::Serialize;
 use std::env;
@@ -58,30 +54,10 @@ struct PlanUninstallReport {
 }
 
 #[derive(Serialize)]
-struct SecureChainPlanReport {
-    action: String,
-    mode: ExecMode,
-    dist_dir: String,
-    status: SecureChainStatus,
-    plan: SecureChainPlan,
-}
-
-#[derive(Serialize)]
 struct SelfCheckReport {
     all_ok: bool,
     count: usize,
     artifacts: Vec<EmbeddedFileReport>,
-}
-
-#[derive(Serialize)]
-struct SetupDumpReport {
-    variable: String,
-    guid: String,
-    total_length: usize,
-    start_offset: usize,
-    slice_length: usize,
-    hex_dump: String,
-    bytes: Vec<u8>,
 }
 
 /// Runs the CLI subcommand dispatcher and converts the outcome to an [`ExitCode`].
@@ -109,10 +85,8 @@ pub fn run_cli(raw_args: &[String], ctx: &CliContext<'_>) -> Result<(), String> 
     let mut json = false;
     let mut amd = false;
     let mut force_embedded = false;
+    let mut standalone_child_opt_in = false;
     let mut port_root_override: Option<PathBuf> = None;
-    let mut dist_override: Option<PathBuf> = None;
-    let mut dump_offset_raw: Option<String> = None;
-    let mut dump_len_raw: Option<String> = None;
     let mut positional = Vec::new();
 
     let mut idx = 0;
@@ -122,6 +96,7 @@ pub fn run_cli(raw_args: &[String], ctx: &CliContext<'_>) -> Result<(), String> 
             "--amd" => amd = true,
             "--intel" => amd = false,
             "--embedded" => force_embedded = true,
+            "--standalone-child-opt-in" => standalone_child_opt_in = true,
             "--port-root" => {
                 idx += 1;
                 let val = raw_args
@@ -132,39 +107,6 @@ pub fn run_cli(raw_args: &[String], ctx: &CliContext<'_>) -> Result<(), String> 
             other if other.starts_with("--port-root=") => {
                 let val = other.trim_start_matches("--port-root=");
                 port_root_override = Some(PathBuf::from(val));
-            }
-            "--dist" => {
-                idx += 1;
-                let val = raw_args
-                    .get(idx)
-                    .ok_or_else(|| "--dist requires a path argument".to_string())?;
-                dist_override = Some(PathBuf::from(val));
-            }
-            other if other.starts_with("--dist=") => {
-                let val = other.trim_start_matches("--dist=");
-                dist_override = Some(PathBuf::from(val));
-            }
-            "--offset" => {
-                idx += 1;
-                let val = raw_args
-                    .get(idx)
-                    .ok_or_else(|| "--offset requires a hex (0x..) or decimal byte offset".to_string())?;
-                dump_offset_raw = Some(val.clone());
-            }
-            other if other.starts_with("--offset=") => {
-                let val = other.trim_start_matches("--offset=");
-                dump_offset_raw = Some(val.to_string());
-            }
-            "--len" => {
-                idx += 1;
-                let val = raw_args
-                    .get(idx)
-                    .ok_or_else(|| "--len requires a hex (0x..) or decimal byte length".to_string())?;
-                dump_len_raw = Some(val.clone());
-            }
-            other if other.starts_with("--len=") => {
-                let val = other.trim_start_matches("--len=");
-                dump_len_raw = Some(val.to_string());
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag '{other}' (run with --help)"));
@@ -309,88 +251,16 @@ pub fn run_cli(raw_args: &[String], ctx: &CliContext<'_>) -> Result<(), String> 
             }
             Ok(())
         }
-        "sc-detect" => {
-            let dist_dir = resolve_dist_dir(dist_override);
-            let status = detect_secure_chain_with_embedded(&dist_dir, ctx.embedded);
-            if json {
-                print_json(&status)?;
-            } else {
-                print_secure_chain_status(&dist_dir, &status);
+        "plan-setup-all" => {
+            let mut cfg = SetupAllConfig::self_contained(feature);
+            if standalone_child_opt_in {
+                cfg = cfg.with_standalone_child_opt_in();
             }
-            Ok(())
-        }
-        "sc-plan-install" => {
-            let dist_dir = resolve_dist_dir(dist_override);
-            let status = detect_secure_chain_with_embedded(&dist_dir, ctx.embedded);
-            let plan = plan_secure_chain_install_with_embedded(
-                &dist_dir,
-                ctx.embedded,
-                ExecMode::DryRun,
-            )?;
-            let report = SecureChainPlanReport {
-                action: "install".to_string(),
-                mode: ExecMode::DryRun,
-                dist_dir: dist_dir.display().to_string(),
-                status,
-                plan,
-            };
+            let plan = plan_setup_all(&cfg, ctx.embedded)?;
             if json {
-                print_json(&report)?;
+                print_json(&plan)?;
             } else {
-                print_secure_chain_plan(&dist_dir, "Install", &report.status, &report.plan);
-            }
-            Ok(())
-        }
-        "sc-plan-revert" => {
-            let dist_dir = resolve_dist_dir(dist_override);
-            let status = detect_secure_chain_with_embedded(&dist_dir, ctx.embedded);
-            let plan = plan_secure_chain_revert(&dist_dir, ExecMode::DryRun)?;
-            let report = SecureChainPlanReport {
-                action: "revert".to_string(),
-                mode: ExecMode::DryRun,
-                dist_dir: dist_dir.display().to_string(),
-                status,
-                plan,
-            };
-            if json {
-                print_json(&report)?;
-            } else {
-                print_secure_chain_plan(&dist_dir, "Revert", &report.status, &report.plan);
-            }
-            Ok(())
-        }
-        "sc-dump-setup" => {
-            let start_offset = match dump_offset_raw.as_deref() {
-                Some(raw) => parse_usize_hex_or_dec(raw)
-                    .ok_or_else(|| format!("invalid --offset value '{raw}' (expected hex 0x.. or decimal)"))?,
-                None => 0,
-            };
-            let max_len = match dump_len_raw.as_deref() {
-                Some(raw) => Some(
-                    parse_usize_hex_or_dec(raw)
-                        .ok_or_else(|| format!("invalid --len value '{raw}' (expected hex 0x.. or decimal)"))?,
-                ),
-                None => None,
-            };
-            let dump = dump_setup_variable_readonly()?;
-            let hex_dump = format_setup_hex_dump(&dump.bytes, start_offset, max_len)?;
-            let end = match max_len {
-                Some(limit) => start_offset.saturating_add(limit).min(dump.length),
-                None => dump.length,
-            };
-            if json {
-                let report = SetupDumpReport {
-                    variable: dump.variable,
-                    guid: dump.guid,
-                    total_length: dump.length,
-                    start_offset,
-                    slice_length: end.saturating_sub(start_offset),
-                    hex_dump,
-                    bytes: dump.bytes[start_offset..end].to_vec(),
-                };
-                print_json(&report)?;
-            } else {
-                print_setup_dump(&dump, start_offset, end, &hex_dump);
+                print_plan_setup_all(&plan);
             }
             Ok(())
         }
@@ -453,7 +323,7 @@ pub fn format_usage(ctx: &CliContext<'_>) -> String {
     };
     format!(
         "\
-hyper-v-rs clean-BCD loader CLI
+palepale-v clean-BCD loader CLI
 
 USAGE:
   {prog} <SUBCOMMAND> [OPTIONS]{gui_note}
@@ -465,21 +335,18 @@ SUBCOMMANDS:
   build            Build standalone uefi-boot.efi and hyperv_attachment.dll
   plan-install     Dry-run clean-BCD plan (stages uefi-boot-standalone.efi, reuses matching BCD entry)
   plan-uninstall   Dry-run clean-BCD uninstall command plan
-  sc-detect        Read-only Phase H Secure-Chain host/TPM/bundle detection
-  sc-plan-install  Dry-run Phase H Secure-Chain install checklist & command plan (no mutations)
-  sc-plan-revert   Dry-run Phase H Secure-Chain revert checklist & command plan (no mutations)
-  sc-dump-setup    Elevated read-only dump of AMI Setup NVRAM variable (hex+offset, no writes; run before/after toggling BIOS TPM/SHA256 setting once and diff to find the real Setup offset between TCG 2.0 and 1.2){embedded_note}
+  plan-setup-all   Dry-run end-to-end Setup All plan (verify, FV insert, FPT flash/readback, ESP stage, reboot){embedded_note}
 
 OPTIONS:
-  --amd                 Target AMD-V (hvax64 / build-hva-amd); default is Intel VT-x
-  --intel               Target Intel VT-x (hvix64 / build-hva-intel)
-  --embedded            Use embedded companion binaries for plan-install
-  --port-root <PATH>    Explicit path to the hyper-v-rs workspace root
-  --dist <PATH>         Secure-Chain dist bundle directory (default: C:\\Users\\Administrator\\hyper-v-rs-securechain-dist)
-  --offset <N>          Start byte offset for sc-dump-setup (hex 0x.. or decimal; default: 0)
-  --len <N>             Maximum byte count for sc-dump-setup (hex 0x.. or decimal; default: all)
-  --json                Emit machine-readable JSON output
-  -h, --help            Show this help message"
+  --amd                       Target AMD-V (hvax64 / build-hva-amd); default is Intel VT-x
+  --intel                     Target Intel VT-x (hvix64 / build-hva-intel)
+  --embedded                  Use embedded companion binaries for plan-install
+  --standalone-child-opt-in   [OPT-IN ONLY] Select standalone child (uefi-boot-standalone.efi)
+                              for plan-setup-all (never written to \\EFI\\BOOT\\jonas.efi);
+                              default is hook-mode ib-payload (uefi-boot-ib-payload.efi + \\ib-hva.dll)
+  --port-root <PATH>          Explicit path to the palepale-v workspace root
+  --json                      Emit machine-readable JSON output
+  -h, --help                  Show this help message"
     )
 }
 
@@ -497,14 +364,15 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
 fn print_self_check(r: &SelfCheckReport) {
     println!("=== Embedded Companion Integrity Self-Check ===");
     println!(
-        "{:<28} {:<13} {:>10} {:<6} {}",
-        "ARTIFACT", "CATEGORY", "SIZE(B)", "STATUS", "SHA-256"
+        "{:<28} {:<13} {:<12} {:>10} {:<6} {}",
+        "ARTIFACT", "CATEGORY", "CHILD_MODE", "SIZE(B)", "STATUS", "SHA-256"
     );
     for art in &r.artifacts {
         let status = if art.ok { "OK" } else { "FAIL" };
+        let child_mode = art.child_mode.as_deref().unwrap_or("-");
         println!(
-            "{:<28} {:<13} {:>10} {:<6} {}",
-            art.name, art.category, art.size, status, art.sha256
+            "{:<28} {:<13} {:<12} {:>10} {:<6} {}",
+            art.name, art.category, child_mode, art.size, status, art.sha256
         );
     }
     println!(
@@ -615,120 +483,31 @@ fn print_plan_uninstall(r: &PlanUninstallReport) {
     }
 }
 
-fn print_setup_dump(dump: &SetupVariableDump, start_offset: usize, end: usize, hex_dump: &str) {
-    println!("=== AMI Setup NVRAM Variable (READ-ONLY — NO WRITES) ===");
-    println!("Variable : {}", dump.variable);
-    println!("GUID     : {}", dump.guid);
-    println!("Length   : {} bytes (0x{:X})", dump.length, dump.length);
-    println!(
-        "Range    : 0x{start_offset:04X}..0x{end:04X} ({} bytes)",
-        end.saturating_sub(start_offset)
-    );
+fn print_plan_setup_all(plan: &SetupAllPlan) {
+    println!("=== Setup All Plan (DRY-RUN — NO MUTATIONS PERFORMED) ===");
+    println!("Arch Feature       : {}", plan.arch_feature);
+    println!("Child Image Mode   : {}", plan.child_mode.as_str());
+    println!("Child Source       : {}", plan.child_source);
+    println!("ESP Mount Letter   : {}", plan.esp_letter);
+    println!("ESP Child Target   : {}", plan.esp_child_rel_path);
+    println!("ESP Attachment     : {}", plan.esp_attachment_rel_path);
+    println!(r"Microsoft bootmgfw : UNTOUCHED (\EFI\Microsoft\Boot\bootmgfw.efi)");
     println!();
-    if hex_dump.is_empty() {
-        println!("(empty range)");
-    } else {
-        print!("{hex_dump}");
-    }
-    println!();
-    println!(
-        "Usage tip: save this dump, toggle your BIOS TPM/SHA256 (TPM UEFI Spec Version) setting once, run `sc-dump-setup` again, and diff the two dumps to find the real Setup offset that changed between 0x02 (TCG 2.0) and 0x01 (TCG 1.2)."
-    );
-}
-
-fn parse_usize_hex_or_dec(raw: &str) -> Option<usize> {
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        usize::from_str_radix(hex, 16).ok()
-    } else {
-        trimmed.parse::<usize>().ok()
-    }
-}
-
-fn resolve_dist_dir(explicit: Option<PathBuf>) -> PathBuf {
-    explicit.unwrap_or_else(|| PathBuf::from(DEFAULT_SECURE_CHAIN_DIST))
-}
-
-fn print_secure_chain_status(dist_dir: &Path, s: &SecureChainStatus) {
-    println!("=== Secure-Chain Status (READ-ONLY) ===");
-    println!("Dist Directory     : {}", dist_dir.display());
-    println!(
-        "Secure Boot        : {}",
-        match s.secure_boot {
-            Some(true) => "Enabled",
-            Some(false) => "Disabled",
-            None => "Unknown / Unavailable",
-        }
-    );
-    println!("TPM Present        : {}", s.tpm_present);
-    println!(
-        "TPM Spec Version   : {}",
-        s.tpm_spec_version.as_deref().unwrap_or("Unknown")
-    );
-    println!(
-        "Shim (shimx64/shim): {}",
-        if s.shim_present { "Present" } else { "Missing" }
-    );
-    println!(
-        "MokManager (mmx64) : {}",
-        if s.mokmanager_present {
-            "Present"
-        } else {
-            "Missing"
-        }
-    );
-    println!(
-        "ib-config.bin      : {}",
-        if s.ib_config_present {
-            "Present"
-        } else {
-            "Missing"
-        }
-    );
-    println!(
-        "TCG Log (tcglog.ib): {}",
-        if s.tcglog_recorded {
-            "Recorded"
-        } else {
-            "Missing"
-        }
-    );
-    println!();
-    println!("=== Build Artifacts ===");
-    println!("{:<28} {:<9} {}", "ARTIFACT", "STATUS", "PATH");
-    for art in &s.artifacts {
-        let state = if art.present { "PRESENT" } else { "MISSING" };
-        println!("{:<28} {:<9} {}", art.name, state, art.path);
-    }
-}
-
-fn print_secure_chain_plan(
-    dist_dir: &Path,
-    action: &str,
-    status: &SecureChainStatus,
-    plan: &SecureChainPlan,
-) {
-    print_secure_chain_status(dist_dir, status);
-    println!();
-    println!("=== Secure-Chain {action} Plan (DRY-RUN — NO MUTATIONS PERFORMED) ===");
+    println!("Steps:");
     for step in &plan.steps {
-        println!("  {}. {}", step.ordinal, step.description);
-        match &step.command {
-            Some(cmd) => println!("     Command: {cmd}"),
-            None => println!("     Command: <manual / physical-presence firmware step>"),
+        println!("  {step}");
+    }
+    if !plan.notes.is_empty() {
+        println!();
+        println!("Notes:");
+        for note in &plan.notes {
+            println!("  - {note}");
         }
     }
     println!();
-    println!("=== Missing Prerequisites ===");
-    if plan.missing_prereqs.is_empty() {
-        println!("  (none)");
-    } else {
-        for item in &plan.missing_prereqs {
-            println!("  - {item}");
-        }
+    println!("Planned commands:");
+    for (i, cmd) in plan.commands.iter().enumerate() {
+        println!("  {}. {}", i + 1, cmd);
     }
 }
 
@@ -763,33 +542,53 @@ fn find_port_root_upwards(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embedded::{EmbeddedCategory, EmbeddedFile, sha256};
+    use crate::embedded::{ChildImageMode, EmbeddedCategory, EmbeddedFile, sha256};
 
     fn fixture_embedded() -> EmbeddedArtifacts {
-        let mk = |name: &'static str, category: EmbeddedCategory, bytes: &'static [u8]| {
+        let mk = |name: &'static str,
+                  category: EmbeddedCategory,
+                  child_mode: Option<ChildImageMode>,
+                  bytes: &'static [u8]| {
             EmbeddedFile {
                 name,
                 category,
+                child_mode,
                 bytes,
                 expected_len: bytes.len(),
                 expected_sha256: sha256(bytes),
             }
         };
         EmbeddedArtifacts {
-            uefi_boot_standalone: mk("uefi-boot-standalone.efi", EmbeddedCategory::Standalone, b"efi"),
-            hva_intel: mk("hyperv-attachment.dll", EmbeddedCategory::Standalone, b"intel"),
-            hva_amd: mk("hyperv-attachment.amd.dll", EmbeddedCategory::Standalone, b"amd"),
-            usermode_exe: mk("hyper-v-rs.exe", EmbeddedCategory::Standalone, b"um"),
-            load_bcd_ps1: Some(mk("load-hyper-v-rs-bcd.ps1", EmbeddedCategory::Script, b"# load")),
+            uefi_boot_ib_payload: mk(
+                "uefi-boot-ib-payload.efi",
+                EmbeddedCategory::ChildImage,
+                Some(ChildImageMode::IbPayload),
+                b"ib_efi",
+            ),
+            uefi_boot_standalone: mk(
+                "uefi-boot-standalone.efi",
+                EmbeddedCategory::ChildImage,
+                Some(ChildImageMode::Standalone),
+                b"efi",
+            ),
+            hva_intel: mk("hyperv-attachment.dll", EmbeddedCategory::Standalone, None, b"intel"),
+            hva_amd: mk("hyperv-attachment.amd.dll", EmbeddedCategory::Standalone, None, b"amd"),
+            usermode_exe: mk("hyper-v-rs.exe", EmbeddedCategory::Standalone, None, b"um"),
+            jonas_dxe_efi: mk("jonas_dxe_rust.efi", EmbeddedCategory::Firmware, None, b"dxe"),
+            fpt_exe: mk("FPTW64.exe", EmbeddedCategory::VendorTool, None, b"fpt"),
+            fpt_support_dlls: &[],
+            load_bcd_ps1: Some(mk(
+                "load-hyper-v-rs-bcd.ps1",
+                EmbeddedCategory::Script,
+                None,
+                b"# load",
+            )),
             unload_bcd_ps1: Some(mk(
                 "unload-hyper-v-rs-bcd.ps1",
                 EmbeddedCategory::Script,
+                None,
                 b"# unload",
             )),
-            sc_ib_loader: None,
-            sc_uefi_boot_ib_payload: None,
-            sc_ib_install: None,
-            sc_ib_tcg_dump: None,
         }
     }
 
@@ -797,21 +596,25 @@ mod tests {
     fn usage_includes_embedded_subcommands_when_present() {
         let emb = fixture_embedded();
         let ctx = CliContext {
-            program_name: "hyper-v-rs-loader",
+            program_name: "palepale-v",
             embedded: Some(&emb),
         };
         let usage = format_usage(&ctx);
+        assert!(usage.starts_with("palepale-v clean-BCD loader CLI\n"));
+        assert!(!usage.contains("hyper-v-rs clean-BCD"));
+        assert!(usage.contains("--port-root <PATH>          Explicit path to the palepale-v workspace root"));
+        assert!(!usage.contains("hyper-v-rs workspace root"));
         assert!(usage.contains("self-check"));
         assert!(usage.contains("print-script"));
-        assert!(usage.contains("sc-plan-install"));
         assert!(usage.contains("(no arguments)"));
+        assert!(usage.contains("--standalone-child-opt-in"));
     }
 
     #[test]
     fn cli_self_check_and_unknown_flag_behavior() {
         let emb = fixture_embedded();
         let ctx = CliContext {
-            program_name: "hyper-v-rs-loader",
+            program_name: "palepale-v",
             embedded: Some(&emb),
         };
         run_cli(&["self-check".to_string(), "--json".to_string()], &ctx)
@@ -823,47 +626,24 @@ mod tests {
     }
 
     #[test]
-    fn sc_dump_setup_help_and_arg_validation() {
+    fn cli_plan_setup_all_dry_run_and_usage() {
+        let emb = fixture_embedded();
         let ctx = CliContext {
-            program_name: "hyper-v-rs-loader",
-            embedded: None,
+            program_name: "palepale-v",
+            embedded: Some(&emb),
         };
         let usage = format_usage(&ctx);
-        assert!(usage.contains("sc-dump-setup"));
-        assert!(usage.contains("read-only"));
-        assert!(usage.contains("diff"));
-        assert!(usage.contains("--offset"));
-        assert!(usage.contains("--len"));
-
-        // Help flag on sc-dump-setup succeeds without touching NVRAM.
-        run_cli(&["sc-dump-setup".to_string(), "--help".to_string()], &ctx)
-            .expect("sc-dump-setup --help must succeed");
-
-        // Argument validation rejects missing/invalid --offset and --len before NVRAM access.
-        let err_missing_off = run_cli(
-            &["sc-dump-setup".to_string(), "--offset".to_string()],
+        assert!(usage.contains("plan-setup-all"));
+        run_cli(&["plan-setup-all".to_string(), "--json".to_string()], &ctx)
+            .expect("plan-setup-all --json dry-run succeeds");
+        run_cli(
+            &[
+                "plan-setup-all".to_string(),
+                "--standalone-child-opt-in".to_string(),
+                "--json".to_string(),
+            ],
             &ctx,
         )
-        .expect_err("missing --offset value must fail");
-        assert!(err_missing_off.contains("--offset"));
-
-        let err_bad_off = run_cli(
-            &["sc-dump-setup".to_string(), "--offset=0xZZ".to_string()],
-            &ctx,
-        )
-        .expect_err("invalid --offset must fail");
-        assert!(err_bad_off.contains("invalid --offset"));
-
-        let err_bad_len = run_cli(
-            &["sc-dump-setup".to_string(), "--len".to_string(), "abc".to_string()],
-            &ctx,
-        )
-        .expect_err("invalid --len must fail");
-        assert!(err_bad_len.contains("invalid --len"));
-
-        assert_eq!(parse_usize_hex_or_dec("0x1B"), Some(0x1B));
-        assert_eq!(parse_usize_hex_or_dec("0x0"), Some(0));
-        assert_eq!(parse_usize_hex_or_dec("27"), Some(27));
-        assert_eq!(parse_usize_hex_or_dec("not_a_num"), None);
+        .expect("plan-setup-all --standalone-child-opt-in --json succeeds");
     }
 }

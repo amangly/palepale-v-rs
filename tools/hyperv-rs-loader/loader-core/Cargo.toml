@@ -3,7 +3,7 @@ name = "loader-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Clean-BCD host loader library for the hyper-v-rs standalone-boot chain"
+description = "Clean-BCD host loader library for the palepale-v standalone-boot chain"
 
 [dependencies]
 serde.workspace = true

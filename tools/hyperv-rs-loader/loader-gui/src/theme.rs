@@ -1,20 +1,40 @@
-//! Restrained dark charcoal/slate design system and styling tokens for `loader-gui`.
+//! Compact dark black-and-electric-green GPUI theme and styling tokens for `loader-gui`.
 //!
-//! Designed for dense desktop developer-tool interfaces:
-//! - Flat neutral charcoal/slate surfaces with crisp 1px hairline borders.
-//! - Zero gradients, faux glass fills, or glowing drop shadows.
-//! - One subdued steel-blue accent (`accent`) plus desaturated semantic tones.
-//! - Restrained 4–6px control corner radii and `rem`-based DPI-scaling metrics.
-//!
-//! All legacy token function names (`glass_panel`, `bg_canvas`, etc.) are
-//! preserved as flat neutral aliases so existing callers remain compatible.
+//! Adopts the compact desktop-gpui palette constants (`CANVAS`, `SURFACE`, `BORDER`,
+//! `TEXT`, `MUTED`, `ACCENT`, `ACCENT_SURFACE`, `CAUTION`, `DANGER`) and typography
+//! (`Outfit` UI body, `Oxanium` display wordmark, `Consolas` monospace/meta), while
+//! preserving all legacy helper token functions so existing widget modules and the
+//! `ui_preview` example continue compiling cleanly against the new theme.
 
 use gpui::{Background, BoxShadow, Hsla, Pixels, Rems, Rgba, point, px, rems, rgb, rgba};
 
-/// Clean system sans font stack (DirectWrite on Windows).
-pub const FONT_SANS: &str = "Segoe UI";
+// ── Core Theme Constants (desktop-gpui palette) ─────────────────────────────
 
-/// Monospace font for logs, paths, identifiers, and tabular values.
+pub const CANVAS: u32 = 0x000000;
+pub const SURFACE: u32 = 0x0a0a0a;
+pub const INPUT_SURFACE: u32 = 0x080808;
+pub const SURFACE_HOVER: u32 = 0x111111;
+pub const SURFACE_ACTIVE: u32 = 0x181818;
+pub const BORDER: u32 = 0x242424;
+pub const BORDER_STRONG: u32 = 0x383838;
+pub const TEXT: u32 = 0xe8e8e8;
+pub const TEXT_SECONDARY: u32 = 0xb8b8b8;
+pub const MUTED: u32 = 0x8a8a8a;
+pub const ACCENT: u32 = 0x00ff41;
+pub const ACCENT_HOVER: u32 = 0x00d936;
+pub const ACCENT_ACTIVE: u32 = 0x00b82e;
+pub const ACCENT_SURFACE: u32 = 0x0d2614;
+pub const CAUTION: u32 = 0xffd497;
+pub const DANGER: u32 = 0xffa8a8;
+pub const SELECTION_BG: u32 = 0x8ceba438;
+
+/// Primary UI body font (embedded TrueType loaded into DirectWrite).
+pub const FONT_SANS: &str = "Outfit";
+
+/// Display wordmark font (embedded TrueType loaded into DirectWrite).
+pub const FONT_DISPLAY: &str = "Oxanium";
+
+/// Monospace font for logs, paths, identifiers, meta labels, and REPL input.
 pub const FONT_MONO: &str = "Consolas";
 
 /// Semantic visual tone shared across status indicators, panes, logs, and modals.
@@ -120,8 +140,7 @@ pub mod space {
     }
 }
 
-/// DPI-aware typography scale tuned for desktop developer tools
-/// (11px caption/meta, 12px UI/mono, 13px body, 14px pane heading, 16–18px headings).
+/// DPI-aware typography scale tuned for compact desktop control panels.
 pub mod type_scale {
     use super::{Rems, rems};
 
@@ -155,10 +174,13 @@ pub mod type_scale {
     }
 }
 
-/// Restrained border radius tokens (4–6px for interactive controls and dialogs).
+/// Border radius tokens (square `0px` helper for compact controls plus monotonic scale for widgets).
 pub mod radius {
     use super::{Pixels, px};
 
+    pub fn none() -> Pixels {
+        px(0.0)
+    }
     pub fn xs() -> Pixels {
         px(2.0)
     }
@@ -179,91 +201,91 @@ pub mod radius {
     }
 }
 
-// ── Flat Charcoal / Slate Surfaces ──────────────────────────────────────────
+// ── Flat Black / Dark Surfaces ──────────────────────────────────────────────
 
-/// Flat application canvas background color (`#111317`).
+/// Flat application canvas background color (`#000000`).
 pub fn bg_canvas_top() -> Hsla {
-    rgb(0x111317).into()
+    rgb(CANVAS).into()
 }
 
 /// Flat application canvas bottom color (identical to top — zero gradient).
 pub fn bg_canvas_bottom() -> Hsla {
-    rgb(0x111317).into()
+    rgb(CANVAS).into()
 }
 
-/// Flat charcoal canvas background (no vertical gradient).
+/// Flat pure-black canvas background (no vertical gradient).
 pub fn bg_canvas() -> Background {
     bg_canvas_top().into()
 }
 
-/// Sidebar, topbar, and statusbar surface (`#15181d`).
+/// Sidebar, topbar, and statusbar surface (`#050505`).
 pub fn bg_sidebar() -> Hsla {
-    rgb(0x15181d).into()
+    rgb(0x050505).into()
 }
 
-/// Primary flat pane / card surface (`#181b21`).
+/// Primary flat pane / card surface (`#0a0a0a`).
 pub fn glass_panel() -> Hsla {
-    rgb(0x181b21).into()
+    rgb(SURFACE).into()
 }
 
-/// Slightly raised flat pane surface (`#1d2129`).
+/// Slightly raised flat pane surface (`#111111`).
 pub fn glass_panel_elevated() -> Hsla {
-    rgb(0x1d2129).into()
+    rgb(SURFACE_HOVER).into()
 }
 
-/// Subtle inset surface for sidebar chrome, secondary headers, and key/value rows (`#15181d`).
+/// Subtle inset surface for secondary headers and key/value rows (`#080808`).
 pub fn glass_subtle() -> Hsla {
-    rgb(0x15181d).into()
+    rgb(INPUT_SURFACE).into()
 }
 
-/// Neutral flat surface for interactive controls (`#20242c`).
+/// Neutral flat surface for interactive controls (`#0a0a0a`).
 pub fn glass_surface() -> Hsla {
-    rgb(0x20242c).into()
+    rgb(SURFACE).into()
 }
 
-/// Hover fill for neutral interactive controls (`#282d37`).
+/// Hover fill for neutral interactive controls (`#111111`).
 pub fn glass_surface_hover() -> Hsla {
-    rgb(0x282d37).into()
+    rgb(SURFACE_HOVER).into()
 }
 
-/// Active/pressed fill for neutral interactive controls (`#303642`).
+/// Active/pressed fill for neutral interactive controls (`#181818`).
 pub fn glass_surface_active() -> Hsla {
-    rgb(0x303642).into()
+    rgb(SURFACE_ACTIVE).into()
 }
 
-/// Subtle row hover fill for lists and navigation items (`#1d212a`).
+/// Subtle row hover fill for lists and navigation items (`#111111`).
 pub fn row_hover() -> Hsla {
-    rgb(0x1d212a).into()
+    rgb(SURFACE_HOVER).into()
 }
 
-/// Active/selected row fill for navigation items and table selections (`#222834`).
+/// Active/selected row fill for navigation items and selections (`#0d2614`).
 pub fn row_selected() -> Hsla {
-    rgb(0x222834).into()
+    rgb(ACCENT_SURFACE).into()
 }
 
-/// Recessed flat well for monospace log output and scrollback (`#0f1115`).
+/// Recessed flat well for monospace log output and scrollback (`#050505`).
 pub fn glass_console() -> Hsla {
-    rgb(0x0f1115).into()
+    rgb(0x050505).into()
 }
 
-/// Recessed flat fill for text input controls (`#12151a`).
+/// Recessed flat fill for text input controls (`#080808`).
 pub fn glass_input() -> Hsla {
-    rgb(0x12151a).into()
+    rgb(INPUT_SURFACE).into()
 }
 
 /// Restrained dark scrim behind inspector modal dialogs.
 pub fn modal_backdrop() -> Hsla {
-    rgba(0x080a0dc4).into()
+    rgba(0x000000c8).into()
 }
 
-/// Solid flat inspector modal surface (`#1b1f26`).
+/// Solid flat inspector modal surface (`#0d0d0d`).
 pub fn glass_modal() -> Hsla {
-    rgb(0x1b1f26).into()
+    rgb(0x0d0d0d).into()
 }
 
-/// Crisp 1px neutral hairline border (`#282d37`).
+/// Crisp 1px neutral hairline border (`#242424`).
 pub fn border_glass() -> Hsla {
-    rgb(0x282d37).into()
+    rgb(BORDER).into()
 }
 
 /// Alias for [`border_glass`] emphasizing flat hairline styling.
@@ -271,9 +293,9 @@ pub fn border_hairline() -> Hsla {
     border_glass()
 }
 
-/// Quiet internal row divider (`#20242d`).
+/// Quiet internal row divider (`#1a1a1a`).
 pub fn border_subtle() -> Hsla {
-    rgb(0x20242d).into()
+    rgb(0x1a1a1a).into()
 }
 
 /// Alias for [`border_subtle`] used for key/value and list row dividers.
@@ -281,178 +303,178 @@ pub fn divider() -> Hsla {
     border_subtle()
 }
 
-/// Quiet neutral badge/tag background (`#1c2028`), aligned with GPUI Kit badge restraint.
+/// Quiet neutral badge/tag background (`#0a0a0a`).
 pub fn badge_neutral_bg() -> Hsla {
-    rgb(0x1c2028).into()
+    rgb(SURFACE).into()
 }
 
-/// Quiet neutral badge/tag hairline border (`#2c323e`).
+/// Quiet neutral badge/tag hairline border (`#242424`).
 pub fn badge_neutral_border() -> Hsla {
-    rgb(0x2c323e).into()
+    rgb(BORDER).into()
 }
 
-/// Off-state track background for toggle switches (`#2a303b`).
+/// Off-state track background for toggle switches (`#1f1f1f`).
 pub fn switch_track_off() -> Hsla {
-    rgb(0x2a303b).into()
+    rgb(0x1f1f1f).into()
 }
 
-/// On-state track background for toggle switches (steel-blue accent).
+/// On-state track background for toggle switches (electric green accent).
 pub fn switch_track_on() -> Hsla {
     accent_glass_fill()
 }
 
-/// Sliding thumb fill for toggle switches (`#e6e9ef`).
+/// Sliding thumb fill for toggle switches (`#e8e8e8`).
 pub fn switch_thumb() -> Hsla {
     text_primary()
 }
 
-/// Slightly stronger border for hovered controls and modal frames (`#39404f`).
+/// Slightly stronger border for hovered controls and modal frames (`#383838`).
 pub fn border_glass_strong() -> Hsla {
-    rgb(0x39404f).into()
+    rgb(BORDER_STRONG).into()
 }
 
-/// Crisp keyboard focus ring border color (subdued steel blue).
+/// Crisp keyboard focus ring border color (`#00ff41`).
 pub fn focus_ring() -> Hsla {
-    rgb(0x78b0e2).into()
+    rgb(ACCENT).into()
 }
 
-// ── Single Subdued Accent (Steel Blue) ──────────────────────────────────────
+// ── Electric-Green Accent ───────────────────────────────────────────────────
 
 pub fn accent() -> Hsla {
-    rgb(0x6ea8de).into()
+    rgb(ACCENT).into()
 }
 
 pub fn accent_glass_fill() -> Hsla {
-    rgb(0x5b9bd5).into()
+    rgb(ACCENT).into()
 }
 
 pub fn accent_glass_hover() -> Hsla {
-    rgb(0x6ea8de).into()
+    rgb(ACCENT_HOVER).into()
 }
 
 pub fn accent_glass_active() -> Hsla {
-    rgb(0x4c89c2).into()
+    rgb(ACCENT_ACTIVE).into()
 }
 
 pub fn accent_border() -> Hsla {
-    rgba(0x6ea8de70).into()
+    rgba(0x00ff4180).into()
 }
 
 pub fn accent_soft_bg() -> Hsla {
-    rgba(0x5b9bd522).into()
+    rgb(ACCENT_SURFACE).into()
 }
 
 // ── Typography ──────────────────────────────────────────────────────────────
 
 pub fn text_primary() -> Hsla {
-    rgb(0xe6e9ef).into()
+    rgb(TEXT).into()
 }
 
 pub fn text_secondary() -> Hsla {
-    rgb(0xb4bcc8).into()
+    rgb(TEXT_SECONDARY).into()
 }
 
-/// Muted label color calibrated for >= 4.5:1 WCAG AA legibility on all flat charcoal surfaces.
+/// Muted label color calibrated for >= 4.5:1 WCAG AA legibility on all black/dark surfaces.
 pub fn text_muted() -> Hsla {
-    rgb(0x8b94a3).into()
+    rgb(MUTED).into()
 }
 
 pub fn text_on_accent() -> Hsla {
-    rgb(0x0d1117).into()
+    rgb(CANVAS).into()
 }
 
-// ── Desaturated Semantic Status Tones ───────────────────────────────────────
+// ── Semantic Status Tones ───────────────────────────────────────────────────
 
 pub fn status_green_dot() -> Hsla {
-    rgb(0x4ea876).into()
+    rgb(ACCENT).into()
 }
 
 pub fn status_green_bg() -> Hsla {
-    rgba(0x3c8c601f).into()
+    rgba(0x00ff4118).into()
 }
 
 pub fn status_green_border() -> Hsla {
-    rgba(0x4ea8764d).into()
+    rgba(0x00ff4155).into()
 }
 
 pub fn status_green_text() -> Hsla {
-    rgb(0x7ec89e).into()
+    rgb(ACCENT).into()
 }
 
 pub fn status_amber_dot() -> Hsla {
-    rgb(0xd29922).into()
+    rgb(CAUTION).into()
 }
 
 pub fn status_amber_bg() -> Hsla {
-    rgba(0xd299221f).into()
+    rgba(0xffd4971a).into()
 }
 
 pub fn status_amber_border() -> Hsla {
-    rgba(0xd299224d).into()
+    rgba(0xffd49755).into()
 }
 
 pub fn status_amber_text() -> Hsla {
-    rgb(0xe0b054).into()
+    rgb(CAUTION).into()
 }
 
 pub fn status_red_dot() -> Hsla {
-    rgb(0xd46363).into()
+    rgb(DANGER).into()
 }
 
 pub fn status_red_bg() -> Hsla {
-    rgba(0xc94a4a24).into()
+    rgba(0xffa8a81c).into()
 }
 
 pub fn status_red_border() -> Hsla {
-    rgba(0xd4636355).into()
+    rgba(0xffa8a855).into()
 }
 
 pub fn status_red_text() -> Hsla {
-    rgb(0xea8c8c).into()
+    rgb(DANGER).into()
 }
 
 pub fn status_red_solid() -> Hsla {
-    rgb(0xb93a3a).into()
+    rgb(0x9e2424).into()
 }
 
 pub fn status_red_hover() -> Hsla {
-    rgb(0xc94444).into()
+    rgb(0xb42d2d).into()
 }
 
 pub fn status_red_active() -> Hsla {
-    rgb(0xa13232).into()
+    rgb(0x821c1c).into()
 }
 
 pub fn status_info_dot() -> Hsla {
-    rgb(0x6ea8de).into()
+    rgb(0x8ceba4).into()
 }
 
 pub fn status_info_bg() -> Hsla {
-    rgba(0x5b9bd51f).into()
+    rgba(0x8ceba41a).into()
 }
 
 pub fn status_info_border() -> Hsla {
-    rgba(0x6ea8de4d).into()
+    rgba(0x8ceba44d).into()
 }
 
 pub fn status_info_text() -> Hsla {
-    rgb(0x8ec0ec).into()
+    rgb(0x8ceba4).into()
 }
 
 pub fn status_grey_dot() -> Hsla {
-    rgb(0x768091).into()
+    rgb(MUTED).into()
 }
 
 pub fn status_grey_bg() -> Hsla {
-    rgba(0x7680911f).into()
+    rgba(0x8a8a8a1a).into()
 }
 
 pub fn status_grey_border() -> Hsla {
-    rgba(0x76809144).into()
+    rgb(BORDER).into()
 }
 
 pub fn status_grey_text() -> Hsla {
-    rgb(0xb4bcc8).into()
+    rgb(TEXT_SECONDARY).into()
 }
 
 // ── Elevation & Focus Outlines (Flat, Zero Glow) ────────────────────────────
@@ -462,7 +484,7 @@ pub fn panel_shadow() -> Vec<BoxShadow> {
     Vec::new()
 }
 
-/// Primary controls stay flat with zero neon glow.
+/// Primary controls stay flat with zero glow.
 pub fn accent_button_shadow() -> Vec<BoxShadow> {
     Vec::new()
 }
@@ -470,7 +492,7 @@ pub fn accent_button_shadow() -> Vec<BoxShadow> {
 /// Crisp 1px outer keyboard focus outline with zero blur.
 pub fn focus_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: rgba(0x6ea8de66).into(),
+        color: rgba(0x00ff4166).into(),
         offset: point(px(0.0), px(0.0)),
         blur_radius: px(0.0),
         spread_radius: px(1.0),
@@ -480,7 +502,7 @@ pub fn focus_shadow() -> Vec<BoxShadow> {
 /// Subtle elevation shadow reserved strictly for floating inspector modals.
 pub fn modal_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: rgba(0x00000077).into(),
+        color: rgba(0x00000099).into(),
         offset: point(px(0.0), px(10.0)),
         blur_radius: px(24.0),
         spread_radius: px(-6.0),
@@ -555,6 +577,7 @@ mod tests {
         assert!(type_scale::subheading().0 < type_scale::title().0);
         assert!(type_scale::title().0 < type_scale::hero().0);
 
+        assert!(radius::none() < radius::xs());
         assert!(radius::xs() < radius::sm());
         assert!(radius::sm() < radius::md());
         assert!(radius::md() < radius::lg());
@@ -634,5 +657,22 @@ mod tests {
         assert_eq!(divider(), border_subtle());
         assert_eq!(switch_track_on(), accent_glass_fill());
         assert_ne!(switch_track_off(), switch_track_on());
+    }
+
+    #[test]
+    fn theme_constants_match_compact_black_green_palette() {
+        assert_eq!(CANVAS, 0x000000);
+        assert_eq!(SURFACE, 0x0a0a0a);
+        assert_eq!(INPUT_SURFACE, 0x080808);
+        assert_eq!(BORDER, 0x242424);
+        assert_eq!(TEXT, 0xe8e8e8);
+        assert_eq!(MUTED, 0x8a8a8a);
+        assert_eq!(ACCENT, 0x00ff41);
+        assert_eq!(ACCENT_SURFACE, 0x0d2614);
+        assert_eq!(CAUTION, 0xffd497);
+        assert_eq!(DANGER, 0xffa8a8);
+        assert_eq!(FONT_SANS, "Outfit");
+        assert_eq!(FONT_DISPLAY, "Oxanium");
+        assert_eq!(FONT_MONO, "Consolas");
     }
 }

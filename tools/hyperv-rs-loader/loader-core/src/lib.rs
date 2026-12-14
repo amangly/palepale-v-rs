@@ -1,11 +1,10 @@
-//! Clean-BCD host loader library for the `hyper-v-rs` standalone-boot chain.
+//! Clean-BCD host loader library for the `palepale-v` standalone-boot chain.
 //!
 //! Public API contract (kept stable for `loader-cli` and `loader-gui`):
 //! - [`SystemStatus`], [`detect`]
 //! - [`SigResult`], [`verify_signatures`]
 //! - [`BuildOutput`], [`build`]
 //! - [`ExecMode`], [`ExistingEntry`], [`InstallPlan`], [`detect_existing_entries`], [`install_clean`], [`boot_once`], [`uninstall_clean`]
-//! - [`ArtifactPresence`], [`SecureChainStatus`], [`PlanStep`], [`SecureChainPlan`], [`detect_secure_chain`], [`plan_secure_chain_install`], [`plan_secure_chain_revert`]
 //!
 //! All boot-mutating helpers default to [`ExecMode::DryRun`], which computes
 //! and returns the exact clean-BCD command list without touching the ESP or
@@ -18,7 +17,9 @@ pub mod cli;
 pub mod detect;
 pub mod elevate;
 pub mod embedded;
-pub mod secure_chain;
+pub mod fv;
+pub mod process;
+pub mod setup_all;
 pub mod sig;
 
 pub use bcd::{
@@ -44,26 +45,31 @@ pub use elevate::{
     query_token_privilege_info, quote_win32_arg, stage_verified_copy, u32_to_exit_code,
 };
 pub use embedded::{
-    EmbeddedArtifacts, EmbeddedCategory, EmbeddedFile, EmbeddedFileReport, sha256, sha256_hex,
-    stage_embedded_file_in_dir,
+    ChildImageMode, EmbeddedArtifacts, EmbeddedCategory, EmbeddedFile, EmbeddedFileReport,
+    ExtractedToolDir, extract_tool_bundle_temp, sha256, sha256_hex, stage_embedded_file_in_dir,
 };
-pub use secure_chain::{
-    ArtifactPresence, BootmgfwIdentity, DEFAULT_SECURE_CHAIN_DIST, DEFAULT_SETUP_OFFSET,
-    EXECUTE_USER_GATED_ERR, GenuineBackupGuardOutcome, LITE_PROFILE_SENTINEL,
-    MIN_GENUINE_BOOTMGFW_BYTES, PlanStep, SECURE_CHAIN_BOOTMGFW_BACKUP_REL_PATH,
-    SECURE_CHAIN_BOOTMGFW_REL_PATH, SECURE_CHAIN_BOOTORDER_SAV_REL_PATH,
-    SECURE_CHAIN_CONFIG_REL_PATH, SECURE_CHAIN_HVA_REL_PATH, SECURE_CHAIN_LOADER_REL_PATH,
-    SECURE_CHAIN_MOK_MANAGER_REL_PATH, SECURE_CHAIN_MOK_PASSWORD, SECURE_CHAIN_PAYLOAD_REL_PATH,
-    SECURE_CHAIN_REBOOT_COMMAND_DISPLAY, SECURE_CHAIN_SHIM_LOCK_GUID,
-    SECURE_CHAIN_STAGED_ESP_FILES, SECURE_CHAIN_TCGLOG_REL_PATH, SecureChainExecResult,
-    SecureChainExecuteOptions, SecureChainPlan, SecureChainPrereqs, SecureChainRevertOptions,
-    SecureChainStatus, classify_bootmgfw_bytes, compute_bootmgr_first_displayorder,
-    detect_secure_chain, detect_secure_chain_with_embedded, evaluate_secure_chain_prereqs,
-    evaluate_secure_chain_prereqs_for_profile, execute_secure_chain_install,
-    execute_secure_chain_revert, format_saved_bootorder, guard_genuine_bootmgfw_backup_in,
-    is_valid_fwbootmgr_entry_token, load_saved_bootorder_file_in, parse_fwbootmgr_displayorder,
-    parse_saved_bootorder, plan_secure_chain_install, plan_secure_chain_install_lite_with_embedded,
-    plan_secure_chain_install_with_embedded, plan_secure_chain_revert, save_bootorder_file_in,
+pub use fv::{
+    DepexMode, EFI_FIRMWARE_FILE_SYSTEM2_GUID, EFI_FIRMWARE_FILE_SYSTEM3_GUID,
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, FfsFileInfo, FvDiffReport, FvHeaderInfo,
+    FvInsertAction, FvInsertSummary, FvScanEntry, FvSpliceSummary, FvVerifyReport,
+    build_dxe_depex_section, build_ffs_24, build_synthetic_fv, compute_ffs_file_checksum8,
+    compute_ffs_header_checksum8, compute_fv_header_checksum16, derive_driver_guid, diff_fvs,
+    extract_fv, find_target_dxe_fv, find_target_dxe_fv_for_guid, format_guid, insert_driver_in_fv,
+    parse_ffs_24, parse_fv_header_at, parse_guid, parse_standalone_fv_header,
+    required_insert_alloc_bytes, scan_image_fvs, splice_fv_into_image, verify_fv,
+    verify_fv_header_checksum16, walk_fv_ffs, wrap_driver_as_sections,
+};
+pub use process::{
+    CREATE_NO_WINDOW, CreationFlagsExt, apply_no_window_flags, command_no_window,
+};
+pub use setup_all::{
+    ALL_SETUP_STEPS, BiosRegionRange, ByteCompareMismatch, DEFAULT_FV_OFFSET, IB_HVA_REL_PATH,
+    JONAS_ATTEMPT_REL_PATH, JONAS_CHILD_REL_PATH, SETUP_REBOOT_COMMAND_DISPLAY,
+    STANDALONE_HVA_REL_PATH, SetupAllConfig, SetupAllOutcome, SetupAllPlan, SetupArtifactDigest,
+    SetupEvent, SetupStepFailure, SetupStepId, compare_buffers_exact, detect_child_hva_rel_path,
+    detect_child_image_mode, is_jonas_child_rel_path, parse_ifd_bios_region, parse_sha256_sidecar,
+    plan_revert_setup_all_esp, plan_setup_all, revert_setup_all_esp, run_setup_all,
+    setup_step_labels,
 };
 pub use sig::{
     SigResult, parse_ida_pattern, scan_ida_pattern, verify_signatures, verify_signatures_in_dir,
