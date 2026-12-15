@@ -257,9 +257,16 @@ pub unsafe fn run_uefi_main() -> EfiStatus {
 
     // SAFETY: `find_boot_info` succeeded; caller upholds the single-core BSP,
     // pre-`ExitBootServices`, identity-map and CPL 0 `CR0.WP` preconditions
-    // required by `mem::init_with`.
+    // required by `mem::init_with` and `mem::ram_map::init`.
     let stat = unsafe { mem::init_with(efi::boot::alloc_runtime_pages) };
     crate::uefi_log!("ib-payload: init_mem -> 0x{:x}", stat.value());
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    // SAFETY: `mem::init_with` succeeded and UEFI Boot Services are active.
+    let stat = unsafe { mem::ram_map::init() };
+    crate::uefi_log!("ib-payload: init_ram_map -> 0x{:x}", stat.value());
     if !stat.is_ok() {
         return stat;
     }
@@ -291,8 +298,13 @@ pub unsafe fn run_uefi_main() -> EfiStatus {
         || {
             // SAFETY: Caller upholds `run_uefi_main` single-core BSP,
             // pre-`ExitBootServices`, identity-map, and CPL 0 `CR0.WP`
-            // preconditions required by `mem::init_with`.
-            unsafe { mem::init_with(efi::boot::alloc_runtime_pages) }
+            // preconditions required by `mem::init_with` and `mem::ram_map::init`.
+            let stat = unsafe { mem::init_with(efi::boot::alloc_runtime_pages) };
+            if !stat.is_ok() {
+                return stat;
+            }
+            // SAFETY: `mem::init_with` succeeded and UEFI Boot Services are active.
+            unsafe { mem::ram_map::init() }
         },
         || {
             #[cfg(feature = "stage1-only")]

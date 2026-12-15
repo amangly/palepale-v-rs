@@ -10,13 +10,23 @@ compile_error!("usermode::hypercall requires x86_64");
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
+use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 
-use shared::hypercall::{ALLOWED_KEY, HcInfo, HcParams, HcType};
+use shared::hypercall::{
+    ALLOWED_KEY, HcInfo, HcMemStatus, HcParams, HcType, MAX_MEM_OP_LEN, MEM_OP_RESP_STATUS_MASK,
+    MemOpRequest, MemOpResponse,
+};
 use shared::log::LogEntry;
 
+use crate::arch::PAGE_SIZE;
+use crate::nt::alloc::VirtualAllocBuf;
+
+const MAX_MEM_OP_CHUNK: usize = MAX_MEM_OP_LEN as usize;
+const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
+
 // Compile-time ABI pins for the `HcParams` layout consumed by `send_hypercall`
-// (`[rcx + 0..=40]`) and the 64-bit return / `LogEntry` alignment invariants.
+// (`[rcx + 0..=40]`) and the 64-bit return / `LogEntry` / `MemOp*` alignment invariants.
 const _: () = assert!(size_of::<usize>() == 8);
 const _: () = assert!(size_of::<HcInfo>() == 8);
 const _: () = assert!(align_of::<HcInfo>() == 8);
@@ -27,6 +37,16 @@ const _: () = assert!(offset_of!(HcParams, args) == 8);
 const _: () = assert!(size_of::<[u64; 5]>() == 40);
 const _: () = assert!(size_of::<LogEntry>() == 184);
 const _: () = assert!(align_of::<LogEntry>() == 8);
+const _: () = assert!(HcType::MemRead as u64 == 11);
+const _: () = assert!(HcType::MemWrite as u64 == 12);
+const _: () = assert!(MAX_MEM_OP_LEN == 64 * 1024);
+const _: () = assert!(MAX_MEM_OP_CHUNK == 64 * 1024);
+const _: () = assert!(PAGE_SIZE_USIZE == 4096);
+const _: () = assert!(MAX_MEM_OP_CHUNK.is_multiple_of(PAGE_SIZE_USIZE));
+const _: () = assert!(size_of::<MemOpRequest>() == 40);
+const _: () = assert!(align_of::<MemOpRequest>() == 8);
+const _: () = assert!(size_of::<MemOpResponse>() == 8);
+const _: () = assert!(align_of::<MemOpResponse>() == 8);
 
 /// Builds the 48-byte `HcParams` payload matching `hypercall.cpp::send`.
 #[inline]
@@ -341,8 +361,632 @@ pub unsafe fn flush_logs(out: *mut LogEntry, count: u16) -> usize {
     unsafe { send(HcType::FlushLogs, [out_addr, u64::from(count), 0, 0, 0]) as usize }
 }
 
+/// High-level failure classification for [`MemOpError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemOpErrorKind {
+    /// The hypercall returned without bit 31 (`MEM_OP_RESP_ACK_BIT`) set
+    /// (for example, raw hardware `cpuid` leaf 0), indicating the attachment is not present.
+    AttachmentNotPresent,
+    /// The hypervisor acknowledged the call and returned a known non-`Ok` [`HcMemStatus`].
+    HypervisorStatus(HcMemStatus),
+    /// The hypervisor acknowledged the call with an unknown 16-bit status discriminant.
+    UnknownStatus(u16),
+    /// The hypervisor acknowledged [`HcMemStatus::Ok`] with a byte count that did not match
+    /// the requested chunk length.
+    UnexpectedByteCount { expected: u32, actual: u32 },
+    /// Target address arithmetic overflowed `u64`.
+    AddressOverflow,
+    /// Local page-aligned staging buffer allocation (`VirtualAlloc`) failed.
+    LocalAllocFailed,
+    /// Local staging buffer working-set lock (`VirtualLock`) failed.
+    LocalLockFailed,
+}
+
+/// Error returned by chunked [`mem_read`] and [`mem_write`] transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemOpError {
+    /// Failure classification, distinguishing unacknowledged "attachment not present"
+    /// responses from hypervisor status errors and local buffer preparation failures.
+    pub kind: MemOpErrorKind,
+    /// Decoded hypervisor status when acknowledged with a known [`HcMemStatus`], or `None`
+    /// when unacknowledged ("attachment not present"), unknown-status, or failed locally.
+    pub status: Option<HcMemStatus>,
+    /// Raw 64-bit hypercall response (`MemOpResponse(0)` when failing locally before dispatch).
+    pub raw_response: MemOpResponse,
+    /// Cumulative number of bytes transferred prior to stopping on error.
+    pub bytes_transferred: usize,
+}
+
+impl MemOpError {
+    /// Returns `true` if the response lacked the hypervisor ACK bit ("attachment not present").
+    #[inline]
+    pub const fn is_attachment_not_present(&self) -> bool {
+        matches!(self.kind, MemOpErrorKind::AttachmentNotPresent)
+    }
+
+    const fn attachment_not_present(raw_response: MemOpResponse, bytes_transferred: usize) -> Self {
+        Self {
+            kind: MemOpErrorKind::AttachmentNotPresent,
+            status: None,
+            raw_response,
+            bytes_transferred,
+        }
+    }
+
+    const fn hypervisor_status(
+        status: HcMemStatus,
+        raw_response: MemOpResponse,
+        bytes_transferred: usize,
+    ) -> Self {
+        Self {
+            kind: MemOpErrorKind::HypervisorStatus(status),
+            status: Some(status),
+            raw_response,
+            bytes_transferred,
+        }
+    }
+
+    const fn unknown_status(
+        raw_status: u16,
+        raw_response: MemOpResponse,
+        bytes_transferred: usize,
+    ) -> Self {
+        Self {
+            kind: MemOpErrorKind::UnknownStatus(raw_status),
+            status: None,
+            raw_response,
+            bytes_transferred,
+        }
+    }
+
+    const fn unexpected_byte_count(
+        expected: u32,
+        actual: u32,
+        raw_response: MemOpResponse,
+        bytes_transferred: usize,
+    ) -> Self {
+        Self {
+            kind: MemOpErrorKind::UnexpectedByteCount { expected, actual },
+            status: Some(HcMemStatus::Ok),
+            raw_response,
+            bytes_transferred,
+        }
+    }
+
+    const fn address_overflow(bytes_transferred: usize) -> Self {
+        Self {
+            kind: MemOpErrorKind::AddressOverflow,
+            status: None,
+            raw_response: MemOpResponse(0),
+            bytes_transferred,
+        }
+    }
+
+    const fn local_alloc_failed(bytes_transferred: usize) -> Self {
+        Self {
+            kind: MemOpErrorKind::LocalAllocFailed,
+            status: None,
+            raw_response: MemOpResponse(0),
+            bytes_transferred,
+        }
+    }
+
+    const fn local_lock_failed(bytes_transferred: usize) -> Self {
+        Self {
+            kind: MemOpErrorKind::LocalLockFailed,
+            status: None,
+            raw_response: MemOpResponse(0),
+            bytes_transferred,
+        }
+    }
+}
+
+impl fmt::Display for MemOpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            MemOpErrorKind::AttachmentNotPresent => write!(
+                f,
+                "attachment not present (raw={:#018x}, bytes_transferred={})",
+                self.raw_response.raw(),
+                self.bytes_transferred
+            ),
+            MemOpErrorKind::HypervisorStatus(status) => write!(
+                f,
+                "memory hypercall failed: {status:?} (raw={:#018x}, bytes_transferred={})",
+                self.raw_response.raw(),
+                self.bytes_transferred
+            ),
+            MemOpErrorKind::UnknownStatus(code) => write!(
+                f,
+                "memory hypercall returned unknown status {code:#06x} (raw={:#018x}, bytes_transferred={})",
+                self.raw_response.raw(),
+                self.bytes_transferred
+            ),
+            MemOpErrorKind::UnexpectedByteCount { expected, actual } => write!(
+                f,
+                "memory hypercall byte count mismatch: expected {expected}, got {actual} (raw={:#018x}, bytes_transferred={})",
+                self.raw_response.raw(),
+                self.bytes_transferred
+            ),
+            MemOpErrorKind::AddressOverflow => write!(
+                f,
+                "memory hypercall target address overflow (bytes_transferred={})",
+                self.bytes_transferred
+            ),
+            MemOpErrorKind::LocalAllocFailed => write!(
+                f,
+                "memory hypercall local staging allocation failed (bytes_transferred={})",
+                self.bytes_transferred
+            ),
+            MemOpErrorKind::LocalLockFailed => write!(
+                f,
+                "memory hypercall local staging lock failed (bytes_transferred={})",
+                self.bytes_transferred
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MemOpError {}
+
+/// Sends `HcType::MemRead` (`11`) with the exact [`MemOpRequest`] arguments (`args[0..5]`)
+/// and returns the packed 64-bit [`MemOpResponse`].
+///
+/// # Safety
+/// - Either the compatible `hyperv-attachment` handler is active in Ring -1 and ready to
+///   service `HcType::MemRead`, or no attachment is loaded (yielding an unacknowledged
+///   hardware `cpuid` leaf-0 value).
+/// - When the attachment is active and `req.len > 0`, `req.buf_va` must refer to a valid,
+///   resident, pre-touched, writable local buffer of at least `req.len` bytes with exposed
+///   writable provenance and no conflicting live Rust references or concurrent accesses.
+/// - `req.target_cr3` (when `MEM_OP_FLAG_PHYSICAL` is clear) and `req.target_addr` must be
+///   valid for Ring -1 reading without triggering unintended MMIO side effects.
+pub unsafe fn mem_read_raw(req: MemOpRequest) -> MemOpResponse {
+    // SAFETY: Forwarded to caller contract.
+    MemOpResponse::from_raw(unsafe { send(HcType::MemRead, req.to_args()) })
+}
+
+/// Sends `HcType::MemWrite` (`12`) with the exact [`MemOpRequest`] arguments (`args[0..5]`)
+/// and returns the packed 64-bit [`MemOpResponse`].
+///
+/// # Safety
+/// - Either the compatible `hyperv-attachment` handler is active in Ring -1 and ready to
+///   service `HcType::MemWrite`, or no attachment is loaded (yielding an unacknowledged
+///   hardware `cpuid` leaf-0 value).
+/// - When the attachment is active and `req.len > 0`, `req.buf_va` must refer to a valid,
+///   resident, pre-touched, initialized local buffer of at least `req.len` bytes with exposed
+///   readable provenance and no conflicting `&mut` borrows or concurrent writes.
+/// - Writing `req.len` bytes to `(req.target_cr3, req.target_addr)` must not corrupt
+///   hypervisor/attachment state, OS/process invariants, MMIO, live page tables, or local
+///   Rust aliasing/safety invariants.
+pub unsafe fn mem_write_raw(req: MemOpRequest) -> MemOpResponse {
+    // SAFETY: Forwarded to caller contract.
+    MemOpResponse::from_raw(unsafe { send(HcType::MemWrite, req.to_args()) })
+}
+
+#[inline]
+fn check_target_span(target_addr: u64, len: usize) -> bool {
+    let Some(last_offset) = (len as u64).checked_sub(1) else {
+        return true;
+    };
+    target_addr.checked_add(last_offset).is_some()
+}
+
+/// Faults every 4 KiB page of `buf` into hardware PTEs via volatile zero writes so
+/// demand-zero pages are resident before `VirtualLock` and before any Ring -1 hypercall.
+fn touch_pages_zero(buf: &mut [u8]) {
+    let base_ptr = buf.as_mut_ptr();
+    for page_off in (0..buf.len()).step_by(PAGE_SIZE_USIZE) {
+        // SAFETY: `page_off < buf.len()` lies within the uniquely borrowed writable slice;
+        // volatile zero store forces demand-zero page residency without compiler elision.
+        unsafe {
+            core::ptr::write_volatile(base_ptr.add(page_off), 0u8);
+        }
+    }
+}
+
+/// Touches every 4 KiB page of `buf` via volatile read-modify-write preserving existing
+/// payload bytes immediately before a Ring -1 hypercall.
+fn touch_pages_preserve(buf: &mut [u8]) {
+    let base_ptr = buf.as_mut_ptr();
+    for page_off in (0..buf.len()).step_by(PAGE_SIZE_USIZE) {
+        // SAFETY: `page_off < buf.len()` lies within the uniquely borrowed writable slice;
+        // volatile read/write touches each page without altering payload bytes or elision.
+        unsafe {
+            let ptr = base_ptr.add(page_off);
+            let byte = core::ptr::read_volatile(ptr);
+            core::ptr::write_volatile(ptr, byte);
+        }
+    }
+}
+
+/// Allocates a page-aligned, page-rounded [`VirtualAllocBuf`] for a single chunk,
+/// pre-touches every 4 KiB page to commit hardware PTEs, and locks the region into the
+/// process working set via `VirtualLock`.
+fn prepare_chunk_buffer(
+    chunk_len: usize,
+    transferred: usize,
+) -> Result<VirtualAllocBuf, MemOpError> {
+    debug_assert!((1..=MAX_MEM_OP_CHUNK).contains(&chunk_len));
+    let alloc_len = chunk_len.next_multiple_of(PAGE_SIZE_USIZE);
+    let mut staging = VirtualAllocBuf::new(alloc_len)
+        .ok_or_else(|| MemOpError::local_alloc_failed(transferred))?;
+
+    {
+        let Some(dst) = staging.try_as_mut_slice() else {
+            return Err(MemOpError::local_alloc_failed(transferred));
+        };
+        touch_pages_zero(dst);
+    }
+
+    if !staging.lock() {
+        return Err(MemOpError::local_lock_failed(transferred));
+    }
+
+    debug_assert_eq!(staging.as_ptr().addr() % PAGE_SIZE_USIZE, 0);
+    Ok(staging)
+}
+
+/// Validates a chunk's [`MemOpResponse`].
+///
+/// Returns `Ok(())` when the hypervisor acknowledged `HcMemStatus::Ok` with exactly
+/// `chunk_len` bytes transferred, or `Err((partial_chunk_bytes, err))` where
+/// `partial_chunk_bytes <= chunk_len` is the valid prefix transferred in this chunk and
+/// `err.bytes_transferred == transferred + partial_chunk_bytes`.
+fn evaluate_chunk_response(
+    resp: MemOpResponse,
+    chunk_len: usize,
+    transferred: usize,
+) -> Result<(), (usize, MemOpError)> {
+    if !resp.is_acknowledged() {
+        return Err((0, MemOpError::attachment_not_present(resp, transferred)));
+    }
+
+    match resp.status() {
+        Some(HcMemStatus::Ok) => {
+            let actual = resp.bytes_transferred();
+            let actual_usize = actual as usize;
+            if actual_usize == chunk_len {
+                Ok(())
+            } else if actual_usize < chunk_len {
+                Err((
+                    actual_usize,
+                    MemOpError::unexpected_byte_count(
+                        chunk_len as u32,
+                        actual,
+                        resp,
+                        transferred + actual_usize,
+                    ),
+                ))
+            } else {
+                Err((
+                    0,
+                    MemOpError::unexpected_byte_count(chunk_len as u32, actual, resp, transferred),
+                ))
+            }
+        }
+        Some(err_status) => {
+            let partial = (resp.bytes_transferred() as usize).min(chunk_len);
+            Err((
+                partial,
+                MemOpError::hypervisor_status(err_status, resp, transferred + partial),
+            ))
+        }
+        None => {
+            let raw_status = (resp.raw() & MEM_OP_RESP_STATUS_MASK) as u16;
+            Err((0, MemOpError::unknown_status(raw_status, resp, transferred)))
+        }
+    }
+}
+
+/// Reads `out.len()` bytes from virtual address `(target_cr3, target_addr)` in chunks of
+/// at most [`MAX_MEM_OP_LEN`] (64 KiB) via `HcType::MemRead` (`11`).
+///
+/// For each chunk, allocates a page-aligned [`VirtualAllocBuf`], pre-touches every 4 KiB
+/// page, locks it with `VirtualLock`, issues [`mem_read_raw`], validates the ACK bit and
+/// [`HcMemStatus`], and copies the transferred bytes into `out`. Stops on the first error
+/// and reports the cumulative number of bytes transferred in [`MemOpError::bytes_transferred`].
+///
+/// Note: [`MemOpRequest`] carries 5 register arguments (`target_cr3`, `target_addr`,
+/// `buf_va`, `len`, `flags`), and Ring -1 resolves `buf_va` under the calling vCPU's active
+/// guest CR3; `writer_cr3` is accepted by the wrapper signature but is not transmitted on
+/// the wire.
+///
+/// # Safety
+/// - Either the compatible `hyperv-attachment` handler is active in Ring -1, or no
+///   attachment is loaded (in which case hardware executes `cpuid` leaf 0 and this wrapper
+///   returns [`MemOpErrorKind::AttachmentNotPresent`]).
+/// - When `out` is non-empty and the attachment is active, `target_cr3` must be a valid,
+///   live guest CR3 root and reading `[target_addr, target_addr + out.len())` must not
+///   cause unintended MMIO or hardware side effects.
+pub unsafe fn mem_read(
+    writer_cr3: u64,
+    target_cr3: u64,
+    target_addr: u64,
+    out: &mut [u8],
+) -> Result<(), MemOpError> {
+    let _ = writer_cr3;
+    if out.is_empty() {
+        return Ok(());
+    }
+    if !check_target_span(target_addr, out.len()) {
+        return Err(MemOpError::address_overflow(0));
+    }
+
+    let mut transferred = 0usize;
+    for out_chunk in out.chunks_mut(MAX_MEM_OP_CHUNK) {
+        let chunk_len = out_chunk.len();
+        let chunk_addr = target_addr
+            .checked_add(transferred as u64)
+            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
+
+        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
+        {
+            let Some(dst) = staging.try_as_mut_slice() else {
+                return Err(MemOpError::local_alloc_failed(transferred));
+            };
+            touch_pages_zero(dst);
+        }
+
+        let buf_va = staging.as_mut_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags: 0,
+        };
+
+        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
+        // working-set-locked, zero-initialized `VirtualAllocBuf` covering `chunk_len` bytes
+        // with exposed writable provenance and no live Rust references across the call.
+        let resp = unsafe { mem_read_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                let Some(src) = staging.try_as_slice() else {
+                    return Err(MemOpError::local_alloc_failed(transferred));
+                };
+                out_chunk.copy_from_slice(&src[..chunk_len]);
+                transferred += chunk_len;
+            }
+            Err((partial, err)) => {
+                if partial > 0
+                    && let Some(src) = staging.try_as_slice()
+                {
+                    out_chunk[..partial].copy_from_slice(&src[..partial]);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Writes `data` to virtual address `(target_cr3, target_addr)` in chunks of at most
+/// [`MAX_MEM_OP_LEN`] (64 KiB) via `HcType::MemWrite` (`12`).
+///
+/// For each chunk, allocates a page-aligned [`VirtualAllocBuf`], pre-touches every 4 KiB
+/// page, locks it with `VirtualLock`, copies the chunk payload into the locked buffer,
+/// re-touches every page without altering payload bytes, issues [`mem_write_raw`], and
+/// validates the ACK bit and [`HcMemStatus`]. Stops on the first error and reports the
+/// cumulative number of bytes transferred in [`MemOpError::bytes_transferred`].
+///
+/// Note: [`MemOpRequest`] carries 5 register arguments (`target_cr3`, `target_addr`,
+/// `buf_va`, `len`, `flags`), and Ring -1 resolves `buf_va` under the calling vCPU's active
+/// guest CR3; `writer_cr3` is accepted by the wrapper signature but is not transmitted on
+/// the wire.
+///
+/// # Safety
+/// - Either the compatible `hyperv-attachment` handler is active in Ring -1, or no
+///   attachment is loaded (in which case hardware executes `cpuid` leaf 0 and this wrapper
+///   returns [`MemOpErrorKind::AttachmentNotPresent`]).
+/// - When `data` is non-empty and the attachment is active, `target_cr3` must be a valid,
+///   live guest CR3 root and writing `[target_addr, target_addr + data.len())` must not
+///   corrupt hypervisor/attachment state, OS/process invariants, MMIO, live page tables, or
+///   local Rust aliasing/memory-safety invariants.
+pub unsafe fn mem_write(
+    writer_cr3: u64,
+    target_cr3: u64,
+    target_addr: u64,
+    data: &[u8],
+) -> Result<(), MemOpError> {
+    let _ = writer_cr3;
+    if data.is_empty() {
+        return Ok(());
+    }
+    if !check_target_span(target_addr, data.len()) {
+        return Err(MemOpError::address_overflow(0));
+    }
+
+    let mut transferred = 0usize;
+    for in_chunk in data.chunks(MAX_MEM_OP_CHUNK) {
+        let chunk_len = in_chunk.len();
+        let chunk_addr = target_addr
+            .checked_add(transferred as u64)
+            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
+
+        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
+        {
+            let Some(dst) = staging.try_as_mut_slice() else {
+                return Err(MemOpError::local_alloc_failed(transferred));
+            };
+            dst[..chunk_len].copy_from_slice(in_chunk);
+            touch_pages_preserve(dst);
+        }
+
+        let buf_va = staging.as_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags: 0,
+        };
+
+        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
+        // working-set-locked `VirtualAllocBuf` initialized with `in_chunk` in `0..chunk_len`,
+        // with exposed readable provenance and no live Rust references across the call.
+        let resp = unsafe { mem_write_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                transferred += chunk_len;
+            }
+            Err((_, err)) => {
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads `staging_out.len()` bytes from virtual address `(target_cr3, target_addr)` in
+/// chunks of at most [`MAX_MEM_OP_LEN`] (64 KiB) directly into a caller-provided,
+/// resident, working-set-locked staging buffer via `HcType::MemRead` (`11`).
+///
+/// Unlike [`mem_read`], this helper performs **no** `VirtualAlloc`, `VirtualLock`, or
+/// secondary copy: Ring -1 writes directly into `staging_out`. Validates the target span,
+/// bit-31 hypervisor ACK, [`HcMemStatus`], and exact chunk byte count, stopping on the
+/// first error with cumulative [`MemOpError::bytes_transferred`].
+///
+/// Note: `writer_cr3` is accepted for signature parity with [`mem_read`] and is not
+/// transmitted on the wire; Ring -1 resolves `staging_out` under the calling vCPU's active
+/// guest CR3.
+///
+/// # Safety
+/// - Either the compatible `hyperv-attachment` handler is active in Ring -1, or no
+///   attachment is loaded (yielding [`MemOpErrorKind::AttachmentNotPresent`]).
+/// - When `staging_out` is non-empty and the attachment is active, `staging_out` must
+///   point to a live, resident, pre-touched, working-set-locked writable buffer (typically
+///   a page-aligned [`VirtualAllocBuf`]) covering all bytes of `staging_out` with no
+///   concurrent accesses during the call.
+/// - `target_cr3` must be a valid, live guest CR3 root and reading
+///   `[target_addr, target_addr + staging_out.len())` must not cause unintended MMIO or
+///   hardware side effects.
+pub unsafe fn mem_read_locked(
+    writer_cr3: u64,
+    target_cr3: u64,
+    target_addr: u64,
+    staging_out: &mut [u8],
+) -> Result<(), MemOpError> {
+    let _ = writer_cr3;
+    if staging_out.is_empty() {
+        return Ok(());
+    }
+    if !check_target_span(target_addr, staging_out.len()) {
+        return Err(MemOpError::address_overflow(0));
+    }
+
+    let mut transferred = 0usize;
+    for out_chunk in staging_out.chunks_mut(MAX_MEM_OP_CHUNK) {
+        let chunk_len = out_chunk.len();
+        let chunk_addr = target_addr
+            .checked_add(transferred as u64)
+            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
+
+        let buf_va = out_chunk.as_mut_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags: 0,
+        };
+
+        // SAFETY: Caller guarantees `staging_out` is a live, resident, pre-touched,
+        // working-set-locked writable buffer with valid provenance and no concurrent
+        // accesses; `out_chunk` is not accessed again before `mem_read_raw` returns.
+        let resp = unsafe { mem_read_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                transferred += chunk_len;
+            }
+            Err((_, err)) => {
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Writes `staging_data` from a caller-provided, resident, working-set-locked staging
+/// buffer to virtual address `(target_cr3, target_addr)` in chunks of at most
+/// [`MAX_MEM_OP_LEN`] (64 KiB) via `HcType::MemWrite` (`12`).
+///
+/// Unlike [`mem_write`], this helper performs **no** `VirtualAlloc`, `VirtualLock`, or
+/// secondary copy: Ring -1 reads directly from `staging_data`. Validates the target span,
+/// bit-31 hypervisor ACK, [`HcMemStatus`], and exact chunk byte count, stopping on the
+/// first error with cumulative [`MemOpError::bytes_transferred`].
+///
+/// Note: `writer_cr3` is accepted for signature parity with [`mem_write`] and is not
+/// transmitted on the wire; Ring -1 resolves `staging_data` under the calling vCPU's active
+/// guest CR3.
+///
+/// # Safety
+/// - Either the compatible `hyperv-attachment` handler is active in Ring -1, or no
+///   attachment is loaded (yielding [`MemOpErrorKind::AttachmentNotPresent`]).
+/// - When `staging_data` is non-empty and the attachment is active, `staging_data` must
+///   point to a live, resident, pre-touched, working-set-locked initialized buffer
+///   (typically a page-aligned [`VirtualAllocBuf`]) covering all bytes of `staging_data`
+///   with no concurrent writes during the call.
+/// - `target_cr3` must be a valid, live guest CR3 root and writing
+///   `[target_addr, target_addr + staging_data.len())` must not corrupt hypervisor or OS
+///   state, MMIO, live page tables, or local Rust aliasing/memory-safety invariants.
+pub unsafe fn mem_write_locked(
+    writer_cr3: u64,
+    target_cr3: u64,
+    target_addr: u64,
+    staging_data: &[u8],
+) -> Result<(), MemOpError> {
+    let _ = writer_cr3;
+    if staging_data.is_empty() {
+        return Ok(());
+    }
+    if !check_target_span(target_addr, staging_data.len()) {
+        return Err(MemOpError::address_overflow(0));
+    }
+
+    let mut transferred = 0usize;
+    for in_chunk in staging_data.chunks(MAX_MEM_OP_CHUNK) {
+        let chunk_len = in_chunk.len();
+        let chunk_addr = target_addr
+            .checked_add(transferred as u64)
+            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
+
+        let buf_va = in_chunk.as_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags: 0,
+        };
+
+        // SAFETY: Caller guarantees `staging_data` is a live, resident, pre-touched,
+        // working-set-locked initialized buffer with valid readable provenance and no
+        // concurrent writes across the call.
+        let resp = unsafe { mem_write_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                transferred += chunk_len;
+            }
+            Err((_, err)) => {
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
-mod test_transport {
+pub(crate) mod test_transport {
     use core::cell::Cell;
 
     use shared::hypercall::HcParams;
@@ -383,7 +1027,7 @@ mod test_transport {
     /// The `*const HcParams` pointer passed to `handler` points to `send`'s stack
     /// payload and is valid for reading only for the duration of that callback
     /// invocation; handlers must never retain or dereference it after returning.
-    pub(super) fn with_mock_transport<F, R>(handler: F, body: impl FnOnce() -> R) -> R
+    pub(crate) fn with_mock_transport<F, R>(handler: F, body: impl FnOnce() -> R) -> R
     where
         F: Fn(*const HcParams) -> u64,
     {
@@ -408,20 +1052,34 @@ mod test_transport {
 #[cfg(test)]
 mod tests {
     use core::cell::{Cell, RefCell};
+    use core::ffi::c_void;
     use core::mem::{align_of, align_of_val, offset_of, size_of};
+    use core::ptr::NonNull;
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
     use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
-    use shared::hypercall::{HcInfo, HcParams, HcType};
+    use shared::hypercall::{
+        HcInfo, HcMemStatus, HcParams, HcType, MAX_MEM_OP_LEN, MEM_OP_FLAG_PHYSICAL,
+        MEM_OP_RESP_ACK_BIT, MEM_OP_RESP_BYTES_SHIFT, MemOpRequest, MemOpResponse,
+    };
     use shared::log::LogEntry;
+    use windows_sys::core::BOOL;
+
+    use crate::nt::alloc::test_backend::{
+        AllocBackend, ModelEvent, SyntheticModel, with_custom_backend,
+        with_default_alloc_transport, with_synthetic_backend,
+    };
 
     use super::test_transport::with_mock_transport;
     use super::{
-        add_log, build_params, curr_cr3, flush_logs, hide_page, hook_add, hook_remove, phys_copy,
-        rem_heap_size, test as hc_test, translate_va, virt_copy,
+        MAX_MEM_OP_CHUNK, MemOpError, MemOpErrorKind, PAGE_SIZE_USIZE, add_log, build_params,
+        curr_cr3, flush_logs, hide_page, hook_add, hook_remove, mem_read, mem_read_locked,
+        mem_read_raw, mem_write, mem_write_locked, mem_write_raw, phys_copy, rem_heap_size,
+        test as hc_test, translate_va, virt_copy,
     };
 
     // Independent literal key-shifted base: `0x08A3_B55C_7927 << 16`.
@@ -1499,5 +2157,1032 @@ mod tests {
             panic_payload_str(final_unguarded_err.as_ref()),
             Some(EXPECTED_NO_MOCK_PANIC)
         );
+    }
+
+    fn pattern_byte(index: usize, seed: u8) -> u8 {
+        seed.wrapping_add(((index.wrapping_mul(31)) ^ (index >> 8)) as u8)
+    }
+
+    #[test]
+    fn mem_raw_wrappers_pack_exact_info_key_and_request_slots() {
+        let reqs = [
+            MemOpRequest::default(),
+            MemOpRequest {
+                target_cr3: 0x0000_0001_2345_0000,
+                target_addr: 0xFFFF_F800_1234_5678,
+                buf_va: 0x0000_7FF6_ABCD_E000,
+                len: MAX_MEM_OP_LEN,
+                flags: 0,
+            },
+            MemOpRequest {
+                target_cr3: 0x8000_0000_0000_1000,
+                target_addr: 0x0000_0000_FEDC_BA98,
+                buf_va: 0x0000_0002_3456_7000,
+                len: 0x1234,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            },
+        ];
+
+        let responses = [
+            MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32),
+            MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0x1000),
+            MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0),
+            MemOpResponse::from_raw(0x0000_0000_0000_0016),
+            MemOpResponse::from_raw(0x0000_0000_0000_0000),
+        ];
+
+        for req in reqs {
+            for expected_resp in responses {
+                let (p_read, r_read) = capture_single(expected_resp.raw(), || {
+                    // SAFETY: Pure mock transport active; no real `cpuid` issued.
+                    unsafe { mem_read_raw(req) }
+                });
+                assert_eq!(p_read.info.raw(), 0x08A3_B55C_7927_000B);
+                assert_eq!(p_read.info.raw(), LITERAL_INFO_BASE | 11);
+                assert_eq!(p_read.info.hc_type(), Some(HcType::MemRead));
+                assert_eq!(p_read.info.key(), 0x08A3_B55C_7927);
+                assert_eq!(p_read.args, req.to_args());
+                assert_eq!(MemOpRequest::from_args(p_read.args), req);
+                assert_eq!(r_read, expected_resp);
+
+                let (p_write, r_write) = capture_single(expected_resp.raw(), || {
+                    // SAFETY: Pure mock transport active; no real `cpuid` issued.
+                    unsafe { mem_write_raw(req) }
+                });
+                assert_eq!(p_write.info.raw(), 0x08A3_B55C_7927_000C);
+                assert_eq!(p_write.info.raw(), LITERAL_INFO_BASE | 12);
+                assert_eq!(p_write.info.hc_type(), Some(HcType::MemWrite));
+                assert_eq!(p_write.info.key(), 0x08A3_B55C_7927);
+                assert_eq!(p_write.args, req.to_args());
+                assert_eq!(MemOpRequest::from_args(p_write.args), req);
+                assert_eq!(r_write, expected_resp);
+            }
+        }
+    }
+
+    #[test]
+    fn mem_read_and_write_chunk_splitting_at_64kib_boundaries() {
+        let writer_cr3 = 0x0000_0001_1111_0000_u64;
+        let target_cr3 = 0x0000_0002_2222_0000_u64;
+        let base_addr = 0xFFFF_F801_0000_0123_u64;
+
+        let cases: [(usize, &[usize]); 6] = [
+            (0, &[]),
+            (1, &[1]),
+            (MAX_MEM_OP_CHUNK - 1, &[MAX_MEM_OP_CHUNK - 1]),
+            (MAX_MEM_OP_CHUNK, &[MAX_MEM_OP_CHUNK]),
+            (MAX_MEM_OP_CHUNK + 1, &[MAX_MEM_OP_CHUNK, 1]),
+            (
+                2 * MAX_MEM_OP_CHUNK + 17,
+                &[MAX_MEM_OP_CHUNK, MAX_MEM_OP_CHUNK, 17],
+            ),
+        ];
+
+        for (total_len, expected_chunks) in cases {
+            let expected_data: Vec<u8> =
+                (0..total_len).map(|idx| pattern_byte(idx, 0x3A)).collect();
+
+            // 1. mem_read across each boundary size.
+            let read_model = SyntheticModel::new();
+            let read_calls = RefCell::new(Vec::<(u64, MemOpRequest)>::new());
+            let mut read_out = vec![0xEEu8; total_len];
+
+            let read_res = with_synthetic_backend(10, None, &read_model, || {
+                with_mock_transport(
+                    |params| {
+                        // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                        let p = unsafe { *params };
+                        let req = MemOpRequest::from_args(p.args);
+                        assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000B);
+                        assert_eq!(req.target_cr3, target_cr3);
+                        assert_eq!(req.flags, 0);
+                        assert_ne!(req.buf_va, 0);
+                        assert_eq!(req.buf_va % (PAGE_SIZE_USIZE as u64), 0);
+
+                        let offset = usize::try_from(req.target_addr - base_addr).unwrap();
+                        let len = usize::try_from(req.len).unwrap();
+                        let dst: *mut u8 =
+                            core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                        // SAFETY: `mem_read` allocated, pre-touched, locked, and exposed
+                        // writable provenance for `len` bytes with no live Rust references.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                expected_data[offset..offset + len].as_ptr(),
+                                dst,
+                                len,
+                            );
+                        }
+                        read_calls.borrow_mut().push((p.info.raw(), req));
+                        MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                    },
+                    || {
+                        // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                        unsafe { mem_read(writer_cr3, target_cr3, base_addr, &mut read_out) }
+                    },
+                )
+            });
+
+            assert_eq!(read_res, Ok(()), "mem_read total_len={total_len}");
+            assert_eq!(
+                read_out, expected_data,
+                "mem_read data total_len={total_len}"
+            );
+            assert_eq!(read_model.live_count(), 0);
+
+            let recorded_reads = read_calls.into_inner();
+            assert_eq!(recorded_reads.len(), expected_chunks.len());
+            let mut cursor = 0usize;
+            for ((info_raw, req), &expected_len) in
+                recorded_reads.iter().zip(expected_chunks.iter())
+            {
+                assert_eq!(*info_raw, 0x08A3_B55C_7927_000B);
+                assert_eq!(req.target_cr3, target_cr3);
+                assert_eq!(req.target_addr, base_addr + cursor as u64);
+                assert_eq!(req.len, expected_len as u64);
+                assert_eq!(req.flags, 0);
+                cursor += expected_len;
+            }
+
+            // Every chunk must perform Alloc -> Lock -> Free with page-rounded size.
+            let events = read_model.events();
+            assert_eq!(events.len(), expected_chunks.len() * 3);
+            for (chunk_idx, &expected_len) in expected_chunks.iter().enumerate() {
+                let expected_alloc = expected_len.next_multiple_of(PAGE_SIZE_USIZE);
+                match &events[chunk_idx * 3] {
+                    ModelEvent::Alloc { size, .. } => assert_eq!(*size, expected_alloc),
+                    other => panic!("expected Alloc event, got {other:?}"),
+                }
+                match &events[chunk_idx * 3 + 1] {
+                    ModelEvent::Lock { size, result, .. } => {
+                        assert_eq!(*size, expected_alloc);
+                        assert_ne!(*result, 0);
+                    }
+                    other => panic!("expected Lock event, got {other:?}"),
+                }
+                match &events[chunk_idx * 3 + 2] {
+                    ModelEvent::Free { result, .. } => assert_ne!(*result, 0),
+                    other => panic!("expected Free event, got {other:?}"),
+                }
+            }
+
+            // 2. mem_write across each boundary size.
+            let write_model = SyntheticModel::new();
+            let write_calls = RefCell::new(Vec::<(u64, MemOpRequest)>::new());
+            let written_sink = RefCell::new(vec![0u8; total_len]);
+
+            let write_res = with_synthetic_backend(11, None, &write_model, || {
+                with_mock_transport(
+                    |params| {
+                        // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                        let p = unsafe { *params };
+                        let req = MemOpRequest::from_args(p.args);
+                        assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000C);
+                        assert_eq!(req.target_cr3, target_cr3);
+                        assert_eq!(req.flags, 0);
+                        assert_ne!(req.buf_va, 0);
+                        assert_eq!(req.buf_va % (PAGE_SIZE_USIZE as u64), 0);
+
+                        let offset = usize::try_from(req.target_addr - base_addr).unwrap();
+                        let len = usize::try_from(req.len).unwrap();
+                        let src: *const u8 =
+                            core::ptr::with_exposed_provenance(req.buf_va as usize);
+                        // SAFETY: `mem_write` initialized `len` bytes and exposed readable
+                        // provenance with no conflicting `&mut` borrow across the call.
+                        unsafe {
+                            let bytes = core::slice::from_raw_parts(src, len);
+                            written_sink.borrow_mut()[offset..offset + len].copy_from_slice(bytes);
+                        }
+                        write_calls.borrow_mut().push((p.info.raw(), req));
+                        MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                    },
+                    || {
+                        // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                        unsafe { mem_write(writer_cr3, target_cr3, base_addr, &expected_data) }
+                    },
+                )
+            });
+
+            assert_eq!(write_res, Ok(()), "mem_write total_len={total_len}");
+            assert_eq!(
+                written_sink.into_inner(),
+                expected_data,
+                "mem_write data total_len={total_len}"
+            );
+            assert_eq!(write_model.live_count(), 0);
+
+            let recorded_writes = write_calls.into_inner();
+            assert_eq!(recorded_writes.len(), expected_chunks.len());
+            let mut write_cursor = 0usize;
+            for ((info_raw, req), &expected_len) in
+                recorded_writes.iter().zip(expected_chunks.iter())
+            {
+                assert_eq!(*info_raw, 0x08A3_B55C_7927_000C);
+                assert_eq!(req.target_cr3, target_cr3);
+                assert_eq!(req.target_addr, base_addr + write_cursor as u64);
+                assert_eq!(req.len, expected_len as u64);
+                assert_eq!(req.flags, 0);
+                write_cursor += expected_len;
+            }
+            assert_eq!(write_model.events().len(), expected_chunks.len() * 3);
+        }
+    }
+
+    #[test]
+    fn mem_read_and_write_pretouch_every_page_before_lock_and_hypercall() {
+        struct SentinelEntry {
+            ptr: NonNull<u8>,
+            layout: Layout,
+            size: usize,
+        }
+
+        struct PreTouchCheckBackend {
+            live: RefCell<Vec<SentinelEntry>>,
+            locked_pages: Cell<usize>,
+        }
+
+        impl PreTouchCheckBackend {
+            fn new() -> Self {
+                Self {
+                    live: RefCell::new(Vec::new()),
+                    locked_pages: Cell::new(0),
+                }
+            }
+        }
+
+        // SAFETY: Every allocation returned by `virtual_alloc` is a page-aligned, initialized
+        // backing covering `size` bytes that remains live until `virtual_free`.
+        unsafe impl AllocBackend for PreTouchCheckBackend {
+            unsafe fn virtual_alloc(
+                &self,
+                _address: *const c_void,
+                size: usize,
+                _alloc_type: u32,
+                _protect: u32,
+            ) -> *mut c_void {
+                let backing_len = size.next_multiple_of(PAGE_SIZE_USIZE);
+                let layout = Layout::from_size_align(backing_len, PAGE_SIZE_USIZE)
+                    .expect("valid page-aligned layout");
+                // SAFETY: `backing_len >= 4096 > 0`.
+                let raw = unsafe { alloc_zeroed(layout) };
+                let ptr = NonNull::new(raw).expect("host alloc failed");
+                // Seed every byte with non-zero sentinel `0xCC` so `virtual_lock` can verify
+                // that `prepare_chunk_buffer` explicitly wrote `0x00` to every 4 KiB page.
+                // SAFETY: Newly allocated exclusive buffer of `backing_len` bytes.
+                unsafe {
+                    core::ptr::write_bytes(ptr.as_ptr(), 0xCC, backing_len);
+                }
+                self.live
+                    .borrow_mut()
+                    .push(SentinelEntry { ptr, layout, size });
+                ptr.as_ptr().cast::<c_void>()
+            }
+
+            unsafe fn virtual_lock(&self, address: *const c_void, size: usize) -> BOOL {
+                let live = self.live.borrow();
+                let entry = live
+                    .iter()
+                    .find(|e| core::ptr::eq(e.ptr.as_ptr().cast_const(), address.cast::<u8>()))
+                    .expect("virtual_lock must target a live allocation");
+                assert_eq!(entry.size, size);
+                assert_eq!(size % PAGE_SIZE_USIZE, 0);
+
+                let mut pages = 0usize;
+                for page_off in (0..size).step_by(PAGE_SIZE_USIZE) {
+                    // SAFETY: `page_off + 1 < size <= backing_len`; no live Rust slice borrows
+                    // exist during `VirtualAllocBuf::lock`.
+                    let (first_byte, second_byte) = unsafe {
+                        (
+                            *entry.ptr.as_ptr().add(page_off),
+                            *entry.ptr.as_ptr().add(page_off + 1),
+                        )
+                    };
+                    assert_eq!(
+                        first_byte, 0x00,
+                        "page at offset {page_off:#x} was not pre-touched before VirtualLock"
+                    );
+                    assert_eq!(
+                        second_byte,
+                        0xCC,
+                        "sentinel byte at offset {:#x} unexpectedly altered",
+                        page_off + 1
+                    );
+                    pages += 1;
+                }
+                self.locked_pages.set(self.locked_pages.get() + pages);
+                1
+            }
+
+            unsafe fn virtual_free(
+                &self,
+                address: *mut c_void,
+                _size: usize,
+                _free_type: u32,
+            ) -> BOOL {
+                let mut live = self.live.borrow_mut();
+                let idx = live
+                    .iter()
+                    .position(|e| {
+                        core::ptr::eq(
+                            e.ptr.as_ptr().cast_const(),
+                            address.cast::<u8>().cast_const(),
+                        )
+                    })
+                    .expect("virtual_free must target a live allocation");
+                let entry = live.remove(idx);
+                // SAFETY: Allocated with `alloc_zeroed(entry.layout)`.
+                unsafe { dealloc(entry.ptr.as_ptr(), entry.layout) };
+                1
+            }
+        }
+
+        let len = MAX_MEM_OP_CHUNK + 1;
+        let payload: Vec<u8> = (0..len).map(|idx| pattern_byte(idx, 0x71) | 1).collect();
+
+        // Check mem_read pre-touch across 16 pages (chunk 0) + 1 page (chunk 1) = 17 pages.
+        let read_backend = Rc::new(PreTouchCheckBackend::new());
+        let mut read_out = vec![0u8; len];
+        let run_read = || {
+            with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    let chunk_len = usize::try_from(req.len).unwrap();
+                    let dst: *mut u8 = core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                    // Verify every page offset is still zero-touched right at hypercall entry.
+                    for page_off in
+                        (0..chunk_len.next_multiple_of(PAGE_SIZE_USIZE)).step_by(PAGE_SIZE_USIZE)
+                    {
+                        // SAFETY: `dst` covers `chunk_len.next_multiple_of(4096)` bytes.
+                        assert_eq!(unsafe { *dst.add(page_off) }, 0x00);
+                    }
+                    let offset = usize::try_from(req.target_addr - 0x4000).unwrap();
+                    // SAFETY: `dst` has exposed writable provenance for `chunk_len` bytes.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            payload[offset..offset + chunk_len].as_ptr(),
+                            dst,
+                            chunk_len,
+                        );
+                    }
+                    MemOpResponse::new(HcMemStatus::Ok, chunk_len as u32).raw()
+                },
+                || {
+                    // SAFETY: Mock hypercall and custom alloc transports are active.
+                    unsafe { mem_read(0x1000, 0x2000, 0x4000, &mut read_out) }
+                },
+            )
+        };
+        // SAFETY: `PreTouchCheckBackend` upholds `AllocBackend` validity and lifetime invariants.
+        let read_res =
+            unsafe { with_custom_backend(20, None, Rc::clone(&read_backend) as _, run_read) };
+        assert_eq!(read_res, Ok(()));
+        assert_eq!(read_out, payload);
+        assert_eq!(read_backend.locked_pages.get(), 17);
+        assert_eq!(read_backend.live.borrow().len(), 0);
+
+        // Check mem_write pre-touch before VirtualLock AND exact payload preservation at page starts.
+        let write_backend = Rc::new(PreTouchCheckBackend::new());
+        let captured = RefCell::new(vec![0u8; len]);
+        let run_write = || {
+            with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    let chunk_len = usize::try_from(req.len).unwrap();
+                    let offset = usize::try_from(req.target_addr - 0x8000).unwrap();
+                    let src: *const u8 = core::ptr::with_exposed_provenance(req.buf_va as usize);
+                    // SAFETY: `mem_write` initialized `chunk_len` bytes and exposed readable provenance.
+                    let slice = unsafe { core::slice::from_raw_parts(src, chunk_len) };
+                    captured.borrow_mut()[offset..offset + chunk_len].copy_from_slice(slice);
+                    MemOpResponse::new(HcMemStatus::Ok, chunk_len as u32).raw()
+                },
+                || {
+                    // SAFETY: Mock hypercall and custom alloc transports are active.
+                    unsafe { mem_write(0x1000, 0x2000, 0x8000, &payload) }
+                },
+            )
+        };
+        // SAFETY: `PreTouchCheckBackend` upholds `AllocBackend` validity and lifetime invariants.
+        let write_res =
+            unsafe { with_custom_backend(21, None, Rc::clone(&write_backend) as _, run_write) };
+        assert_eq!(write_res, Ok(()));
+        assert_eq!(captured.into_inner(), payload);
+        assert_eq!(write_backend.locked_pages.get(), 17);
+        assert_eq!(write_backend.live.borrow().len(), 0);
+    }
+
+    #[test]
+    fn mem_read_and_write_mid_chunk_failure_reports_cumulative_bytes_and_stops() {
+        let total_len = 2 * MAX_MEM_OP_CHUNK + 512;
+        let base_addr = 0xFFFF_F802_1000_0000_u64;
+        let target_cr3 = 0x0000_0000_003A_B000_u64;
+        let partial_in_chunk_1 = 0x1234_usize;
+
+        let source_data: Vec<u8> = (0..total_len).map(|idx| pattern_byte(idx, 0x55)).collect();
+
+        // A. mem_read: chunk 0 succeeds (64 KiB), chunk 1 fails mid-way with 0x1234 bytes
+        // transferred -> stops before chunk 2, reports cumulative 65536 + 0x1234, copies prefix.
+        let read_model = SyntheticModel::new();
+        let read_call_count = Cell::new(0usize);
+        let mut read_out = vec![0xA5u8; total_len];
+        let expected_err_resp = MemOpResponse::new(
+            HcMemStatus::TargetTranslationFailed,
+            partial_in_chunk_1 as u32,
+        );
+
+        let read_err = with_synthetic_backend(30, None, &read_model, || {
+            with_mock_transport(
+                |params| {
+                    let call_idx = read_call_count.get();
+                    read_call_count.set(call_idx + 1);
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    let dst: *mut u8 = core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                    match call_idx {
+                        0 => {
+                            assert_eq!(req.target_addr, base_addr);
+                            assert_eq!(req.len, MAX_MEM_OP_LEN);
+                            // SAFETY: `dst` has exposed writable provenance for chunk 0.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    source_data[..MAX_MEM_OP_CHUNK].as_ptr(),
+                                    dst,
+                                    MAX_MEM_OP_CHUNK,
+                                );
+                            }
+                            MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32).raw()
+                        }
+                        1 => {
+                            assert_eq!(req.target_addr, base_addr + MAX_MEM_OP_LEN);
+                            assert_eq!(req.len, MAX_MEM_OP_LEN);
+                            // SAFETY: `dst` has exposed writable provenance for partial prefix.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    source_data
+                                        [MAX_MEM_OP_CHUNK..MAX_MEM_OP_CHUNK + partial_in_chunk_1]
+                                        .as_ptr(),
+                                    dst,
+                                    partial_in_chunk_1,
+                                );
+                            }
+                            expected_err_resp.raw()
+                        }
+                        other => panic!("unexpected chunk dispatch #{other} after failure"),
+                    }
+                },
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_read(0x9000, target_cr3, base_addr, &mut read_out) }
+                },
+            )
+        })
+        .expect_err("mid-chunk failure must return Err");
+
+        let expected_cumulative = MAX_MEM_OP_CHUNK + partial_in_chunk_1;
+        assert_eq!(read_call_count.get(), 2);
+        assert_eq!(read_model.live_count(), 0);
+        assert_eq!(
+            read_err,
+            MemOpError {
+                kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+                status: Some(HcMemStatus::TargetTranslationFailed),
+                raw_response: expected_err_resp,
+                bytes_transferred: expected_cumulative,
+            }
+        );
+        assert!(!read_err.is_attachment_not_present());
+        assert_eq!(
+            &read_out[..expected_cumulative],
+            &source_data[..expected_cumulative]
+        );
+        assert!(
+            read_out[expected_cumulative..].iter().all(|&b| b == 0xA5),
+            "tail bytes beyond partial failure must remain untouched"
+        );
+
+        // B. mem_write: chunk 0 succeeds (64 KiB), chunk 1 fails with BufferTranslationFailed
+        // and 0x2000 partial bytes -> stops before chunk 2, reports 65536 + 0x2000.
+        let write_model = SyntheticModel::new();
+        let write_call_count = Cell::new(0usize);
+        let write_err_resp = MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0x2000);
+
+        let write_err = with_synthetic_backend(31, None, &write_model, || {
+            with_mock_transport(
+                |params| {
+                    let call_idx = write_call_count.get();
+                    write_call_count.set(call_idx + 1);
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    match call_idx {
+                        0 => {
+                            assert_eq!(req.len, MAX_MEM_OP_LEN);
+                            MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32).raw()
+                        }
+                        1 => {
+                            assert_eq!(req.target_addr, base_addr + MAX_MEM_OP_LEN);
+                            assert_eq!(req.len, MAX_MEM_OP_LEN);
+                            write_err_resp.raw()
+                        }
+                        other => panic!("unexpected chunk dispatch #{other} after failure"),
+                    }
+                },
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_write(0x9000, target_cr3, base_addr, &source_data) }
+                },
+            )
+        })
+        .expect_err("mid-chunk write failure must return Err");
+
+        assert_eq!(write_call_count.get(), 2);
+        assert_eq!(write_model.live_count(), 0);
+        assert_eq!(
+            write_err,
+            MemOpError {
+                kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed),
+                status: Some(HcMemStatus::BufferTranslationFailed),
+                raw_response: write_err_resp,
+                bytes_transferred: MAX_MEM_OP_CHUNK + 0x2000,
+            }
+        );
+
+        // C. Short Ok transfer on chunk 1, over-reported error count clamping, and unknown status.
+        let short_model = SyntheticModel::new();
+        let short_step = Cell::new(0usize);
+        let mut short_buf = vec![0xBBu8; MAX_MEM_OP_CHUNK + 8192];
+        let short_resp = MemOpResponse::new(HcMemStatus::Ok, 4096);
+        let short_err = with_synthetic_backend(32, None, &short_model, || {
+            with_mock_transport(
+                |_params| {
+                    let step = short_step.get();
+                    short_step.set(step + 1);
+                    if step == 0 {
+                        MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32).raw()
+                    } else {
+                        short_resp.raw()
+                    }
+                },
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_read(0x9000, target_cr3, base_addr, &mut short_buf) }
+                },
+            )
+        })
+        .expect_err("short Ok transfer must fail");
+        assert_eq!(short_model.live_count(), 0);
+        assert_eq!(
+            short_err,
+            MemOpError {
+                kind: MemOpErrorKind::UnexpectedByteCount {
+                    expected: 8192,
+                    actual: 4096,
+                },
+                status: Some(HcMemStatus::Ok),
+                raw_response: short_resp,
+                bytes_transferred: MAX_MEM_OP_CHUNK + 4096,
+            }
+        );
+
+        // Over-reported partial count on error status clamps to chunk_len without panic.
+        let clamp_model = SyntheticModel::new();
+        let mut tiny_buf = [0xCCu8; 32];
+        let over_err_resp = MemOpResponse::new(HcMemStatus::TargetTranslationFailed, u32::MAX);
+        let clamp_err = with_synthetic_backend(33, None, &clamp_model, || {
+            with_mock_transport(
+                |_params| over_err_resp.raw(),
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_read(0x9000, target_cr3, base_addr, &mut tiny_buf) }
+                },
+            )
+        })
+        .expect_err("error status with over-reported bytes must return Err");
+        assert_eq!(clamp_model.live_count(), 0);
+        assert_eq!(clamp_err.bytes_transferred, 32);
+        assert_eq!(clamp_err.raw_response, over_err_resp);
+
+        // Over-reported Ok byte count does not panic and does not advance bytes_transferred.
+        let over_ok_model = SyntheticModel::new();
+        let over_ok_resp = MemOpResponse::new(HcMemStatus::Ok, 128);
+        let over_ok_err = with_synthetic_backend(34, None, &over_ok_model, || {
+            with_mock_transport(
+                |_params| over_ok_resp.raw(),
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_write(0x9000, target_cr3, base_addr, &[1u8; 32]) }
+                },
+            )
+        })
+        .expect_err("Ok with over-reported bytes must fail");
+        assert_eq!(over_ok_model.live_count(), 0);
+        assert_eq!(
+            over_ok_err,
+            MemOpError {
+                kind: MemOpErrorKind::UnexpectedByteCount {
+                    expected: 32,
+                    actual: 128,
+                },
+                status: Some(HcMemStatus::Ok),
+                raw_response: over_ok_resp,
+                bytes_transferred: 0,
+            }
+        );
+
+        // Acknowledged response with unknown status discriminant is not "attachment not present".
+        let unknown_model = SyntheticModel::new();
+        let unknown_resp = MemOpResponse::from_raw(MEM_OP_RESP_ACK_BIT | 0x0042);
+        let unknown_err = with_synthetic_backend(35, None, &unknown_model, || {
+            with_mock_transport(
+                |_params| unknown_resp.raw(),
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_write(0x9000, target_cr3, base_addr, &[0x99u8; 16]) }
+                },
+            )
+        })
+        .expect_err("unknown status discriminant must fail");
+        assert_eq!(unknown_model.live_count(), 0);
+        assert!(!unknown_err.is_attachment_not_present());
+        assert_eq!(
+            unknown_err,
+            MemOpError {
+                kind: MemOpErrorKind::UnknownStatus(0x0042),
+                status: None,
+                raw_response: unknown_resp,
+                bytes_transferred: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn mem_read_and_write_unacknowledged_leaf0_treated_as_attachment_not_present() {
+        // Raw hardware `cpuid` leaf-0 values (bit 31 clear), plus an unacknowledged value with
+        // non-zero upper 32 bits that must NEVER be counted as transferred bytes.
+        let unacked_values: [u64; 6] = [
+            0x0000_0000_0000_0000,
+            0x0000_0000_0000_0001,
+            0x0000_0000_0000_000D,
+            0x0000_0000_0000_0016,
+            0x0000_0000_0000_0020,
+            (4096_u64 << MEM_OP_RESP_BYTES_SHIFT) | (HcMemStatus::Ok as u64),
+        ];
+
+        for raw_leaf0 in unacked_values {
+            let expected_resp = MemOpResponse::from_raw(raw_leaf0);
+            assert!(!expected_resp.is_acknowledged());
+            assert_eq!(expected_resp.status(), None);
+
+            // Chunk-0 unacknowledged on mem_read (multi-chunk request stops at chunk 0).
+            let read_model = SyntheticModel::new();
+            let read_calls = Cell::new(0usize);
+            let mut out = vec![0x5Au8; MAX_MEM_OP_CHUNK + 64];
+            let read_err = with_synthetic_backend(40, None, &read_model, || {
+                with_mock_transport(
+                    |_params| {
+                        read_calls.set(read_calls.get() + 1);
+                        raw_leaf0
+                    },
+                    || {
+                        // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                        unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut out) }
+                    },
+                )
+            })
+            .expect_err("unacknowledged leaf-0 response must fail mem_read");
+
+            assert_eq!(read_calls.get(), 1);
+            assert_eq!(read_model.live_count(), 0);
+            assert!(read_err.is_attachment_not_present());
+            assert_eq!(
+                read_err,
+                MemOpError {
+                    kind: MemOpErrorKind::AttachmentNotPresent,
+                    status: None,
+                    raw_response: expected_resp,
+                    bytes_transferred: 0,
+                }
+            );
+            assert!(
+                read_err.to_string().contains("attachment not present"),
+                "Display should describe attachment not present: {read_err}"
+            );
+            assert!(out.iter().all(|&b| b == 0x5A));
+
+            // Chunk-1 unacknowledged on mem_write after chunk 0 succeeded:
+            // cumulative bytes_transferred must remain 65536 (never adding unacked high bits).
+            let write_model = SyntheticModel::new();
+            let write_calls = Cell::new(0usize);
+            let input = vec![0x3Cu8; MAX_MEM_OP_CHUNK + 64];
+            let write_err = with_synthetic_backend(41, None, &write_model, || {
+                with_mock_transport(
+                    |_params| {
+                        let idx = write_calls.get();
+                        write_calls.set(idx + 1);
+                        if idx == 0 {
+                            MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32).raw()
+                        } else {
+                            raw_leaf0
+                        }
+                    },
+                    || {
+                        // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                        unsafe { mem_write(0x1000, 0x2000, 0x3000, &input) }
+                    },
+                )
+            })
+            .expect_err("unacknowledged leaf-0 response on chunk 1 must fail mem_write");
+
+            assert_eq!(write_calls.get(), 2);
+            assert_eq!(write_model.live_count(), 0);
+            assert!(write_err.is_attachment_not_present());
+            assert_eq!(
+                write_err,
+                MemOpError {
+                    kind: MemOpErrorKind::AttachmentNotPresent,
+                    status: None,
+                    raw_response: expected_resp,
+                    bytes_transferred: MAX_MEM_OP_CHUNK,
+                }
+            );
+            assert!(write_err.to_string().contains("attachment not present"));
+        }
+    }
+
+    #[test]
+    fn mem_read_and_write_local_alloc_lock_overflow_and_native_transport() {
+        // 1. Local VirtualAlloc failure before hypercall dispatch.
+        let alloc_fail_model = SyntheticModel::new();
+        alloc_fail_model.set_force_alloc_null(true);
+        let calls = Cell::new(0usize);
+        let mut buf = [0u8; 64];
+        let alloc_err = with_synthetic_backend(50, None, &alloc_fail_model, || {
+            with_mock_transport(
+                |_params| {
+                    calls.set(calls.get() + 1);
+                    MemOpResponse::new(HcMemStatus::Ok, 64).raw()
+                },
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut buf) }
+                },
+            )
+        })
+        .expect_err("alloc failure must return Err");
+        assert_eq!(calls.get(), 0);
+        assert_eq!(alloc_fail_model.live_count(), 0);
+        assert!(!alloc_err.is_attachment_not_present());
+        assert_eq!(alloc_err.kind, MemOpErrorKind::LocalAllocFailed);
+        assert_eq!(alloc_err.status, None);
+        assert_eq!(alloc_err.raw_response, MemOpResponse(0));
+        assert_eq!(alloc_err.bytes_transferred, 0);
+
+        // 2. Local VirtualLock failure on chunk 1 after chunk 0 succeeded.
+        let lock_fail_model = SyntheticModel::new();
+        lock_fail_model.push_lock_result(1);
+        lock_fail_model.push_lock_result(0);
+        let lock_calls = Cell::new(0usize);
+        let data = vec![0x77u8; MAX_MEM_OP_CHUNK + 1];
+        let lock_err = with_synthetic_backend(51, None, &lock_fail_model, || {
+            with_mock_transport(
+                |_params| {
+                    lock_calls.set(lock_calls.get() + 1);
+                    MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32).raw()
+                },
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_write(0x1000, 0x2000, 0x3000, &data) }
+                },
+            )
+        })
+        .expect_err("chunk-1 lock failure must return Err");
+        assert_eq!(lock_calls.get(), 1);
+        assert_eq!(lock_fail_model.live_count(), 0);
+        assert!(!lock_err.is_attachment_not_present());
+        assert_eq!(lock_err.kind, MemOpErrorKind::LocalLockFailed);
+        assert_eq!(lock_err.bytes_transferred, MAX_MEM_OP_CHUNK);
+
+        // 3. Target address wraparound rejected before any allocation or hypercall.
+        let ovf_model = SyntheticModel::new();
+        let ovf_calls = Cell::new(0usize);
+        let ovf_err = with_synthetic_backend(52, None, &ovf_model, || {
+            with_mock_transport(
+                |_params| {
+                    ovf_calls.set(ovf_calls.get() + 1);
+                    0
+                },
+                || {
+                    // SAFETY: Mock hypercall and synthetic alloc transports are active.
+                    unsafe { mem_read(0x1000, 0x2000, u64::MAX - 3, &mut [0u8; 8]) }
+                },
+            )
+        })
+        .expect_err("wrapping target span must fail with AddressOverflow");
+        assert_eq!(ovf_calls.get(), 0);
+        assert!(ovf_model.events().is_empty());
+        assert_eq!(ovf_err.kind, MemOpErrorKind::AddressOverflow);
+        assert_eq!(ovf_err.bytes_transferred, 0);
+
+        // 4. Native Windows VirtualAlloc/VirtualLock/VirtualFree (or synthetic under Miri)
+        // end-to-end round-trip across the 64 KiB + 1 chunk boundary.
+        let len = MAX_MEM_OP_CHUNK + 1;
+        let expected: Vec<u8> = (0..len).map(|i| pattern_byte(i, 0xA9)).collect();
+        let mut read_out = vec![0u8; len];
+        let written = RefCell::new(vec![0u8; len]);
+
+        let (r_res, w_res) = with_default_alloc_transport(|| {
+            let r = with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    assert_eq!(req.buf_va % (PAGE_SIZE_USIZE as u64), 0);
+                    let off = usize::try_from(req.target_addr - 0x10_0000).unwrap();
+                    let n = usize::try_from(req.len).unwrap();
+                    let dst: *mut u8 = core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                    // SAFETY: `mem_read` exposed writable provenance for `n` bytes.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(expected[off..off + n].as_ptr(), dst, n);
+                    }
+                    MemOpResponse::new(HcMemStatus::Ok, n as u32).raw()
+                },
+                || {
+                    // SAFETY: Mock hypercall transport and default alloc transport are active.
+                    unsafe { mem_read(0x1000, 0x2000, 0x10_0000, &mut read_out) }
+                },
+            );
+            let w = with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    assert_eq!(req.buf_va % (PAGE_SIZE_USIZE as u64), 0);
+                    let off = usize::try_from(req.target_addr - 0x20_0000).unwrap();
+                    let n = usize::try_from(req.len).unwrap();
+                    let src: *const u8 = core::ptr::with_exposed_provenance(req.buf_va as usize);
+                    // SAFETY: `mem_write` exposed readable provenance for `n` bytes.
+                    let slice = unsafe { core::slice::from_raw_parts(src, n) };
+                    written.borrow_mut()[off..off + n].copy_from_slice(slice);
+                    MemOpResponse::new(HcMemStatus::Ok, n as u32).raw()
+                },
+                || {
+                    // SAFETY: Mock hypercall transport and default alloc transport are active.
+                    unsafe { mem_write(0x1000, 0x2000, 0x20_0000, &expected) }
+                },
+            );
+            (r, w)
+        });
+        assert_eq!(r_res, Ok(()));
+        assert_eq!(w_res, Ok(()));
+        assert_eq!(read_out, expected);
+        assert_eq!(written.into_inner(), expected);
+    }
+
+    #[test]
+    fn mem_read_locked_and_write_locked_use_caller_buffer_with_zero_extra_allocs() {
+        let model = SyntheticModel::new();
+        let target_cr3 = 0x0000_0000_005A_B000_u64;
+        let base_addr = 0xFFFF_F803_0000_0000_u64;
+
+        with_synthetic_backend(60, None, &model, || {
+            // 1. Empty slice and address overflow perform zero hypercalls and zero allocations.
+            let calls = Cell::new(0usize);
+            with_mock_transport(
+                |_params| {
+                    calls.set(calls.get() + 1);
+                    0
+                },
+                || {
+                    // SAFETY: Empty slices perform zero hypercalls or memory accesses.
+                    assert_eq!(unsafe { mem_read_locked(0x1000, target_cr3, base_addr, &mut []) }, Ok(()));
+                    // SAFETY: Empty slices perform zero hypercalls or memory accesses.
+                    assert_eq!(unsafe { mem_write_locked(0x1000, target_cr3, base_addr, &[]) }, Ok(()));
+                    let mut small = [0u8; 8];
+                    // SAFETY: Overflow check rejects before hypercall dispatch.
+                    let ovf_r = unsafe { mem_read_locked(0x1000, target_cr3, u64::MAX - 3, &mut small) }
+                        .unwrap_err();
+                    assert_eq!(ovf_r.kind, MemOpErrorKind::AddressOverflow);
+                    assert_eq!(ovf_r.bytes_transferred, 0);
+                    // SAFETY: Overflow check rejects before hypercall dispatch.
+                    let ovf_w = unsafe { mem_write_locked(0x1000, target_cr3, u64::MAX - 3, &small) }
+                        .unwrap_err();
+                    assert_eq!(ovf_w.kind, MemOpErrorKind::AddressOverflow);
+                    assert_eq!(ovf_w.bytes_transferred, 0);
+                },
+            );
+            assert_eq!(calls.get(), 0);
+            assert!(model.events().is_empty());
+
+            // 2. Single-chunk caller-provided locked buffer (64 KiB): ZERO additional allocs/locks.
+            let chunk_len = MAX_MEM_OP_CHUNK;
+            let expected: Vec<u8> = (0..chunk_len).map(|i| pattern_byte(i, 0x3D)).collect();
+            let mut caller_buf = crate::nt::alloc::VirtualAllocBuf::new(chunk_len).expect("alloc");
+            assert!(caller_buf.lock());
+            let caller_base = caller_buf.as_ptr().addr() as u64;
+            let events_after_caller_setup = model.events().len();
+            assert_eq!(events_after_caller_setup, 2); // 1 Alloc + 1 Lock
+
+            // Read directly into caller_buf via mem_read_locked.
+            let read_buf_vas = RefCell::new(Vec::new());
+            let read_res = with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let p = unsafe { *params };
+                    assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000B);
+                    let req = MemOpRequest::from_args(p.args);
+                    assert_eq!(req.target_cr3, target_cr3);
+                    assert_eq!(req.target_addr, base_addr);
+                    assert_eq!(req.len, chunk_len as u64);
+                    assert_eq!(req.flags, 0);
+                    read_buf_vas.borrow_mut().push(req.buf_va);
+                    let dst: *mut u8 = core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                    // SAFETY: `mem_read_locked` exposed writable provenance for `chunk_len` bytes.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(expected.as_ptr(), dst, chunk_len);
+                    }
+                    MemOpResponse::new(HcMemStatus::Ok, chunk_len as u32).raw()
+                },
+                || {
+                    let slice = caller_buf.try_as_mut_slice().expect("rw slice");
+                    // SAFETY: Mock transport active; `slice` is locked and resident.
+                    unsafe { mem_read_locked(0x1000, target_cr3, base_addr, slice) }
+                },
+            );
+            assert_eq!(read_res, Ok(()));
+            assert_eq!(read_buf_vas.into_inner(), vec![caller_base]);
+            assert_eq!(caller_buf.as_slice(), expected.as_slice());
+            assert_eq!(
+                model.events().len(),
+                events_after_caller_setup,
+                "mem_read_locked must perform zero local allocations or locks"
+            );
+
+            // Write directly from caller_buf via mem_write_locked.
+            let written = RefCell::new(vec![0u8; chunk_len]);
+            let write_buf_vas = RefCell::new(Vec::new());
+            let write_res = with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let p = unsafe { *params };
+                    assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000C);
+                    let req = MemOpRequest::from_args(p.args);
+                    assert_eq!(req.target_cr3, target_cr3);
+                    assert_eq!(req.target_addr, base_addr + 0x10_0000);
+                    assert_eq!(req.len, chunk_len as u64);
+                    assert_eq!(req.flags, 0);
+                    write_buf_vas.borrow_mut().push(req.buf_va);
+                    let src: *const u8 = core::ptr::with_exposed_provenance(req.buf_va as usize);
+                    // SAFETY: `mem_write_locked` exposed readable provenance for `chunk_len` bytes.
+                    let bytes = unsafe { core::slice::from_raw_parts(src, chunk_len) };
+                    written.borrow_mut().copy_from_slice(bytes);
+                    MemOpResponse::new(HcMemStatus::Ok, chunk_len as u32).raw()
+                },
+                || {
+                    let slice = caller_buf.as_slice();
+                    // SAFETY: Mock transport active; `slice` is locked and resident.
+                    unsafe { mem_write_locked(0x1000, target_cr3, base_addr + 0x10_0000, slice) }
+                },
+            );
+            assert_eq!(write_res, Ok(()));
+            assert_eq!(write_buf_vas.into_inner(), vec![caller_base]);
+            assert_eq!(written.into_inner(), expected);
+            assert_eq!(
+                model.events().len(),
+                events_after_caller_setup,
+                "mem_write_locked must perform zero local allocations or locks"
+            );
+
+            // 3. Unacknowledged leaf-0 response and partial error still classify identically
+            //    with zero extra allocations.
+            let unacked = with_mock_transport(
+                |_params| 0x0000_0000_0000_0020_u64,
+                || {
+                    let slice = caller_buf.try_as_mut_slice().expect("rw slice");
+                    // SAFETY: Mock transport active; `slice` is locked and resident.
+                    unsafe { mem_read_locked(0x1000, target_cr3, base_addr, &mut slice[..4096]) }
+                },
+            )
+            .unwrap_err();
+            assert!(unacked.is_attachment_not_present());
+            assert_eq!(unacked.bytes_transferred, 0);
+
+            let partial_err = with_mock_transport(
+                |_params| MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 1024).raw(),
+                || {
+                    let slice = caller_buf.as_slice();
+                    // SAFETY: Mock transport active; `slice` is locked and resident.
+                    unsafe { mem_write_locked(0x1000, target_cr3, base_addr, &slice[..4096]) }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                partial_err.kind,
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed)
+            );
+            assert_eq!(partial_err.bytes_transferred, 1024);
+            assert_eq!(model.events().len(), events_after_caller_setup);
+
+            drop(caller_buf);
+        });
+        assert_eq!(model.live_count(), 0);
+        // Exactly 1 Alloc + 1 Lock + 1 Free total across all calls.
+        assert_eq!(model.events().len(), 3);
     }
 }

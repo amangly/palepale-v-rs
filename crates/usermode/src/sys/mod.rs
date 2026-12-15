@@ -7,6 +7,9 @@ pub mod diagnose;
 pub mod diagnose_output;
 pub mod dump;
 pub mod kernel;
+pub mod lifecycle;
+pub mod process;
+pub mod session;
 
 const HOOK_DISABLED_ERR: &str = "sys::init: hook subsystem disabled";
 

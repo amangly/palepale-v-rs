@@ -27,6 +27,7 @@ pub mod split;
 
 pub use deep_copy::deep_copy;
 pub use split::{MergeOutcome, find_split_leaf, merge};
+pub(in crate::slat) use split::merge_with_state;
 
 use crate::arch::{
     SlatPml4e,
@@ -440,13 +441,14 @@ mod tests {
     }
 
     /// Independent literal architectural leaf-NX expectation (`docs/PORTING.md` §5 #36):
-    /// clears Intel EPT execute bit 2 (`raw & !(1 << 2)`) or sets AMD NPT execute-disable bit 63
-    /// (`raw | (1 << 63)`), preserving every other bit without calling production permission helpers.
+    /// clears Intel EPT execute bit 2 AND MBEC user-mode-execute bit 10 (`raw & !((1 << 2) | (1 << 10))`)
+    /// or sets AMD NPT execute-disable bit 63 (`raw | (1 << 63)`), preserving every other bit
+    /// without calling production permission helpers.
     fn clear_execute_expected<E: Into<u64>>(ent: E) -> u64 {
         let raw: u64 = ent.into();
         #[cfg(feature = "intel")]
         {
-            raw & !(1u64 << 2)
+            raw & !((1u64 << 2) | (1u64 << 10))
         }
         #[cfg(feature = "amd")]
         {

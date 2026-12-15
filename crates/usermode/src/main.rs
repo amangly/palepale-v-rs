@@ -3,11 +3,13 @@
 //! Reference source: `reference-hyper-reV/usermode/src/main.cpp`.
 //!
 //! Enforces `docs/PORTING.md` §5 #2, #16, and #71 (`docs/LIFETIMES.tsv`):
-//! - Zero global `static` owners with `Drop`; all hook, arena, and kernel state lives in an
-//!   owned [`AppState`] on the entry-point stack frame.
-//! - Field declaration order (`hooks` -> `arena` -> `kernel`) ensures deterministic top-to-bottom
-//!   `Drop` removes every active SLAT shadow hook strictly before tearing down the `ntoskrnl`
-//!   `Pad` arena on both normal exit and panic unwind.
+//! - Zero global `static` owners with `Drop`; all hook, arena, session, lifecycle, and kernel
+//!   state lives in an owned [`AppState`] on the entry-point stack frame.
+//! - Field declaration order (`hooks` -> `arena` -> `sessions` -> `lifecycle` -> `kernel`) ensures
+//!   deterministic top-to-bottom `Drop` removes every active SLAT shadow hook strictly before
+//!   tearing down the `ntoskrnl` `Pad` arena, then closes any active target-process session and
+//!   tears down the target lifecycle controller before dropping the kernel metadata cache on both
+//!   normal exit and panic unwind.
 //! - All six [`StartupMode`] dispatch paths preserve reference outputs, exit codes
 //!   (`0, 1, 2, 3, 4, 64`), binary stdio configuration, ready-banner flush, and lazy arena
 //!   initialization in bridge mode.
@@ -22,15 +24,42 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use shared::log::LogEntry;
 use usermode::cmd::{self, CommandBackend};
 use usermode::hook::{HookArena, HookManager, Shadow};
+use usermode::hypercall;
+use usermode::nt::launch::LaunchSpec;
+use usermode::nt::process::ProcessModule;
+use usermode::nt::thread::AlignedContext;
 use usermode::script;
 use usermode::startup::{self, StartupMode};
 use usermode::sys;
 use usermode::sys::kernel::KernelState;
-use usermode::hypercall;
+use usermode::sys::lifecycle::{
+    AttachTarget, LifecycleCancelHandle, LifecycleController, LifecycleEvent, LifecyclePhase,
+    LifecyclePolicy, LifecycleSnapshot, LifecycleTeardownReport, LoadedModuleReady, ModuleLoadSpec,
+};
+use usermode::sys::session::{
+    InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionError, SessionManager, SessionStatus,
+    TargetSession, TeardownReport,
+};
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 #[cfg(windows)]
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
     SetConsoleCtrlHandler,
+};
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::System::Diagnostics::Debug::SetThreadContext;
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFreeEx};
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenProcess, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROCESS_VM_OPERATION, ResumeThread, SetEvent, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME,
+    TerminateProcess, WaitForSingleObject,
 };
 #[cfg(windows)]
 use windows_sys::core::BOOL;
@@ -46,22 +75,40 @@ const BRIDGE_READY_BANNER: &[u8] = b"@hyperrev:ready:1\n";
 ///    freeing their backing pages.
 /// 2. `arena` drops second, removing the `ntoskrnl` `Pad` shadow hook and freeing its backing
 ///    page only after no active hook jumps into it.
-/// 3. `kernel` drops last (plain metadata cache).
+/// 3. `sessions` drops third, deterministically closing any standalone target-process session
+///    (restoring suspended threads, unloading recorded DLLs LIFO, releasing remote regions LIFO,
+///    and closing OS handles).
+/// 4. `lifecycle` drops fourth, deterministically tearing down the [`LifecycleController`]
+///    (canceling waits, stopping/joining the exit monitor thread, signaling stop events LIFO with
+///    bounded grace wait, closing any lifecycle-owned session, and enforcing launch job/terminate
+///    policy) before dropping kernel metadata.
+/// 5. `kernel` drops last (plain metadata cache).
 #[derive(Debug, Default)]
-pub struct AppState<H = HookManager, A = HookArena, K = KernelState> {
+pub struct AppState<
+    H = HookManager,
+    A = HookArena,
+    S = SessionManager,
+    L = LifecycleController,
+    K = KernelState,
+> {
     pub hooks: H,
     pub arena: A,
+    pub sessions: S,
+    pub lifecycle: L,
     pub kernel: K,
 }
 
 impl AppState {
     /// Creates an empty owned [`AppState`] with no installed hooks, an uninitialized stub
-    /// arena, and an empty kernel metadata cache.
+    /// arena, no active target session, an idle lifecycle controller, and an empty kernel metadata
+    /// cache.
     #[must_use]
     pub fn new() -> Self {
         Self {
             hooks: HookManager::new(),
             arena: HookArena::new(),
+            sessions: SessionManager::new(),
+            lifecycle: LifecycleController::new(),
             kernel: KernelState::new(),
         }
     }
@@ -253,41 +300,807 @@ impl ActiveHookRegistry {
     }
 
     /// Marks teardown active and disarms every tracked SLAT hook in strict `hooks` -> `arena`
-    /// order, draining entries before invoking `hook_remove` so repeated events never issue
-    /// duplicate removals.
+    /// order, draining entries and deduplicating shared page GPAs before invoking `hook_remove`
+    /// so shared pages and repeated events never issue duplicate removals.
     fn emergency_teardown(&mut self) -> usize {
         self.tearing_down = true;
         let hooks = core::mem::take(&mut self.hooks);
         let arena_gpa = self.arena_gpa.take();
 
-        let mut removed = 0usize;
+        let mut removed_gpas = Vec::new();
         for hook in hooks {
-            if hook.target_gpa != 0 {
+            if hook.target_gpa != 0 && !removed_gpas.contains(&hook.target_gpa) {
                 self.invoke_hook_remove(hook.target_gpa);
-                removed += 1;
+                removed_gpas.push(hook.target_gpa);
             }
-            if let Some(overflow_gpa) = hook.overflow_gpa {
-                if overflow_gpa != 0 {
-                    self.invoke_hook_remove(overflow_gpa);
-                    removed += 1;
+            if let Some(overflow_gpa) = hook.overflow_gpa
+                && overflow_gpa != 0
+                && !removed_gpas.contains(&overflow_gpa)
+            {
+                self.invoke_hook_remove(overflow_gpa);
+                removed_gpas.push(overflow_gpa);
+            }
+        }
+        if let Some(pad_gpa) = arena_gpa
+            && pad_gpa != 0
+            && !removed_gpas.contains(&pad_gpa)
+        {
+            self.invoke_hook_remove(pad_gpa);
+            removed_gpas.push(pad_gpa);
+        }
+        removed_gpas.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MirroredSuspendedThread {
+    tid: u32,
+    saved_context: Option<Box<AlignedContext>>,
+}
+
+/// Process-global synchronized mirror of live target-session cleanup metadata (plain PID,
+/// creation timestamp for PID-reuse validation, optional suspended thread ID/saved context,
+/// and tracked remote region base addresses).
+///
+/// Mirrors the same soundness architecture as [`ActiveHookRegistry`]: the control-handler
+/// thread never aliases stack-owned [`AppState`] or its `OwnedProcessHandle`; instead, on a
+/// console control event it runs strictly AFTER SLAT hook emergency teardown, opens a fresh
+/// local Win32 handle to `pid`, verifies `creation_time` and liveness, restores/resumes any
+/// suspended thread, re-verifies liveness, and releases tracked remote regions in strict LIFO
+/// order before returning `FALSE` so Windows terminates the process.
+#[derive(Debug, Clone)]
+struct MirroredSession {
+    pid: u32,
+    creation_time: u64,
+    suspended_thread: Option<MirroredSuspendedThread>,
+    regions: Vec<u64>,
+}
+
+impl MirroredSession {
+    #[cfg_attr(all(test, miri), allow(dead_code))]
+    fn from_session(session: &TargetSession) -> Self {
+        let suspended_thread = session.thread_guard().and_then(|guard| {
+            if !guard.is_suspended() && !guard.is_context_modified() {
+                return None;
+            }
+            let saved_context = guard
+                .is_context_modified()
+                .then(|| Box::new(*guard.saved_context()));
+            Some(MirroredSuspendedThread {
+                tid: guard.tid(),
+                saved_context,
+            })
+        });
+        Self {
+            pid: session.pid(),
+            creation_time: session.creation_time(),
+            suspended_thread,
+            regions: session.regions().iter().map(|r| r.base()).collect(),
+        }
+    }
+}
+
+trait EmergencySessionOps {
+    fn open_process(&mut self, pid: u32, expected_creation_time: u64) -> bool;
+    fn is_process_alive(&mut self) -> bool;
+    fn resume_thread(&mut self, tid: u32, saved_context: Option<&AlignedContext>) -> bool;
+    fn free_region(&mut self, base: u64) -> bool;
+}
+
+/// Executes best-effort emergency session teardown using `ops`: verifies process identity and
+/// liveness, resumes any suspended thread first (restoring context if modified), re-verifies
+/// liveness, and frees tracked remote regions in strict LIFO order.
+fn run_emergency_session_teardown(
+    snapshot: &MirroredSession,
+    ops: &mut dyn EmergencySessionOps,
+) -> bool {
+    if snapshot.pid == 0 {
+        return false;
+    }
+    let has_thread = snapshot
+        .suspended_thread
+        .as_ref()
+        .is_some_and(|t| t.tid != 0);
+    let has_regions = snapshot.regions.iter().any(|&base| base != 0);
+    if !has_thread && !has_regions {
+        return true;
+    }
+    if !ops.open_process(snapshot.pid, snapshot.creation_time) {
+        return false;
+    }
+    if !ops.is_process_alive() {
+        return false;
+    }
+
+    let mut resumed_thread = false;
+    if let Some(thread) = snapshot.suspended_thread.as_ref()
+        && thread.tid != 0
+    {
+        let _ = ops.resume_thread(thread.tid, thread.saved_context.as_deref());
+        resumed_thread = true;
+    }
+
+    if resumed_thread && !ops.is_process_alive() {
+        return true;
+    }
+
+    for &base in snapshot.regions.iter().rev() {
+        if base != 0 {
+            let _ = ops.free_region(base);
+        }
+    }
+    true
+}
+
+#[cfg(all(windows, not(miri)))]
+struct CloseOnDrop(HANDLE);
+
+#[cfg(all(windows, not(miri)))]
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            let h = self.0;
+            self.0 = core::ptr::null_mut();
+            // SAFETY: `h` is a locally opened OS handle owned solely by this guard.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+struct NativeEmergencySessionOps {
+    process: Option<CloseOnDrop>,
+}
+
+#[cfg(all(windows, not(miri)))]
+impl NativeEmergencySessionOps {
+    const fn new() -> Self {
+        Self { process: None }
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+impl EmergencySessionOps for NativeEmergencySessionOps {
+    fn open_process(&mut self, pid: u32, expected_creation_time: u64) -> bool {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_OPERATION | PROCESS_SYNCHRONIZE;
+        // SAFETY: Plain Win32 `OpenProcess` acquiring a fresh local handle on the ctrl thread.
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let guard = CloseOnDrop(raw);
+        if expected_creation_time != 0 {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            // SAFETY: `guard.0` is an open process handle and all four `FILETIME` pointers are valid.
+            let ok = unsafe {
+                GetProcessTimes(
+                    guard.0,
+                    &raw mut creation,
+                    &raw mut exit,
+                    &raw mut kernel,
+                    &raw mut user,
+                )
+            };
+            if ok == 0 {
+                return false;
+            }
+            let observed =
+                ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            if observed != expected_creation_time {
+                return false;
+            }
+        }
+        self.process = Some(guard);
+        true
+    }
+
+    fn is_process_alive(&mut self) -> bool {
+        let Some(proc_guard) = self.process.as_ref() else {
+            return false;
+        };
+        let mut code: u32 = 0;
+        // SAFETY: `proc_guard.0` is a live process handle owned by `self`.
+        let ok = unsafe { GetExitCodeProcess(proc_guard.0, &raw mut code) };
+        if ok == 0 || code != STILL_ACTIVE as u32 {
+            return false;
+        }
+        // SAFETY: Zero-timeout liveness probe disambiguating exit code 259 (`STILL_ACTIVE`).
+        match unsafe { WaitForSingleObject(proc_guard.0, 0) } {
+            WAIT_TIMEOUT => true,
+            WAIT_OBJECT_0 => false,
+            _ => false,
+        }
+    }
+
+    fn resume_thread(&mut self, tid: u32, saved_context: Option<&AlignedContext>) -> bool {
+        let desired = if saved_context.is_some() {
+            THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT
+        } else {
+            THREAD_SUSPEND_RESUME
+        };
+        // SAFETY: Opens a fresh local handle to `tid` on the control-handler thread.
+        let mut raw = unsafe { OpenThread(desired, 0, tid) };
+        let mut has_set_ctx = saved_context.is_some();
+        if (raw.is_null() || raw == INVALID_HANDLE_VALUE) && has_set_ctx {
+            has_set_ctx = false;
+            // SAFETY: Fallback to suspend/resume rights so a suspended thread is still resumed.
+            raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+        }
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let thread_guard = CloseOnDrop(raw);
+        if has_set_ctx && let Some(ctx) = saved_context {
+            // SAFETY: `ctx.as_ptr()` is 16-byte aligned and `thread_guard.0` has `THREAD_SET_CONTEXT`.
+            let _ = unsafe { SetThreadContext(thread_guard.0, ctx.as_ptr()) };
+        }
+        // SAFETY: `thread_guard.0` is an open handle with `THREAD_SUSPEND_RESUME`.
+        let prev = unsafe { ResumeThread(thread_guard.0) };
+        prev != u32::MAX
+    }
+
+    fn free_region(&mut self, base: u64) -> bool {
+        let Some(proc_guard) = self.process.as_ref() else {
+            return false;
+        };
+        let addr_ptr = core::ptr::without_provenance_mut::<core::ffi::c_void>(base as usize);
+        // SAFETY: `proc_guard.0` is a verified-alive process handle with `PROCESS_VM_OPERATION`
+        // and `base` was recorded from `RemoteAlloc::base()` in the same process instance.
+        unsafe { VirtualFreeEx(proc_guard.0, addr_ptr, 0, MEM_RELEASE) != 0 }
+    }
+}
+
+struct ActiveSessionRegistry {
+    active: Option<MirroredSession>,
+    tearing_down: bool,
+    #[cfg(test)]
+    ops_override: Option<Box<dyn EmergencySessionOps + Send>>,
+}
+
+impl ActiveSessionRegistry {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            tearing_down: false,
+            #[cfg(test)]
+            ops_override: None,
+        }
+    }
+
+    fn record_snapshot(&mut self, snapshot: MirroredSession) {
+        self.active = Some(snapshot);
+    }
+
+    fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.tearing_down = false;
+    }
+
+    /// Marks session teardown active and performs best-effort emergency cleanup (resuming any
+    /// suspended thread and freeing tracked regions LIFO if the process is still alive),
+    /// draining the active mirror first so repeated control events are idempotent.
+    fn emergency_teardown(&mut self) -> bool {
+        self.tearing_down = true;
+        let Some(snapshot) = self.active.take() else {
+            return false;
+        };
+
+        #[cfg(test)]
+        if let Some(ops) = self.ops_override.as_deref_mut() {
+            return run_emergency_session_teardown(&snapshot, ops);
+        }
+
+        #[cfg(all(windows, not(miri)))]
+        {
+            let mut native_ops = NativeEmergencySessionOps::new();
+            run_emergency_session_teardown(&snapshot, &mut native_ops)
+        }
+        #[cfg(not(all(windows, not(miri))))]
+        {
+            let _ = snapshot;
+            false
+        }
+    }
+}
+
+/// Process-global synchronized mirror of live [`LifecycleController`] teardown metadata
+/// (PID, creation timestamp for PID-reuse verification, launch ownership & teardown policy,
+/// taint state, named module stop events, optional thread-safe cancel handle, and underlying
+/// mirrored session metadata).
+///
+/// Runs strictly AFTER SLAT hook emergency teardown on the Windows console control-handler
+/// thread, never aliases stack-owned [`AppState`], signals any in-flight cancel event, signals
+/// stop events LIFO with a bounded grace wait (when untainted and target alive), cleans up
+/// suspended threads / remote regions LIFO, and enforces `terminate_on_close` for controller-
+/// launched targets while recording every non-fatal error without panicking.
+#[derive(Debug, Clone)]
+struct MirroredLifecycle {
+    pid: u32,
+    creation_time: u64,
+    launched_by_controller: bool,
+    terminate_on_close: bool,
+    stop_timeout_ms: u32,
+    terminate_exit_code: u32,
+    tainted: bool,
+    stop_event_names: Vec<String>,
+    cancel_handle: Option<LifecycleCancelHandle>,
+    session: Option<MirroredSession>,
+}
+
+impl MirroredLifecycle {
+    #[cfg_attr(all(test, miri), allow(dead_code))]
+    fn from_controller(ctrl: &LifecycleController) -> Option<Self> {
+        let snap = ctrl.snapshot();
+        if matches!(snap.phase, LifecyclePhase::Idle | LifecyclePhase::Closed) {
+            return None;
+        }
+        let pid = snap.pid.unwrap_or(0);
+        let cancel_handle = ctrl.cancel_handle();
+        if pid == 0 && snap.stop_events.is_empty() && cancel_handle.is_none() {
+            return None;
+        }
+        let policy = ctrl.policy();
+        Some(Self {
+            pid,
+            creation_time: snap.creation_time.unwrap_or(0),
+            launched_by_controller: snap.launched_by_controller,
+            terminate_on_close: policy.terminate_on_close,
+            stop_timeout_ms: policy.stop_timeout_ms,
+            terminate_exit_code: policy.terminate_exit_code,
+            tainted: snap.tainted,
+            stop_event_names: snap.stop_events,
+            cancel_handle,
+            session: ctrl.session().map(MirroredSession::from_session),
+        })
+    }
+}
+
+/// Summary report collected by [`run_emergency_lifecycle_teardown`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct EmergencyLifecycleReport {
+    canceled_wait: bool,
+    target_alive: bool,
+    stop_signaled: usize,
+    stop_wait_exited: bool,
+    session_cleaned: bool,
+    terminated_target: bool,
+    errors: Vec<String>,
+}
+
+trait EmergencyLifecycleOps {
+    fn cancel_wait(&mut self, handle: &LifecycleCancelHandle) -> Result<(), String>;
+    fn open_process(
+        &mut self,
+        pid: u32,
+        expected_creation_time: u64,
+        need_terminate: bool,
+    ) -> Result<(), String>;
+    fn is_process_alive(&mut self) -> bool;
+    fn signal_stop_event(&mut self, name: &str) -> Result<(), String>;
+    fn wait_process_exit(&mut self, timeout_ms: u32) -> Result<bool, String>;
+    fn resume_thread(
+        &mut self,
+        tid: u32,
+        saved_context: Option<&AlignedContext>,
+    ) -> Result<(), String>;
+    fn free_region(&mut self, base: u64) -> Result<(), String>;
+    fn terminate_process(&mut self, exit_code: u32) -> Result<(), String>;
+}
+
+/// Executes best-effort emergency lifecycle teardown using `ops`:
+/// 1. Cancels any pending ready wait via `cancel_handle`.
+/// 2. Opens and verifies process identity (`creation_time`) and liveness.
+/// 3. If alive and untainted: signals named stop events in strict LIFO order, continuing on
+///    per-event errors, and runs a bounded stop-grace wait.
+/// 4. If still alive: resumes any suspended thread, re-checks liveness, and (when untainted)
+///    frees tracked remote regions in strict LIFO order.
+/// 5. If still alive and launched by this controller with `terminate_on_close`: terminates the
+///    target with `terminate_exit_code`.
+fn run_emergency_lifecycle_teardown(
+    snapshot: &MirroredLifecycle,
+    ops: &mut dyn EmergencyLifecycleOps,
+) -> EmergencyLifecycleReport {
+    let mut report = EmergencyLifecycleReport::default();
+
+    if let Some(ref handle) = snapshot.cancel_handle {
+        match ops.cancel_wait(handle) {
+            Ok(()) => report.canceled_wait = true,
+            Err(err) => report.errors.push(format!("cancel wait: {err}")),
+        }
+    }
+
+    if snapshot.pid == 0 {
+        return report;
+    }
+
+    let has_stop_events = !snapshot.tainted && !snapshot.stop_event_names.is_empty();
+    let has_thread = snapshot
+        .session
+        .as_ref()
+        .and_then(|s| s.suspended_thread.as_ref())
+        .is_some_and(|t| t.tid != 0);
+    let has_regions = !snapshot.tainted
+        && snapshot
+            .session
+            .as_ref()
+            .is_some_and(|s| s.regions.iter().any(|&base| base != 0));
+    let has_terminate = snapshot.launched_by_controller && snapshot.terminate_on_close;
+
+    if !has_stop_events && !has_thread && !has_regions && !has_terminate {
+        return report;
+    }
+
+    if let Err(err) = ops.open_process(snapshot.pid, snapshot.creation_time, has_terminate) {
+        report.errors.push(format!("open process pid={}: {err}", snapshot.pid));
+        return report;
+    }
+
+    let mut target_alive = ops.is_process_alive();
+    report.target_alive = target_alive;
+    if !target_alive {
+        return report;
+    }
+
+    if has_stop_events {
+        for name in snapshot.stop_event_names.iter().rev() {
+            match ops.signal_stop_event(name) {
+                Ok(()) => report.stop_signaled += 1,
+                Err(err) => report
+                    .errors
+                    .push(format!("signal stop event '{name}': {err}")),
+            }
+        }
+        if report.stop_signaled > 0 && snapshot.stop_timeout_ms > 0 {
+            match ops.wait_process_exit(snapshot.stop_timeout_ms) {
+                Ok(true) => {
+                    report.stop_wait_exited = true;
+                    target_alive = false;
+                }
+                Ok(false) => {}
+                Err(err) => report.errors.push(format!("stop grace wait: {err}")),
+            }
+        }
+    }
+
+    if target_alive && let Some(ref sess) = snapshot.session {
+        let mut resumed_thread = false;
+        if let Some(ref thread) = sess.suspended_thread
+            && thread.tid != 0
+        {
+            if let Err(err) = ops.resume_thread(thread.tid, thread.saved_context.as_deref()) {
+                report
+                    .errors
+                    .push(format!("resume thread tid={}: {err}", thread.tid));
+            }
+            resumed_thread = true;
+        }
+
+        if resumed_thread {
+            target_alive = ops.is_process_alive();
+        }
+
+        if target_alive && !snapshot.tainted {
+            for &base in sess.regions.iter().rev() {
+                if base != 0
+                    && let Err(err) = ops.free_region(base)
+                {
+                    report
+                        .errors
+                        .push(format!("free region 0x{base:016x}: {err}"));
                 }
             }
         }
-        if let Some(pad_gpa) = arena_gpa {
-            if pad_gpa != 0 {
-                self.invoke_hook_remove(pad_gpa);
-                removed += 1;
+        report.session_cleaned = true;
+    }
+
+    if target_alive && has_terminate {
+        match ops.terminate_process(snapshot.terminate_exit_code) {
+            Ok(()) => report.terminated_target = true,
+            Err(err) => report
+                .errors
+                .push(format!("terminate process pid={}: {err}", snapshot.pid)),
+        }
+    }
+
+    report
+}
+
+/// Caps the native console-ctrl stop grace wait so emergency teardown stays well inside
+/// Windows' ~5s `CTRL_CLOSE_EVENT` / `CTRL_SHUTDOWN_EVENT` handler deadline.
+#[cfg(all(windows, not(miri)))]
+const EMERGENCY_MAX_STOP_TIMEOUT_MS: u32 = 1_500;
+
+#[cfg(all(windows, not(miri)))]
+struct NativeEmergencyLifecycleOps {
+    process: Option<CloseOnDrop>,
+}
+
+#[cfg(all(windows, not(miri)))]
+impl NativeEmergencyLifecycleOps {
+    const fn new() -> Self {
+        Self { process: None }
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+impl EmergencyLifecycleOps for NativeEmergencyLifecycleOps {
+    fn cancel_wait(&mut self, handle: &LifecycleCancelHandle) -> Result<(), String> {
+        handle.cancel().map_err(|e| e.to_string())
+    }
+
+    fn open_process(
+        &mut self,
+        pid: u32,
+        expected_creation_time: u64,
+        need_terminate: bool,
+    ) -> Result<(), String> {
+        let base_access =
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_OPERATION | PROCESS_SYNCHRONIZE;
+        let full_access = if need_terminate {
+            base_access | PROCESS_TERMINATE
+        } else {
+            base_access
+        };
+        // SAFETY: Plain Win32 `OpenProcess` acquiring a fresh local handle on the ctrl thread.
+        let mut raw = unsafe { OpenProcess(full_access, 0, pid) };
+        if (raw.is_null() || raw == INVALID_HANDLE_VALUE) && need_terminate {
+            let term_only =
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE;
+            // SAFETY: Fallback without `PROCESS_VM_OPERATION` so termination still succeeds.
+            raw = unsafe { OpenProcess(term_only, 0, pid) };
+        }
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("OpenProcess failed: win32_error={err}"));
+        }
+        let guard = CloseOnDrop(raw);
+        if expected_creation_time != 0 {
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            // SAFETY: `guard.0` is an open process handle and all four `FILETIME` pointers are valid.
+            let ok = unsafe {
+                GetProcessTimes(
+                    guard.0,
+                    &raw mut creation,
+                    &raw mut exit,
+                    &raw mut kernel,
+                    &raw mut user,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: Reads the calling thread's last-error slot.
+                let err = unsafe { GetLastError() };
+                return Err(format!("GetProcessTimes failed: win32_error={err}"));
+            }
+            let observed =
+                ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+            if observed != expected_creation_time {
+                return Err(format!(
+                    "process identity mismatch: expected 0x{expected_creation_time:016x}, observed 0x{observed:016x}"
+                ));
             }
         }
-        removed
+        self.process = Some(guard);
+        Ok(())
+    }
+
+    fn is_process_alive(&mut self) -> bool {
+        let Some(proc_guard) = self.process.as_ref() else {
+            return false;
+        };
+        let mut code: u32 = 0;
+        // SAFETY: `proc_guard.0` is a live process handle owned by `self`.
+        let ok = unsafe { GetExitCodeProcess(proc_guard.0, &raw mut code) };
+        if ok == 0 || code != STILL_ACTIVE as u32 {
+            return false;
+        }
+        // SAFETY: Zero-timeout liveness probe disambiguating exit code 259 (`STILL_ACTIVE`).
+        matches!(unsafe { WaitForSingleObject(proc_guard.0, 0) }, WAIT_TIMEOUT)
+    }
+
+    fn signal_stop_event(&mut self, name: &str) -> Result<(), String> {
+        if name.is_empty() || name.contains('\0') {
+            return Err("invalid stop event name".to_string());
+        }
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 event name.
+        let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("OpenEventW failed: win32_error={err}"));
+        }
+        let guard = CloseOnDrop(raw);
+        // SAFETY: `guard.0` is an open event handle with `EVENT_MODIFY_STATE`.
+        if unsafe { SetEvent(guard.0) } == 0 {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("SetEvent failed: win32_error={err}"));
+        }
+        Ok(())
+    }
+
+    fn wait_process_exit(&mut self, timeout_ms: u32) -> Result<bool, String> {
+        let Some(proc_guard) = self.process.as_ref() else {
+            return Err("process handle not open".to_string());
+        };
+        let bounded = timeout_ms.min(EMERGENCY_MAX_STOP_TIMEOUT_MS);
+        // SAFETY: `proc_guard.0` is a live process handle with `SYNCHRONIZE`.
+        let status = unsafe { WaitForSingleObject(proc_guard.0, bounded) };
+        match status {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => {
+                // SAFETY: Reads the calling thread's last-error slot.
+                let err = unsafe { GetLastError() };
+                Err(format!("WaitForSingleObject failed: win32_error={err}"))
+            }
+            other => Err(format!("WaitForSingleObject unexpected status 0x{other:08x}")),
+        }
+    }
+
+    fn resume_thread(
+        &mut self,
+        tid: u32,
+        saved_context: Option<&AlignedContext>,
+    ) -> Result<(), String> {
+        let desired = if saved_context.is_some() {
+            THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT
+        } else {
+            THREAD_SUSPEND_RESUME
+        };
+        // SAFETY: Opens a fresh local handle to `tid` on the control-handler thread.
+        let mut raw = unsafe { OpenThread(desired, 0, tid) };
+        let mut has_set_ctx = saved_context.is_some();
+        if (raw.is_null() || raw == INVALID_HANDLE_VALUE) && has_set_ctx {
+            has_set_ctx = false;
+            // SAFETY: Fallback to suspend/resume rights so a suspended thread is still resumed.
+            raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+        }
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("OpenThread failed: win32_error={err}"));
+        }
+        let thread_guard = CloseOnDrop(raw);
+        if has_set_ctx && let Some(ctx) = saved_context {
+            // SAFETY: `ctx.as_ptr()` is 16-byte aligned and `thread_guard.0` has `THREAD_SET_CONTEXT`.
+            let _ = unsafe { SetThreadContext(thread_guard.0, ctx.as_ptr()) };
+        }
+        // SAFETY: `thread_guard.0` is an open handle with `THREAD_SUSPEND_RESUME`.
+        if unsafe { ResumeThread(thread_guard.0) } == u32::MAX {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("ResumeThread failed: win32_error={err}"));
+        }
+        Ok(())
+    }
+
+    fn free_region(&mut self, base: u64) -> Result<(), String> {
+        let Some(proc_guard) = self.process.as_ref() else {
+            return Err("process handle not open".to_string());
+        };
+        let addr_ptr = core::ptr::without_provenance_mut::<core::ffi::c_void>(base as usize);
+        // SAFETY: `proc_guard.0` is a verified-alive process handle with `PROCESS_VM_OPERATION`
+        // and `base` was recorded from `RemoteAlloc::base()` in the same process instance.
+        if unsafe { VirtualFreeEx(proc_guard.0, addr_ptr, 0, MEM_RELEASE) } == 0 {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("VirtualFreeEx failed: win32_error={err}"));
+        }
+        Ok(())
+    }
+
+    fn terminate_process(&mut self, exit_code: u32) -> Result<(), String> {
+        let Some(proc_guard) = self.process.as_ref() else {
+            return Err("process handle not open".to_string());
+        };
+        // SAFETY: `proc_guard.0` is a verified-alive process handle opened with `PROCESS_TERMINATE`.
+        if unsafe { TerminateProcess(proc_guard.0, exit_code) } == 0 {
+            // SAFETY: Reads the calling thread's last-error slot.
+            let err = unsafe { GetLastError() };
+            return Err(format!("TerminateProcess failed: win32_error={err}"));
+        }
+        Ok(())
+    }
+}
+
+struct ActiveLifecycleRegistry {
+    active: Option<MirroredLifecycle>,
+    tearing_down: bool,
+    last_report: Option<EmergencyLifecycleReport>,
+    #[cfg(test)]
+    ops_override: Option<Box<dyn EmergencyLifecycleOps + Send>>,
+}
+
+impl ActiveLifecycleRegistry {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            tearing_down: false,
+            last_report: None,
+            #[cfg(test)]
+            ops_override: None,
+        }
+    }
+
+    fn record_snapshot(&mut self, snapshot: MirroredLifecycle) {
+        self.active = Some(snapshot);
+    }
+
+    fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.tearing_down = false;
+        self.last_report = None;
+    }
+
+    /// Marks lifecycle teardown active and runs best-effort emergency teardown (cancel waits,
+    /// LIFO stop events + bounded grace wait, thread resume / LIFO region free, and policy-driven
+    /// termination), draining the active mirror first so repeated control events are idempotent.
+    fn emergency_teardown(&mut self) -> Option<EmergencyLifecycleReport> {
+        self.tearing_down = true;
+        let snapshot = self.active.take()?;
+
+        #[cfg(test)]
+        if let Some(ops) = self.ops_override.as_deref_mut() {
+            let report = run_emergency_lifecycle_teardown(&snapshot, ops);
+            self.last_report = Some(report.clone());
+            return Some(report);
+        }
+
+        #[cfg(all(windows, not(miri)))]
+        {
+            let mut native_ops = NativeEmergencyLifecycleOps::new();
+            let report = run_emergency_lifecycle_teardown(&snapshot, &mut native_ops);
+            self.last_report = Some(report.clone());
+            Some(report)
+        }
+        #[cfg(not(all(windows, not(miri))))]
+        {
+            let _ = snapshot;
+            None
+        }
     }
 }
 
 static CTRL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SLAT_HOOKS: Mutex<ActiveHookRegistry> = Mutex::new(ActiveHookRegistry::new());
+static ACTIVE_SESSION_MIRROR: Mutex<ActiveSessionRegistry> =
+    Mutex::new(ActiveSessionRegistry::new());
+static ACTIVE_LIFECYCLE_MIRROR: Mutex<ActiveLifecycleRegistry> =
+    Mutex::new(ActiveLifecycleRegistry::new());
 
 fn lock_hook_registry() -> MutexGuard<'static, ActiveHookRegistry> {
     ACTIVE_SLAT_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_session_registry() -> MutexGuard<'static, ActiveSessionRegistry> {
+    ACTIVE_SESSION_MIRROR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_lifecycle_registry() -> MutexGuard<'static, ActiveLifecycleRegistry> {
+    ACTIVE_LIFECYCLE_MIRROR
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -296,16 +1109,83 @@ fn is_hook_registry_tearing_down() -> bool {
     lock_hook_registry().tearing_down
 }
 
+fn is_session_registry_tearing_down() -> bool {
+    lock_session_registry().tearing_down
+}
+
+fn is_lifecycle_registry_tearing_down() -> bool {
+    lock_lifecycle_registry().tearing_down
+}
+
+#[cfg_attr(all(test, miri), allow(dead_code))]
+fn record_session_mirror_unless_tearing_down(session: Option<&TargetSession>) -> bool {
+    let mut reg = lock_session_registry();
+    if reg.tearing_down {
+        return false;
+    }
+    match session {
+        Some(s) => reg.record_snapshot(MirroredSession::from_session(s)),
+        None => reg.clear_active(),
+    }
+    true
+}
+
+#[cfg_attr(all(test, miri), allow(dead_code))]
+fn sync_session_mirror_if_not_tearing_down(session: Option<&TargetSession>) {
+    let _ = record_session_mirror_unless_tearing_down(session);
+}
+
+#[cfg_attr(all(test, miri), allow(dead_code))]
+fn clear_session_mirror_active() {
+    lock_session_registry().clear_active();
+}
+
+#[cfg_attr(all(test, miri), allow(dead_code))]
+fn record_lifecycle_mirror_unless_tearing_down(ctrl: &LifecycleController) -> bool {
+    let mut reg = lock_lifecycle_registry();
+    if reg.tearing_down {
+        return false;
+    }
+    match MirroredLifecycle::from_controller(ctrl) {
+        Some(snap) => reg.record_snapshot(snap),
+        None => reg.clear_active(),
+    }
+    true
+}
+
+#[cfg_attr(all(test, miri), allow(dead_code))]
+fn sync_lifecycle_mirror_if_not_tearing_down(ctrl: &LifecycleController) {
+    let _ = record_lifecycle_mirror_unless_tearing_down(ctrl);
+}
+
+#[cfg_attr(all(test, miri), allow(dead_code))]
+fn clear_lifecycle_mirror_active() {
+    lock_lifecycle_registry().clear_active();
+}
+
 /// Handles a console control event by disarming all registered SLAT shadow hooks in
-/// `hooks` -> `arena` order and returning `false` (`FALSE`) so Windows proceeds with
-/// default termination only after every hook has been removed.
+/// `hooks` -> `arena` order, then performing best-effort session and lifecycle teardown
+/// (canceling pending waits, signaling stop events LIFO + bounded grace wait, resuming any
+/// suspended thread, freeing tracked regions LIFO if untainted and alive, and applying launch
+/// termination policy), and returning `false` (`FALSE`) so Windows proceeds with default
+/// termination only after emergency cleanup finishes.
 fn handle_console_ctrl_event(ctrl_type: u32) -> bool {
     if !is_termination_ctrl_event(ctrl_type) {
         return false;
     }
     CTRL_EXIT_REQUESTED.store(true, Ordering::Release);
-    let mut reg = lock_hook_registry();
-    let _ = reg.emergency_teardown();
+    {
+        let mut reg = lock_hook_registry();
+        let _ = reg.emergency_teardown();
+    }
+    {
+        let mut sess = lock_session_registry();
+        let _ = sess.emergency_teardown();
+    }
+    {
+        let mut lc = lock_lifecycle_registry();
+        let _ = lc.emergency_teardown();
+    }
     false
 }
 
@@ -356,6 +1236,8 @@ impl Drop for RegistryResetGuard {
     fn drop(&mut self) {
         // Synchronizes with any in-flight console-ctrl callback before clearing state.
         lock_hook_registry().clear();
+        lock_session_registry().clear();
+        lock_lifecycle_registry().clear();
         CTRL_EXIT_REQUESTED.store(false, Ordering::Release);
     }
 }
@@ -388,6 +1270,8 @@ fn register_native_console_ctrl_handler() -> NativeConsoleCtrlGuard {
 
     CTRL_EXIT_REQUESTED.store(false, Ordering::Release);
     lock_hook_registry().clear();
+    lock_session_registry().clear();
+    lock_lifecycle_registry().clear();
     let _handler = ConsoleCtrlGuard::register_with(
         || {
             // SAFETY: `console_ctrl_handler` is a valid `extern "system"` `PHANDLER_ROUTINE`
@@ -410,6 +1294,8 @@ fn register_native_console_ctrl_handler() -> NativeConsoleCtrlGuard {
 
     CTRL_EXIT_REQUESTED.store(false, Ordering::Release);
     lock_hook_registry().clear();
+    lock_session_registry().clear();
+    lock_lifecycle_registry().clear();
     let _handler = ConsoleCtrlGuard::register_with(|| true, noop as fn());
     NativeConsoleCtrlGuard {
         _handler,
@@ -545,9 +1431,9 @@ impl Drop for TrackedHookInstallSession {
 
 /// Installs an inline hook via `hooks.install_with` while keeping [`ACTIVE_SLAT_HOOKS`]
 /// synchronized without ever holding the registry mutex across `install_with`, `read_mem`,
-/// `create_shadow`, `arena.alloc`, or any `log_err!` / stdout I/O.
+/// `translate_page`, `create_shadow`, `arena.alloc`, or any `log_err!` / stdout I/O.
 #[allow(clippy::too_many_arguments)]
-fn hook_install_tracked_with<ReadMem, CreateShadow>(
+fn hook_install_tracked_with<ReadMem, TranslatePage, CreateShadow>(
     hooks: &mut HookManager,
     arena: &mut HookArena,
     target_va: usize,
@@ -555,11 +1441,13 @@ fn hook_install_tracked_with<ReadMem, CreateShadow>(
     post: &[u8],
     monitor: bool,
     read_mem: ReadMem,
+    translate_page: TranslatePage,
     mut create_shadow: CreateShadow,
 ) -> bool
 where
     ReadMem: FnMut(u64, &mut [u8]) -> bool,
-    CreateShadow: FnMut(u64, usize, &[u8]) -> Option<(Shadow, u64)>,
+    TranslatePage: FnMut(u64) -> u64,
+    CreateShadow: FnMut(u64, u64, usize, &[u8]) -> Option<(Shadow, u64)>,
 {
     if is_hook_registry_tearing_down() {
         return false;
@@ -573,12 +1461,32 @@ where
         post,
         monitor,
         read_mem,
-        |page_va, off, patch| session.create_and_track(|| create_shadow(page_va, off, patch)),
+        translate_page,
+        |page_va, page_gpa, off, patch| {
+            session.create_and_track(|| create_shadow(page_va, page_gpa, off, patch))
+        },
     );
-    if ok {
-        session.commit();
+    if !ok {
+        return false;
     }
-    ok
+
+    // Reconcile the registry entry for hooks that reused an already-active shared shadow page
+    // (where `create_shadow` was not invoked for the reused page) so removing an earlier sibling
+    // hook never drops the shared page GPA from emergency teardown.
+    if let Some(rec) = hooks.get(target_va) {
+        let target_gpa = rec.target.page_gpa;
+        let overflow_gpa = rec.overflow.map(|p| p.page_gpa);
+        let mut reg = lock_hook_registry();
+        if reg.tearing_down {
+            drop(reg);
+            let _ = hooks.remove(arena, target_va);
+            return false;
+        }
+        reg.record_hook(target_va, target_gpa, overflow_gpa);
+        drop(reg);
+    }
+    session.commit();
+    true
 }
 
 /// Removes an inline hook via `hooks.remove` without ever holding [`ACTIVE_SLAT_HOOKS`]
@@ -593,12 +1501,16 @@ fn hook_remove_tracked(hooks: &mut HookManager, arena: &mut HookArena, target_va
 }
 
 /// Live [`CommandBackend`] wrapper that mirrors installed/removed SLAT hook GPAs into
-/// [`ACTIVE_SLAT_HOOKS`] under lock so [`console_ctrl_handler`] can disarm them cleanly on
-/// Ctrl+C / console close without aliasing stack-owned [`AppState`].
+/// [`ACTIVE_SLAT_HOOKS`], active session metadata into [`ACTIVE_SESSION_MIRROR`], and active
+/// lifecycle metadata into [`ACTIVE_LIFECYCLE_MIRROR`] under lock so [`console_ctrl_handler`]
+/// can disarm hooks and perform best-effort session + lifecycle teardown cleanly on Ctrl+C /
+/// console close without aliasing stack-owned [`AppState`].
 #[cfg_attr(all(test, miri), allow(dead_code))]
 struct TrackedNativeCommandBackend<'a> {
     hooks: &'a mut HookManager,
     arena: &'a mut HookArena,
+    sessions: &'a mut SessionManager,
+    lifecycle: &'a mut LifecycleController,
     kernel: &'a mut KernelState,
 }
 
@@ -606,17 +1518,42 @@ struct TrackedNativeCommandBackend<'a> {
 impl<'a> TrackedNativeCommandBackend<'a> {
     /// # Safety
     /// Caller must ensure the compatible `hyperv-attachment` hypervisor is active and that
-    /// `hooks`, `arena`, and `kernel` satisfy all hypercall, memory-residency, aliasing, and
-    /// lifetime contracts for commands dispatched through this backend.
+    /// `hooks`, `arena`, `sessions`, `lifecycle`, and `kernel` satisfy all hypercall,
+    /// memory-residency, aliasing, and lifetime contracts for commands dispatched through this
+    /// backend.
     unsafe fn new(
         hooks: &'a mut HookManager,
         arena: &'a mut HookArena,
+        sessions: &'a mut SessionManager,
+        lifecycle: &'a mut LifecycleController,
         kernel: &'a mut KernelState,
     ) -> Self {
         Self {
             hooks,
             arena,
+            sessions,
+            lifecycle,
             kernel,
+        }
+    }
+
+    fn active_session(&self) -> Option<&TargetSession> {
+        if let Some(session) = self.sessions.active() {
+            Some(session)
+        } else if self.lifecycle.phase() != LifecyclePhase::TargetExited {
+            self.lifecycle.session()
+        } else {
+            None
+        }
+    }
+
+    fn active_session_mut(&mut self) -> Option<&mut TargetSession> {
+        if self.sessions.is_open() {
+            self.sessions.active_mut()
+        } else if self.lifecycle.phase() != LifecyclePhase::TargetExited {
+            self.lifecycle.session_mut()
+        } else {
+            None
         }
     }
 }
@@ -701,9 +1638,14 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
                 // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
                 unsafe { kernel.read_bytes_curr(va, out) }
             },
-            |page_va, off, patch| {
+            |page_va| {
                 // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
-                let shadow = unsafe { Shadow::create(curr_cr3, page_va, off, patch) }?;
+                unsafe { hypercall::translate_va(curr_cr3, page_va) }
+            },
+            |page_va, page_gpa, off, patch| {
+                // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
+                let shadow =
+                    unsafe { Shadow::create_for_gpa(curr_cr3, page_va, page_gpa, off, patch) }?;
                 let gpa = shadow.gpa();
                 Some((shadow, gpa))
             },
@@ -728,6 +1670,323 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
 
     fn script_compile_file(&mut self, path: &Path, aliases: &cmd::alias::AliasMap) -> Vec<u8> {
         script::compile_file(path, aliases)
+    }
+
+    fn resolve_process_name(&mut self, name: &str) -> Result<u32, String> {
+        usermode::nt::process::find_pid_by_name(name).map_err(|e| e.to_string())
+    }
+
+    fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String> {
+        if is_session_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        let status = self
+            .sessions
+            .open(self.kernel, pid)
+            .map_err(|e| e.to_string())?;
+        if !record_session_mirror_unless_tearing_down(self.sessions.active()) {
+            let _ = self.sessions.close();
+            return Err("console termination in progress".to_string());
+        }
+        Ok(status)
+    }
+
+    fn session_close(&mut self) -> TeardownReport {
+        let report = self.sessions.close();
+        clear_session_mirror_active();
+        report
+    }
+
+    fn session_status(&self) -> Option<SessionStatus> {
+        self.active_session().map(TargetSession::status)
+    }
+
+    fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.modules().to_vec())
+    }
+
+    fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .refresh_modules()
+            .map(|m| m.to_vec())
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .resolve_module(name)
+            .cloned()
+            .ok_or_else(|| SessionError::ModuleNotFound { name: name.to_owned() }.to_string())
+    }
+
+    fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .resolve_export(module, symbol)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session.read_memory(addr, out).map_err(|e| e.to_string())
+    }
+
+    fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session.write_memory(addr, data).map_err(|e| e.to_string())
+    }
+
+    fn session_alloc_region(
+        &mut self,
+        preferred_base: u64,
+        size: usize,
+        protect: u32,
+    ) -> Result<u64, String> {
+        if is_session_registry_tearing_down() || is_lifecycle_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        if self.sessions.is_open() {
+            let base = self
+                .sessions
+                .alloc_region_at(preferred_base, size, protect)
+                .map_err(|e| e.to_string())?;
+            if !record_session_mirror_unless_tearing_down(self.sessions.active()) {
+                let _ = self.sessions.free_region(base);
+                return Err("console termination in progress".to_string());
+            }
+            return Ok(base);
+        }
+        if self.lifecycle.phase() != LifecyclePhase::TargetExited
+            && let Some(session) = self.lifecycle.session_mut()
+        {
+            let base = session
+                .alloc_region_at(preferred_base, size, protect)
+                .map_err(|e| e.to_string())?;
+            if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
+                if let Some(s) = self.lifecycle.session_mut() {
+                    let _ = s.free_region(base);
+                }
+                return Err("console termination in progress".to_string());
+            }
+            return Ok(base);
+        }
+        Err(SessionError::NoActiveSession.to_string())
+    }
+
+    fn session_protect_region(
+        &mut self,
+        base: u64,
+        offset: usize,
+        len: Option<usize>,
+        new_protect: u32,
+    ) -> Result<u32, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .protect_region(base, offset, len, new_protect)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_free_region(&mut self, base: u64) -> Result<(), String> {
+        if self.sessions.is_open() {
+            let res = self.sessions.free_region(base).map_err(|e| e.to_string());
+            sync_session_mirror_if_not_tearing_down(self.sessions.active());
+            return res;
+        }
+        if self.lifecycle.phase() != LifecyclePhase::TargetExited
+            && let Some(session) = self.lifecycle.session_mut()
+        {
+            let res = session.free_region(base).map_err(|e| e.to_string());
+            sync_lifecycle_mirror_if_not_tearing_down(self.lifecycle);
+            return res;
+        }
+        Err(SessionError::NoActiveSession.to_string())
+    }
+
+    fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.region_snapshots())
+    }
+
+    fn session_load_module(
+        &mut self,
+        path: &str,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<LoadedModuleRecord, String> {
+        if is_session_registry_tearing_down() || is_lifecycle_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        if self.sessions.is_open() {
+            let res = self
+                .sessions
+                .load_module_with(path, mode, timeout_ms)
+                .map_err(|e| e.to_string());
+            sync_session_mirror_if_not_tearing_down(self.sessions.active());
+            return res;
+        }
+        if self.lifecycle.phase() != LifecyclePhase::TargetExited
+            && let Some(session) = self.lifecycle.session_mut()
+        {
+            let res = session
+                .load_module_with(path, mode, timeout_ms)
+                .map_err(|e| e.to_string());
+            sync_lifecycle_mirror_if_not_tearing_down(self.lifecycle);
+            return res;
+        }
+        Err(SessionError::NoActiveSession.to_string())
+    }
+
+    fn session_unload_module(
+        &mut self,
+        name: &str,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<LoadedModuleRecord, String> {
+        if self.sessions.is_open() {
+            let res = self
+                .sessions
+                .unload_module_with(name, mode, timeout_ms)
+                .map_err(|e| e.to_string());
+            sync_session_mirror_if_not_tearing_down(self.sessions.active());
+            return res;
+        }
+        if self.lifecycle.phase() != LifecyclePhase::TargetExited
+            && let Some(session) = self.lifecycle.session_mut()
+        {
+            let res = session
+                .unload_module_with(name, mode, timeout_ms)
+                .map_err(|e| e.to_string());
+            sync_lifecycle_mirror_if_not_tearing_down(self.lifecycle);
+            return res;
+        }
+        Err(SessionError::NoActiveSession.to_string())
+    }
+
+    fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.loaded_modules().to_vec())
+    }
+
+    fn lifecycle_launch(
+        &mut self,
+        spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LifecycleSnapshot, String> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        let _ = self.lifecycle.reset_if_closed();
+        let res = self
+            .lifecycle
+            .launch_and_establish(self.kernel, spec, policy, attach_timeout_ms)
+            .map_err(|e| e.to_string());
+        match res {
+            Ok(snap) => {
+                if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
+                    let _ = self.lifecycle.teardown();
+                    return Err("console termination in progress".to_string());
+                }
+                Ok(snap)
+            }
+            Err(err) => {
+                sync_lifecycle_mirror_if_not_tearing_down(self.lifecycle);
+                Err(err)
+            }
+        }
+    }
+
+    fn lifecycle_attach(
+        &mut self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<LifecycleSnapshot, String> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        let _ = self.lifecycle.reset_if_closed();
+        let res = self
+            .lifecycle
+            .attach_and_establish(self.kernel, target, attach_timeout_ms)
+            .map_err(|e| e.to_string());
+        match res {
+            Ok(snap) => {
+                if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
+                    let _ = self.lifecycle.teardown();
+                    return Err("console termination in progress".to_string());
+                }
+                Ok(snap)
+            }
+            Err(err) => {
+                sync_lifecycle_mirror_if_not_tearing_down(self.lifecycle);
+                Err(err)
+            }
+        }
+    }
+
+    fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        let res = self
+            .lifecycle
+            .load_and_await_ready(spec)
+            .map_err(|e| e.to_string());
+        if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
+            let _ = self.lifecycle.teardown();
+            return Err("console termination in progress".to_string());
+        }
+        res
+    }
+
+    fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+        self.lifecycle.snapshot()
+    }
+
+    fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+        self.lifecycle.poll_events()
+    }
+
+    fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+        let report = self.lifecycle.teardown();
+        clear_lifecycle_mirror_active();
+        report
+    }
+
+    fn lifecycle_cancel(&mut self) -> Result<(), String> {
+        let Some(handle) = self.lifecycle.cancel_handle() else {
+            return Err("no active lifecycle to cancel".to_string());
+        };
+        handle.cancel().map_err(|e| e.to_string())
+    }
+
+    fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+    }
+
+    fn write_file_bytes(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
+        std::fs::write(path, data).map_err(|e| format!("failed to write '{}': {e}", path.display()))
     }
 
     fn write_stdout(&mut self, bytes: &[u8]) {
@@ -801,7 +2060,13 @@ impl MainBackend for NativeMainBackend {
     fn run_interactive(&mut self, state: &mut AppState) {
         // SAFETY: Forwarded from `NativeMainBackend::new` caller contract.
         let mut cmd_backend = unsafe {
-            TrackedNativeCommandBackend::new(&mut state.hooks, &mut state.arena, &mut state.kernel)
+            TrackedNativeCommandBackend::new(
+                &mut state.hooks,
+                &mut state.arena,
+                &mut state.sessions,
+                &mut state.lifecycle,
+                &mut state.kernel,
+            )
         };
         let stdin = io::stdin();
         let mut input = stdin.lock();
@@ -811,7 +2076,13 @@ impl MainBackend for NativeMainBackend {
     fn run_bridge(&mut self, state: &mut AppState) -> i32 {
         // SAFETY: Forwarded from `NativeMainBackend::new` caller contract.
         let mut cmd_backend = unsafe {
-            TrackedNativeCommandBackend::new(&mut state.hooks, &mut state.arena, &mut state.kernel)
+            TrackedNativeCommandBackend::new(
+                &mut state.hooks,
+                &mut state.arena,
+                &mut state.sessions,
+                &mut state.lifecycle,
+                &mut state.kernel,
+            )
         };
         let stdin = io::stdin();
         let mut input = stdin.lock();
@@ -844,8 +2115,9 @@ fn emit_log_line<B: MainBackend + ?Sized>(backend: &mut B, args: fmt::Arguments<
 /// Dispatches all six [`StartupMode`] paths over caller-supplied CLI arguments (excluding
 /// `argv[0]`) using an owned stack [`AppState`] and an injectable [`MainBackend`].
 ///
-/// `AppState` lives on this function's stack frame so `hooks` drops strictly before `arena`
-/// (and `kernel` drops last) on both normal return and panic unwind.
+/// `AppState` lives on this function's stack frame so `hooks` drops strictly before `arena`,
+/// which drops strictly before `sessions`, which drops strictly before `lifecycle`, and `kernel`
+/// drops last on both normal return and panic unwind.
 pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -> i32 {
     let mut state: AppState = AppState::new();
 
@@ -960,7 +2232,7 @@ fn run_native() -> i32 {
 fn main() {
     let code = run_native();
     // `AppState` inside `run_main_with` has already dropped in deterministic field order
-    // (`hooks` -> `arena` -> `kernel`) before `run_native()` returned.
+    // (`hooks` -> `arena` -> `sessions` -> `lifecycle` -> `kernel`) before `run_native()` returned.
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     if code != 0 {
@@ -981,15 +2253,26 @@ mod tests {
     use pe::SectionCharacteristics;
     use usermode::cmd::{self, CommandBackend};
     use usermode::hook::{HookArena, HookManager, Shadow};
+    use usermode::nt::launch::LaunchSpec;
+    use usermode::nt::thread::AlignedContext;
     use usermode::startup::{self, StartupMode};
     use usermode::sys::kernel::{KernelModule, KernelState};
+    use usermode::sys::lifecycle::{
+        AttachTarget, LifecycleCancelHandle, LifecycleController, LifecyclePhase, LifecyclePolicy,
+        ModuleLoadSpec,
+    };
+    use usermode::sys::session::{InvokeMode, SessionManager};
 
     use super::{
-        ACTIVE_SLAT_HOOKS, AppState, BRIDGE_READY_BANNER, CTRL_EXIT_REQUESTED, ConsoleCtrlGuard,
-        EXPECTED_PROBE, MainBackend, TrackedHookInstallSession, TrackedNativeCommandBackend,
-        handle_console_ctrl_event, hook_install_tracked_with, hook_remove_tracked,
-        init_arena_tracked, init_arena_tracked_with, lock_hook_registry, os_args_to_slices,
-        register_native_console_ctrl_handler, run_main_with,
+        ACTIVE_LIFECYCLE_MIRROR, ACTIVE_SESSION_MIRROR, ACTIVE_SLAT_HOOKS, AppState,
+        BRIDGE_READY_BANNER, CTRL_EXIT_REQUESTED, ConsoleCtrlGuard, EXPECTED_PROBE,
+        EmergencyLifecycleOps, EmergencyLifecycleReport, EmergencySessionOps, MainBackend,
+        MirroredLifecycle, MirroredSession, MirroredSuspendedThread, TrackedHookInstallSession,
+        TrackedNativeCommandBackend, handle_console_ctrl_event, hook_install_tracked_with,
+        hook_remove_tracked, init_arena_tracked, init_arena_tracked_with, lock_hook_registry,
+        lock_lifecycle_registry, lock_session_registry, os_args_to_slices,
+        register_native_console_ctrl_handler, run_emergency_lifecycle_teardown,
+        run_emergency_session_teardown, run_main_with,
     };
     #[cfg(windows)]
     use super::console_ctrl_handler;
@@ -1018,6 +2301,8 @@ mod tests {
         flushed_before_bridge: bool,
         arena_initialized_at_bridge: Option<bool>,
         hooks_empty_at_bridge: Option<bool>,
+        sessions_empty_at_bridge: Option<bool>,
+        lifecycle_phase_at_bridge: Option<LifecyclePhase>,
         diagnose_cr3_before: Option<u64>,
     }
 
@@ -1040,6 +2325,8 @@ mod tests {
                 flushed_before_bridge: false,
                 arena_initialized_at_bridge: None,
                 hooks_empty_at_bridge: None,
+                sessions_empty_at_bridge: None,
+                lifecycle_phase_at_bridge: None,
                 diagnose_cr3_before: None,
             }
         }
@@ -1117,6 +2404,8 @@ mod tests {
             self.flushed_before_bridge = self.flushed;
             self.arena_initialized_at_bridge = Some(state.arena.is_initialized());
             self.hooks_empty_at_bridge = Some(state.hooks.is_empty());
+            self.sessions_empty_at_bridge = Some(state.sessions.is_empty());
+            self.lifecycle_phase_at_bridge = Some(state.lifecycle.phase());
             self.bridge_code
         }
 
@@ -1217,6 +2506,8 @@ mod tests {
             assert!(backend.flushed_before_bridge);
             assert_eq!(backend.arena_initialized_at_bridge, Some(false));
             assert_eq!(backend.hooks_empty_at_bridge, Some(true));
+            assert_eq!(backend.sessions_empty_at_bridge, Some(true));
+            assert_eq!(backend.lifecycle_phase_at_bridge, Some(LifecyclePhase::Idle));
             assert_eq!(
                 backend.events,
                 vec![
@@ -1463,7 +2754,8 @@ mod tests {
     }
 
     #[test]
-    fn app_state_drops_hooks_before_arena_before_kernel_on_normal_exit() {
+    fn app_state_drops_hooks_before_arena_before_sessions_before_lifecycle_before_kernel_on_normal_exit()
+    {
         let events = RefCell::new(Vec::<&'static str>::new());
         let events_ref = &events;
         let outer = DropProbe::new("outer", events_ref);
@@ -1472,29 +2764,47 @@ mod tests {
             let state = AppState {
                 hooks: DropProbe::new("hooks", events_ref),
                 arena: DropProbe::new("arena", events_ref),
+                sessions: DropProbe::new("sessions", events_ref),
+                lifecycle: DropProbe::new("lifecycle", events_ref),
                 kernel: DropProbe::new("kernel", events_ref),
             };
             assert!(events.borrow().is_empty());
             drop(state);
         }
 
-        // `AppState` fields drop strictly top-to-bottom (`hooks` -> `arena` -> `kernel`)
+        // `AppState` fields drop strictly top-to-bottom
+        // (`hooks` -> `arena` -> `sessions` -> `lifecycle` -> `kernel`)
         // before the enclosing outer guard drops.
-        assert_eq!(*events.borrow(), vec!["hooks", "arena", "kernel"]);
+        assert_eq!(
+            *events.borrow(),
+            vec!["hooks", "arena", "sessions", "lifecycle", "kernel"]
+        );
         drop(outer);
-        assert_eq!(*events.borrow(), vec!["hooks", "arena", "kernel", "outer"]);
+        assert_eq!(
+            *events.borrow(),
+            vec!["hooks", "arena", "sessions", "lifecycle", "kernel", "outer"]
+        );
 
         // Concrete `AppState` field types and zero-side-effect empty construction/drop.
-        let concrete: AppState<HookManager, HookArena, KernelState> = AppState::new();
+        let concrete: AppState<
+            HookManager,
+            HookArena,
+            SessionManager,
+            LifecycleController,
+            KernelState,
+        > = AppState::new();
         assert!(concrete.hooks.is_empty());
         assert!(!concrete.arena.is_initialized());
+        assert!(concrete.sessions.is_empty());
+        assert_eq!(concrete.lifecycle.phase(), LifecyclePhase::Idle);
         assert_eq!(concrete.kernel.curr_cr3, 0);
         assert!(concrete.kernel.modules_list.is_empty());
         drop(concrete);
     }
 
     #[test]
-    fn app_state_drops_hooks_before_arena_before_kernel_on_panic_unwind() {
+    fn app_state_drops_hooks_before_arena_before_sessions_before_lifecycle_before_kernel_on_panic_unwind()
+    {
         let events = RefCell::new(Vec::<&'static str>::new());
         let events_ref = &events;
         let outer = DropProbe::new("outer", events_ref);
@@ -1502,6 +2812,8 @@ mod tests {
         let state = AppState {
             hooks: DropProbe::new("hooks", events_ref),
             arena: DropProbe::new("arena", events_ref),
+            sessions: DropProbe::new("sessions", events_ref),
+            lifecycle: DropProbe::new("lifecycle", events_ref),
             kernel: DropProbe::new("kernel", events_ref),
         };
 
@@ -1518,13 +2830,28 @@ mod tests {
         );
         assert_eq!(
             *events.borrow(),
-            vec!["before_panic", "hooks", "arena", "kernel"]
+            vec![
+                "before_panic",
+                "hooks",
+                "arena",
+                "sessions",
+                "lifecycle",
+                "kernel"
+            ]
         );
 
         drop(outer);
         assert_eq!(
             *events.borrow(),
-            vec!["before_panic", "hooks", "arena", "kernel", "outer"]
+            vec![
+                "before_panic",
+                "hooks",
+                "arena",
+                "sessions",
+                "lifecycle",
+                "kernel",
+                "outer"
+            ]
         );
 
         // Verify `run_main_with` unwinds cleanly with concrete `AppState` when a command panics.
@@ -1557,9 +2884,23 @@ mod tests {
     impl Drop for GlobalRegistryRestoreGuard {
         fn drop(&mut self) {
             ACTIVE_SLAT_HOOKS.clear_poison();
-            let mut reg = lock_hook_registry();
-            reg.remove_override = None;
-            reg.clear();
+            {
+                let mut reg = lock_hook_registry();
+                reg.remove_override = None;
+                reg.clear();
+            }
+            ACTIVE_SESSION_MIRROR.clear_poison();
+            {
+                let mut sess = lock_session_registry();
+                sess.ops_override = None;
+                sess.clear();
+            }
+            ACTIVE_LIFECYCLE_MIRROR.clear_poison();
+            {
+                let mut lc = lock_lifecycle_registry();
+                lc.ops_override = None;
+                lc.clear();
+            }
             CTRL_EXIT_REQUESTED.store(false, Ordering::Release);
         }
     }
@@ -1761,6 +3102,8 @@ mod tests {
                 TrackedNativeCommandBackend::new(
                     &mut state.hooks,
                     &mut state.arena,
+                    &mut state.sessions,
+                    &mut state.lifecycle,
                     &mut state.kernel,
                 )
             };
@@ -2032,7 +3375,8 @@ mod tests {
             &[],
             false,
             |_va, _out| panic!("read_mem must not run while tearing_down"),
-            |_va, _off, _patch| panic!("create_shadow must not run while tearing_down"),
+            |_page_va| panic!("translate_page must not run while tearing_down"),
+            |_va, _gpa, _off, _patch| panic!("create_shadow must not run while tearing_down"),
         ));
 
         {
@@ -2053,7 +3397,8 @@ mod tests {
                 install_read_locked = Some(is_hook_registry_locked());
                 false
             },
-            |_va, _off, _patch| panic!("create_shadow must not run when read_mem fails"),
+            |_page_va| panic!("translate_page must not run when read_mem fails"),
+            |_va, _gpa, _off, _patch| panic!("create_shadow must not run when read_mem fails"),
         );
         assert!(!ok);
         assert_eq!(install_read_locked, Some(false));
@@ -2186,6 +3531,59 @@ mod tests {
             vec![HOOK1_GPA, PAD_GPA, RACE_HOOK_GPA]
         );
 
+        // 3e. Shared-page GPA deduplication and sibling survival in `ActiveHookRegistry`.
+        let shared_removed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let shared_cb = Arc::clone(&shared_removed);
+        {
+            let mut reg = lock_hook_registry();
+            reg.clear();
+            reg.remove_override = Some(Box::new(move |gpa| {
+                shared_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(gpa);
+                true
+            }));
+            reg.record_arena(PAD_GPA);
+            reg.record_hook(HOOK1_VA, HOOK1_GPA, None);
+            reg.record_hook(HOOK1_VA + 0x100, HOOK1_GPA, None);
+        }
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        assert_eq!(
+            *shared_removed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            vec![HOOK1_GPA, PAD_GPA],
+            "emergency teardown must deduplicate shared page GPA and remove it once before Pad"
+        );
+
+        let sibling_removed = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let sibling_cb = Arc::clone(&sibling_removed);
+        {
+            let mut reg = lock_hook_registry();
+            reg.clear();
+            reg.remove_override = Some(Box::new(move |gpa| {
+                sibling_cb
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(gpa);
+                true
+            }));
+            reg.record_arena(PAD_GPA);
+            reg.record_hook(HOOK1_VA, HOOK1_GPA, None);
+            reg.record_hook(HOOK1_VA + 0x100, HOOK1_GPA, None);
+            // Removing the first sibling must keep the shared page GPA armed for the second.
+            reg.forget_hook(HOOK1_VA);
+        }
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        assert_eq!(
+            *sibling_removed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            vec![HOOK1_GPA, PAD_GPA],
+            "forgetting one hook on a shared page must leave the shared GPA tracked for remaining hooks"
+        );
+
         // 4. `hook_remove_tracked` on an unhooked target emits `log_err!` without holding lock.
         {
             let mut reg = lock_hook_registry();
@@ -2268,6 +3666,8 @@ mod tests {
                             TrackedNativeCommandBackend::new(
                                 &mut state.hooks,
                                 &mut state.arena,
+                                &mut state.sessions,
+                                &mut state.lifecycle,
                                 &mut state.kernel,
                             )
                         };
@@ -2285,7 +3685,8 @@ mod tests {
                             entered_w.store(true, Ordering::Release);
                             false
                         },
-                        |_va, _off, _patch| None,
+                        |_page_va| 0,
+                        |_va, _gpa, _off, _patch| None,
                     ),
                     BlockedStdoutCase::HookRemoveTracked => {
                         // SAFETY: `UNHOOKED_VA` fails at `records.remove` -> `log_err!`.
@@ -2293,6 +3694,8 @@ mod tests {
                             TrackedNativeCommandBackend::new(
                                 &mut state.hooks,
                                 &mut state.arena,
+                                &mut state.sessions,
+                                &mut state.lifecycle,
                                 &mut state.kernel,
                             )
                         };
@@ -2391,6 +3794,10 @@ mod tests {
         HooksEnd,
         ArenaStart { base_va: usize, capacity: usize },
         ArenaEnd,
+        SessionsStart { is_empty: bool },
+        SessionsEnd,
+        LifecycleStart { phase: LifecyclePhase },
+        LifecycleEnd,
         KernelStart {
             cr3: u64,
             has_nt: bool,
@@ -2437,6 +3844,48 @@ mod tests {
         }
     }
 
+    struct ObservedSessions<'a> {
+        inner: Option<SessionManager>,
+        events: &'a RefCell<Vec<RealAppDropEvent>>,
+    }
+
+    impl Drop for ObservedSessions<'_> {
+        fn drop(&mut self) {
+            if let Some(sessions) = self.inner.take() {
+                self.events
+                    .borrow_mut()
+                    .push(RealAppDropEvent::SessionsStart {
+                        is_empty: sessions.is_empty(),
+                    });
+                drop(sessions);
+                self.events
+                    .borrow_mut()
+                    .push(RealAppDropEvent::SessionsEnd);
+            }
+        }
+    }
+
+    struct ObservedLifecycle<'a> {
+        inner: Option<LifecycleController>,
+        events: &'a RefCell<Vec<RealAppDropEvent>>,
+    }
+
+    impl Drop for ObservedLifecycle<'_> {
+        fn drop(&mut self) {
+            if let Some(lifecycle) = self.inner.take() {
+                self.events
+                    .borrow_mut()
+                    .push(RealAppDropEvent::LifecycleStart {
+                        phase: lifecycle.phase(),
+                    });
+                drop(lifecycle);
+                self.events
+                    .borrow_mut()
+                    .push(RealAppDropEvent::LifecycleEnd);
+            }
+        }
+    }
+
     struct ObservedKernel<'a> {
         inner: Option<KernelState>,
         events: &'a RefCell<Vec<RealAppDropEvent>>,
@@ -2476,6 +3925,8 @@ mod tests {
 
         assert!(core::mem::needs_drop::<HookManager>());
         assert!(core::mem::needs_drop::<HookArena>());
+        assert!(core::mem::needs_drop::<SessionManager>());
+        assert!(core::mem::needs_drop::<LifecycleController>());
         assert!(core::mem::needs_drop::<KernelState>());
         assert!(core::mem::needs_drop::<AppState>());
 
@@ -2530,16 +3981,19 @@ mod tests {
             assert_eq!(arena.capacity(), PAD_VSIZE as usize);
 
             let hooks = HookManager::new();
-            (hooks, arena, kernel)
+            let sessions = SessionManager::new();
+            let lifecycle = LifecycleController::new();
+            (hooks, arena, sessions, lifecycle, kernel)
         };
 
         // 1. Real `AppState` struct field-order witness using real `HookManager`, populated
-        //    `HookArena`, and populated `KernelState` on BOTH normal exit and panic unwind.
+        //    `HookArena`, `SessionManager`, `LifecycleController`, and populated `KernelState`
+        //    on BOTH normal exit and panic unwind.
         for unwind_via_panic in [false, true] {
             let events = RefCell::new(Vec::<RealAppDropEvent>::new());
             let events_ref = &events;
             let outer = RealOuterGuard(events_ref);
-            let (hooks, arena, kernel) = build_populated_parts();
+            let (hooks, arena, sessions, lifecycle, kernel) = build_populated_parts();
 
             let state = AppState {
                 hooks: ObservedHooks {
@@ -2548,6 +4002,14 @@ mod tests {
                 },
                 arena: ObservedArena {
                     inner: Some(arena),
+                    events: events_ref,
+                },
+                sessions: ObservedSessions {
+                    inner: Some(sessions),
+                    events: events_ref,
+                },
+                lifecycle: ObservedLifecycle {
+                    inner: Some(lifecycle),
                     events: events_ref,
                 },
                 kernel: ObservedKernel {
@@ -2587,6 +4049,12 @@ mod tests {
                     capacity: PAD_VSIZE as usize,
                 },
                 RealAppDropEvent::ArenaEnd,
+                RealAppDropEvent::SessionsStart { is_empty: true },
+                RealAppDropEvent::SessionsEnd,
+                RealAppDropEvent::LifecycleStart {
+                    phase: LifecyclePhase::Idle,
+                },
+                RealAppDropEvent::LifecycleEnd,
                 RealAppDropEvent::KernelStart {
                     cr3: TEST_CR3,
                     has_nt: true,
@@ -2598,17 +4066,22 @@ mod tests {
             assert_eq!(*events.borrow(), expected);
         }
 
-        // 2. Direct concrete default `AppState<HookManager, HookArena, KernelState>` populated
-        //    drop on both normal exit and panic unwind.
+        // 2. Direct concrete default
+        //    `AppState<HookManager, HookArena, SessionManager, LifecycleController, KernelState>`
+        //    populated drop on both normal exit and panic unwind.
         for unwind_via_panic in [false, true] {
-            let (hooks, arena, kernel) = build_populated_parts();
+            let (hooks, arena, sessions, lifecycle, kernel) = build_populated_parts();
             let state: AppState = AppState {
                 hooks,
                 arena,
+                sessions,
+                lifecycle,
                 kernel,
             };
             assert_eq!(state.arena.base_va(), EXPECTED_PAD_VA);
             assert_eq!(state.arena.capacity(), PAD_VSIZE as usize);
+            assert!(state.sessions.is_empty());
+            assert_eq!(state.lifecycle.phase(), LifecyclePhase::Idle);
             assert_eq!(state.kernel.curr_cr3, TEST_CR3);
             assert_eq!(state.kernel.modules_list.len(), 2);
 
@@ -2628,5 +4101,784 @@ mod tests {
                 drop(state);
             }
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CtrlTeardownEvent {
+        HookRemove(u64),
+        SessionOpen {
+            pid: u32,
+            creation_time: u64,
+        },
+        SessionAliveCheck(bool),
+        SessionResumeThread {
+            tid: u32,
+            restored_rip: Option<u64>,
+        },
+        SessionFreeRegion(u64),
+    }
+
+    struct MockEmergencySessionOps {
+        open_ok: bool,
+        alive_checks: std::collections::VecDeque<bool>,
+        log: Arc<Mutex<Vec<CtrlTeardownEvent>>>,
+    }
+
+    impl EmergencySessionOps for MockEmergencySessionOps {
+        fn open_process(&mut self, pid: u32, expected_creation_time: u64) -> bool {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(CtrlTeardownEvent::SessionOpen {
+                    pid,
+                    creation_time: expected_creation_time,
+                });
+            self.open_ok
+        }
+
+        fn is_process_alive(&mut self) -> bool {
+            let alive = self.alive_checks.pop_front().unwrap_or(true);
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(CtrlTeardownEvent::SessionAliveCheck(alive));
+            alive
+        }
+
+        fn resume_thread(&mut self, tid: u32, saved_context: Option<&AlignedContext>) -> bool {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(CtrlTeardownEvent::SessionResumeThread {
+                    tid,
+                    restored_rip: saved_context.map(|c| c.Rip),
+                });
+            true
+        }
+
+        fn free_region(&mut self, base: u64) -> bool {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(CtrlTeardownEvent::SessionFreeRegion(base));
+            true
+        }
+    }
+
+    #[test]
+    fn console_ctrl_handler_runs_session_teardown_after_slat_hooks() {
+        let _serial = CTRL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restore = GlobalRegistryRestoreGuard;
+
+        const PAD_GPA: u64 = 0x0000_0000_1111_0000;
+        const HOOK_VA: usize = 0xFFFF_F801_2000_1000;
+        const HOOK_GPA: u64 = 0x0000_0000_2222_1000;
+        const TARGET_PID: u32 = 4242;
+        const CREATION_TIME: u64 = 0x01DB_0000_1234_5678;
+        const SUSPENDED_TID: u32 = 9001;
+        const SAVED_RIP: u64 = 0x0000_7FF6_1000_4321;
+        const R1: u64 = 0x0000_0200_0001_0000;
+        const R2: u64 = 0x0000_0200_0002_0000;
+        const R3: u64 = 0x0000_0200_0003_0000;
+
+        #[cfg(windows)]
+        const CLOSE_EVENT: u32 = CTRL_CLOSE_EVENT;
+        #[cfg(not(windows))]
+        const CLOSE_EVENT: u32 = 2;
+
+        // 1. Full ordering: SLAT hook -> Pad arena -> Session open -> alive -> resume thread
+        //    (with restored context) -> re-check alive -> free regions in strict LIFO order.
+        let log = Arc::new(Mutex::new(Vec::<CtrlTeardownEvent>::new()));
+        let hook_log = Arc::clone(&log);
+        {
+            let mut reg = lock_hook_registry();
+            reg.clear();
+            reg.remove_override = Some(Box::new(move |gpa| {
+                hook_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(CtrlTeardownEvent::HookRemove(gpa));
+                true
+            }));
+            reg.record_arena(PAD_GPA);
+            reg.record_hook(HOOK_VA, HOOK_GPA, None);
+        }
+        let mut saved_ctx = AlignedContext::zeroed();
+        saved_ctx.Rip = SAVED_RIP;
+        {
+            let mut sess = lock_session_registry();
+            sess.clear();
+            sess.ops_override = Some(Box::new(MockEmergencySessionOps {
+                open_ok: true,
+                alive_checks: [true, true].into_iter().collect(),
+                log: Arc::clone(&log),
+            }));
+            sess.record_snapshot(MirroredSession {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+                suspended_thread: Some(MirroredSuspendedThread {
+                    tid: SUSPENDED_TID,
+                    saved_context: Some(Box::new(saved_ctx)),
+                }),
+                regions: vec![R1, R2, R3],
+            });
+        }
+
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        let expected = vec![
+            CtrlTeardownEvent::HookRemove(HOOK_GPA),
+            CtrlTeardownEvent::HookRemove(PAD_GPA),
+            CtrlTeardownEvent::SessionOpen {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+            },
+            CtrlTeardownEvent::SessionAliveCheck(true),
+            CtrlTeardownEvent::SessionResumeThread {
+                tid: SUSPENDED_TID,
+                restored_rip: Some(SAVED_RIP),
+            },
+            CtrlTeardownEvent::SessionAliveCheck(true),
+            CtrlTeardownEvent::SessionFreeRegion(R3),
+            CtrlTeardownEvent::SessionFreeRegion(R2),
+            CtrlTeardownEvent::SessionFreeRegion(R1),
+        ];
+        assert_eq!(*log.lock().unwrap_or_else(PoisonError::into_inner), expected);
+
+        // 2. Repeated control event is idempotent (no duplicate session or hook teardown).
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        assert_eq!(*log.lock().unwrap_or_else(PoisonError::into_inner), expected);
+
+        // 3. Once `tearing_down` is set, tracked native session mutators reject new work cleanly.
+        let mut state = AppState::new();
+        // SAFETY: `tearing_down == true` short-circuits before any Win32 or hypercall work.
+        let mut cmd_backend = unsafe {
+            TrackedNativeCommandBackend::new(
+                &mut state.hooks,
+                &mut state.arena,
+                &mut state.sessions,
+                &mut state.lifecycle,
+                &mut state.kernel,
+            )
+        };
+        assert_eq!(
+            cmd_backend.session_open(TARGET_PID),
+            Err("console termination in progress".to_string())
+        );
+        assert_eq!(
+            cmd_backend.session_alloc_region(0, 0x1000, 0x04),
+            Err("console termination in progress".to_string())
+        );
+        assert_eq!(
+            cmd_backend.session_load_module(r"C:\test.dll", InvokeMode::RemoteThread, 1000),
+            Err("console termination in progress".to_string())
+        );
+
+        // 4. Dead process skips thread resume and region frees.
+        let dead_log = Arc::new(Mutex::new(Vec::<CtrlTeardownEvent>::new()));
+        let mut dead_ops = MockEmergencySessionOps {
+            open_ok: true,
+            alive_checks: [false].into_iter().collect(),
+            log: Arc::clone(&dead_log),
+        };
+        let snapshot = MirroredSession {
+            pid: TARGET_PID,
+            creation_time: CREATION_TIME,
+            suspended_thread: Some(MirroredSuspendedThread {
+                tid: SUSPENDED_TID,
+                saved_context: None,
+            }),
+            regions: vec![R1, R2],
+        };
+        assert!(!run_emergency_session_teardown(&snapshot, &mut dead_ops));
+        assert_eq!(
+            *dead_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                CtrlTeardownEvent::SessionOpen {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                },
+                CtrlTeardownEvent::SessionAliveCheck(false),
+            ]
+        );
+
+        // 5. PID-reuse / OpenProcess failure skips liveness check, thread resume, and region frees.
+        let open_fail_log = Arc::new(Mutex::new(Vec::<CtrlTeardownEvent>::new()));
+        let mut open_fail_ops = MockEmergencySessionOps {
+            open_ok: false,
+            alive_checks: [true].into_iter().collect(),
+            log: Arc::clone(&open_fail_log),
+        };
+        assert!(!run_emergency_session_teardown(
+            &snapshot,
+            &mut open_fail_ops
+        ));
+        assert_eq!(
+            *open_fail_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![CtrlTeardownEvent::SessionOpen {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+            }]
+        );
+
+        // 6. Process exiting right after thread resume skips region frees.
+        let post_resume_dead_log = Arc::new(Mutex::new(Vec::<CtrlTeardownEvent>::new()));
+        let mut post_resume_dead_ops = MockEmergencySessionOps {
+            open_ok: true,
+            alive_checks: [true, false].into_iter().collect(),
+            log: Arc::clone(&post_resume_dead_log),
+        };
+        assert!(run_emergency_session_teardown(
+            &snapshot,
+            &mut post_resume_dead_ops
+        ));
+        assert_eq!(
+            *post_resume_dead_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            vec![
+                CtrlTeardownEvent::SessionOpen {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                },
+                CtrlTeardownEvent::SessionAliveCheck(true),
+                CtrlTeardownEvent::SessionResumeThread {
+                    tid: SUSPENDED_TID,
+                    restored_rip: None,
+                },
+                CtrlTeardownEvent::SessionAliveCheck(false),
+            ]
+        );
+
+        // 7. Snapshot with no suspended thread and no tracked regions performs zero remote ops.
+        let noop_log = Arc::new(Mutex::new(Vec::<CtrlTeardownEvent>::new()));
+        let mut noop_ops = MockEmergencySessionOps {
+            open_ok: true,
+            alive_checks: [true].into_iter().collect(),
+            log: Arc::clone(&noop_log),
+        };
+        let empty_snapshot = MirroredSession {
+            pid: TARGET_PID,
+            creation_time: CREATION_TIME,
+            suspended_thread: None,
+            regions: Vec::new(),
+        };
+        assert!(run_emergency_session_teardown(
+            &empty_snapshot,
+            &mut noop_ops
+        ));
+        assert!(
+            noop_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+
+        // 8. Poisoned `ACTIVE_SESSION_MIRROR` still recovers and frees tracked regions on ctrl.
+        let poison_log = Arc::new(Mutex::new(Vec::<CtrlTeardownEvent>::new()));
+        {
+            let mut reg = lock_hook_registry();
+            reg.clear();
+            reg.remove_override = Some(Box::new(|_| true));
+        }
+        {
+            let mut sess = lock_session_registry();
+            sess.clear();
+            sess.ops_override = Some(Box::new(MockEmergencySessionOps {
+                open_ok: true,
+                alive_checks: [true].into_iter().collect(),
+                log: Arc::clone(&poison_log),
+            }));
+            sess.record_snapshot(MirroredSession {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+                suspended_thread: None,
+                regions: vec![R1, R2],
+            });
+        }
+        let poison_res = std::thread::spawn(|| {
+            let _guard = ACTIVE_SESSION_MIRROR
+                .lock()
+                .expect("lock session mirror before poisoning");
+            panic!("intentional session mirror poison");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(ACTIVE_SESSION_MIRROR.is_poisoned());
+
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        assert_eq!(
+            *poison_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                CtrlTeardownEvent::SessionOpen {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                },
+                CtrlTeardownEvent::SessionAliveCheck(true),
+                CtrlTeardownEvent::SessionFreeRegion(R2),
+                CtrlTeardownEvent::SessionFreeRegion(R1),
+            ]
+        );
+        ACTIVE_SESSION_MIRROR.clear_poison();
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum LifecycleCtrlEvent {
+        HookRemove(u64),
+        OpenProcess {
+            pid: u32,
+            creation_time: u64,
+            need_terminate: bool,
+        },
+        AliveCheck(bool),
+        SignalStopEvent(String),
+        WaitProcessExit(u32),
+        ResumeThread {
+            tid: u32,
+            restored_rip: Option<u64>,
+        },
+        FreeRegion(u64),
+        TerminateProcess(u32),
+    }
+
+    struct MockEmergencyLifecycleOps {
+        open_res: Result<(), String>,
+        alive_checks: std::collections::VecDeque<bool>,
+        fail_stop_events: Vec<String>,
+        wait_res: Result<bool, String>,
+        fail_free_regions: Vec<u64>,
+        terminate_res: Result<(), String>,
+        log: Arc<Mutex<Vec<LifecycleCtrlEvent>>>,
+    }
+
+    impl MockEmergencyLifecycleOps {
+        fn new(log: Arc<Mutex<Vec<LifecycleCtrlEvent>>>) -> Self {
+            Self {
+                open_res: Ok(()),
+                alive_checks: [true, true].into_iter().collect(),
+                fail_stop_events: Vec::new(),
+                wait_res: Ok(false),
+                fail_free_regions: Vec::new(),
+                terminate_res: Ok(()),
+                log,
+            }
+        }
+    }
+
+    impl EmergencyLifecycleOps for MockEmergencyLifecycleOps {
+        fn cancel_wait(&mut self, _handle: &LifecycleCancelHandle) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_process(
+            &mut self,
+            pid: u32,
+            expected_creation_time: u64,
+            need_terminate: bool,
+        ) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::OpenProcess {
+                    pid,
+                    creation_time: expected_creation_time,
+                    need_terminate,
+                });
+            self.open_res.clone()
+        }
+
+        fn is_process_alive(&mut self) -> bool {
+            let alive = self.alive_checks.pop_front().unwrap_or(true);
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::AliveCheck(alive));
+            alive
+        }
+
+        fn signal_stop_event(&mut self, name: &str) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::SignalStopEvent(name.to_string()));
+            if self.fail_stop_events.iter().any(|s| s == name) {
+                Err(format!("OpenEventW failed for {name}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn wait_process_exit(&mut self, timeout_ms: u32) -> Result<bool, String> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::WaitProcessExit(timeout_ms));
+            self.wait_res.clone()
+        }
+
+        fn resume_thread(
+            &mut self,
+            tid: u32,
+            saved_context: Option<&AlignedContext>,
+        ) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::ResumeThread {
+                    tid,
+                    restored_rip: saved_context.map(|c| c.Rip),
+                });
+            Ok(())
+        }
+
+        fn free_region(&mut self, base: u64) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::FreeRegion(base));
+            if self.fail_free_regions.contains(&base) {
+                Err(format!("VirtualFreeEx failed for 0x{base:016x}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn terminate_process(&mut self, exit_code: u32) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(LifecycleCtrlEvent::TerminateProcess(exit_code));
+            self.terminate_res.clone()
+        }
+    }
+
+    #[test]
+    fn console_ctrl_handler_runs_lifecycle_teardown_after_slat_hooks() {
+        let _serial = CTRL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restore = GlobalRegistryRestoreGuard;
+
+        const PAD_GPA: u64 = 0x0000_0000_1111_0000;
+        const HOOK_VA: usize = 0xFFFF_F801_2000_1000;
+        const HOOK_GPA: u64 = 0x0000_0000_2222_1000;
+        const TARGET_PID: u32 = 6060;
+        const CREATION_TIME: u64 = 0x01DB_6060_1234_5678;
+        const SUSPENDED_TID: u32 = 9009;
+        const SAVED_RIP: u64 = 0x0000_7FF6_1000_5678;
+        const R1: u64 = 0x0000_0200_0001_0000;
+        const R2: u64 = 0x0000_0200_0002_0000;
+
+        #[cfg(windows)]
+        const CLOSE_EVENT: u32 = CTRL_CLOSE_EVENT;
+        #[cfg(not(windows))]
+        const CLOSE_EVENT: u32 = 2;
+
+        // 1. Full ordering: SLAT hook -> Pad arena -> Lifecycle open -> alive ->
+        //    LIFO stop events (stop_b -> stop_a) -> stop grace wait -> resume thread ->
+        //    re-check alive -> LIFO free regions (R2 -> R1) -> terminate launched target.
+        let log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let hook_log = Arc::clone(&log);
+        {
+            let mut reg = lock_hook_registry();
+            reg.clear();
+            reg.remove_override = Some(Box::new(move |gpa| {
+                hook_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(LifecycleCtrlEvent::HookRemove(gpa));
+                true
+            }));
+            reg.record_arena(PAD_GPA);
+            reg.record_hook(HOOK_VA, HOOK_GPA, None);
+        }
+        let mut saved_ctx = AlignedContext::zeroed();
+        saved_ctx.Rip = SAVED_RIP;
+        {
+            let mut lc = lock_lifecycle_registry();
+            lc.clear();
+            lc.ops_override = Some(Box::new(MockEmergencyLifecycleOps::new(Arc::clone(&log))));
+            lc.record_snapshot(MirroredLifecycle {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+                launched_by_controller: true,
+                terminate_on_close: true,
+                stop_timeout_ms: 250,
+                terminate_exit_code: 9,
+                tainted: false,
+                stop_event_names: vec!["Local\\stop_a".to_string(), "Local\\stop_b".to_string()],
+                cancel_handle: None,
+                session: Some(MirroredSession {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                    suspended_thread: Some(MirroredSuspendedThread {
+                        tid: SUSPENDED_TID,
+                        saved_context: Some(Box::new(saved_ctx)),
+                    }),
+                    regions: vec![R1, R2],
+                }),
+            });
+        }
+
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        let expected = vec![
+            LifecycleCtrlEvent::HookRemove(HOOK_GPA),
+            LifecycleCtrlEvent::HookRemove(PAD_GPA),
+            LifecycleCtrlEvent::OpenProcess {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+                need_terminate: true,
+            },
+            LifecycleCtrlEvent::AliveCheck(true),
+            LifecycleCtrlEvent::SignalStopEvent("Local\\stop_b".to_string()),
+            LifecycleCtrlEvent::SignalStopEvent("Local\\stop_a".to_string()),
+            LifecycleCtrlEvent::WaitProcessExit(250),
+            LifecycleCtrlEvent::ResumeThread {
+                tid: SUSPENDED_TID,
+                restored_rip: Some(SAVED_RIP),
+            },
+            LifecycleCtrlEvent::AliveCheck(true),
+            LifecycleCtrlEvent::FreeRegion(R2),
+            LifecycleCtrlEvent::FreeRegion(R1),
+            LifecycleCtrlEvent::TerminateProcess(9),
+        ];
+        assert_eq!(*log.lock().unwrap_or_else(PoisonError::into_inner), expected);
+        assert_eq!(
+            lock_lifecycle_registry().last_report,
+            Some(EmergencyLifecycleReport {
+                canceled_wait: false,
+                target_alive: true,
+                stop_signaled: 2,
+                stop_wait_exited: false,
+                session_cleaned: true,
+                terminated_target: true,
+                errors: Vec::new(),
+            })
+        );
+
+        // 2. Repeated control event is strictly idempotent.
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        assert_eq!(*log.lock().unwrap_or_else(PoisonError::into_inner), expected);
+
+        // 3. Once `tearing_down == true`, tracked native lifecycle mutators reject new work cleanly.
+        let mut state = AppState::new();
+        // SAFETY: `tearing_down == true` short-circuits before any Win32 or hypercall work.
+        let mut cmd_backend = unsafe {
+            TrackedNativeCommandBackend::new(
+                &mut state.hooks,
+                &mut state.arena,
+                &mut state.sessions,
+                &mut state.lifecycle,
+                &mut state.kernel,
+            )
+        };
+        assert_eq!(
+            cmd_backend.lifecycle_launch(
+                &LaunchSpec::new(r"C:\Apps\TargetApp.exe"),
+                LifecyclePolicy::terminate_on_close(),
+                500,
+            ),
+            Err("console termination in progress".to_string())
+        );
+        assert_eq!(
+            cmd_backend.lifecycle_attach(&AttachTarget::Pid(TARGET_PID), 500),
+            Err("console termination in progress".to_string())
+        );
+        assert_eq!(
+            cmd_backend.lifecycle_load(&ModuleLoadSpec::new(r"C:\mods\agent.dll")),
+            Err("console termination in progress".to_string())
+        );
+
+        // 4. Stop-event and region-free error handling: errors are collected, remaining steps still run.
+        let err_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let mut err_ops = MockEmergencyLifecycleOps::new(Arc::clone(&err_log));
+        err_ops.fail_stop_events = vec!["Local\\stop_b".to_string()];
+        err_ops.fail_free_regions = vec![R2];
+        err_ops.terminate_res = Err("TerminateProcess failed: win32_error=5".to_string());
+        let snap = MirroredLifecycle {
+            pid: TARGET_PID,
+            creation_time: CREATION_TIME,
+            launched_by_controller: true,
+            terminate_on_close: true,
+            stop_timeout_ms: 100,
+            terminate_exit_code: 1,
+            tainted: false,
+            stop_event_names: vec!["Local\\stop_a".to_string(), "Local\\stop_b".to_string()],
+            cancel_handle: None,
+            session: Some(MirroredSession {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+                suspended_thread: None,
+                regions: vec![R1, R2],
+            }),
+        };
+        let err_report = run_emergency_lifecycle_teardown(&snap, &mut err_ops);
+        assert!(err_report.target_alive);
+        assert_eq!(err_report.stop_signaled, 1);
+        assert!(err_report.session_cleaned);
+        assert!(!err_report.terminated_target);
+        assert_eq!(err_report.errors.len(), 3);
+        assert!(err_report.errors[0].contains("Local\\stop_b"));
+        assert!(err_report.errors[1].contains(&format!("0x{R2:016x}")));
+        assert!(err_report.errors[2].contains("terminate process"));
+        assert_eq!(
+            *err_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                LifecycleCtrlEvent::OpenProcess {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                    need_terminate: true,
+                },
+                LifecycleCtrlEvent::AliveCheck(true),
+                LifecycleCtrlEvent::SignalStopEvent("Local\\stop_b".to_string()),
+                LifecycleCtrlEvent::SignalStopEvent("Local\\stop_a".to_string()),
+                LifecycleCtrlEvent::WaitProcessExit(100),
+                LifecycleCtrlEvent::FreeRegion(R2),
+                LifecycleCtrlEvent::FreeRegion(R1),
+                LifecycleCtrlEvent::TerminateProcess(1),
+            ]
+        );
+
+        // 5. Stop grace wait observes graceful exit -> skips remote region frees and terminate.
+        let exit_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let mut exit_ops = MockEmergencyLifecycleOps::new(Arc::clone(&exit_log));
+        exit_ops.wait_res = Ok(true);
+        let exit_report = run_emergency_lifecycle_teardown(&snap, &mut exit_ops);
+        assert!(exit_report.stop_wait_exited);
+        assert!(!exit_report.session_cleaned);
+        assert!(!exit_report.terminated_target);
+        assert!(exit_report.errors.is_empty());
+        assert_eq!(
+            *exit_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                LifecycleCtrlEvent::OpenProcess {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                    need_terminate: true,
+                },
+                LifecycleCtrlEvent::AliveCheck(true),
+                LifecycleCtrlEvent::SignalStopEvent("Local\\stop_b".to_string()),
+                LifecycleCtrlEvent::SignalStopEvent("Local\\stop_a".to_string()),
+                LifecycleCtrlEvent::WaitProcessExit(100),
+            ]
+        );
+
+        // 6. Attached target (detach policy) signals stop events & frees regions without terminating.
+        let detach_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let mut detach_ops = MockEmergencyLifecycleOps::new(Arc::clone(&detach_log));
+        let mut detach_snap = snap.clone();
+        detach_snap.launched_by_controller = false;
+        detach_snap.terminate_on_close = false;
+        let detach_report = run_emergency_lifecycle_teardown(&detach_snap, &mut detach_ops);
+        assert_eq!(detach_report.stop_signaled, 2);
+        assert!(detach_report.session_cleaned);
+        assert!(!detach_report.terminated_target);
+        assert!(
+            !detach_log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|e| matches!(e, LifecycleCtrlEvent::TerminateProcess(_)))
+        );
+
+        // 7. Tainted launched lifecycle skips stop events & region frees, still resumes thread and terminates.
+        let taint_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let mut taint_ops = MockEmergencyLifecycleOps::new(Arc::clone(&taint_log));
+        let mut taint_snap = snap.clone();
+        taint_snap.tainted = true;
+        taint_snap.session.as_mut().unwrap().suspended_thread = Some(MirroredSuspendedThread {
+            tid: SUSPENDED_TID,
+            saved_context: None,
+        });
+        let taint_report = run_emergency_lifecycle_teardown(&taint_snap, &mut taint_ops);
+        assert_eq!(taint_report.stop_signaled, 0);
+        assert!(taint_report.terminated_target);
+        assert_eq!(
+            *taint_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                LifecycleCtrlEvent::OpenProcess {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                    need_terminate: true,
+                },
+                LifecycleCtrlEvent::AliveCheck(true),
+                LifecycleCtrlEvent::ResumeThread {
+                    tid: SUSPENDED_TID,
+                    restored_rip: None,
+                },
+                LifecycleCtrlEvent::AliveCheck(true),
+                LifecycleCtrlEvent::TerminateProcess(1),
+            ]
+        );
+
+        // 8. Dead process and PID-reuse failure skip stop events, remote frees, and termination.
+        let dead_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let mut dead_ops = MockEmergencyLifecycleOps::new(Arc::clone(&dead_log));
+        dead_ops.alive_checks = [false].into_iter().collect();
+        let dead_report = run_emergency_lifecycle_teardown(&snap, &mut dead_ops);
+        assert!(!dead_report.target_alive);
+        assert_eq!(dead_report.stop_signaled, 0);
+        assert!(!dead_report.terminated_target);
+
+        let reuse_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        let mut reuse_ops = MockEmergencyLifecycleOps::new(Arc::clone(&reuse_log));
+        reuse_ops.open_res = Err("process identity mismatch".to_string());
+        let reuse_report = run_emergency_lifecycle_teardown(&snap, &mut reuse_ops);
+        assert!(!reuse_report.target_alive);
+        assert_eq!(reuse_report.errors.len(), 1);
+        assert!(reuse_report.errors[0].contains("identity mismatch"));
+
+        // 9. Poisoned `ACTIVE_LIFECYCLE_MIRROR` recovers and executes emergency teardown cleanly.
+        let poison_log = Arc::new(Mutex::new(Vec::<LifecycleCtrlEvent>::new()));
+        {
+            let mut reg = lock_hook_registry();
+            reg.clear();
+            reg.remove_override = Some(Box::new(|_| true));
+        }
+        {
+            let mut lc = lock_lifecycle_registry();
+            lc.clear();
+            lc.ops_override = Some(Box::new(MockEmergencyLifecycleOps::new(Arc::clone(
+                &poison_log,
+            ))));
+            lc.record_snapshot(MirroredLifecycle {
+                pid: TARGET_PID,
+                creation_time: CREATION_TIME,
+                launched_by_controller: true,
+                terminate_on_close: true,
+                stop_timeout_ms: 0,
+                terminate_exit_code: 7,
+                tainted: false,
+                stop_event_names: vec!["Local\\poison_stop".to_string()],
+                cancel_handle: None,
+                session: None,
+            });
+        }
+        let poison_res = std::thread::spawn(|| {
+            let _guard = ACTIVE_LIFECYCLE_MIRROR
+                .lock()
+                .expect("lock lifecycle mirror before poisoning");
+            panic!("intentional lifecycle mirror poison");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(ACTIVE_LIFECYCLE_MIRROR.is_poisoned());
+
+        assert!(!handle_console_ctrl_event(CLOSE_EVENT));
+        assert_eq!(
+            *poison_log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![
+                LifecycleCtrlEvent::OpenProcess {
+                    pid: TARGET_PID,
+                    creation_time: CREATION_TIME,
+                    need_terminate: true,
+                },
+                LifecycleCtrlEvent::AliveCheck(true),
+                LifecycleCtrlEvent::SignalStopEvent("Local\\poison_stop".to_string()),
+                LifecycleCtrlEvent::TerminateProcess(7),
+            ]
+        );
+        ACTIVE_LIFECYCLE_MIRROR.clear_poison();
     }
 }

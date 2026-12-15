@@ -40,6 +40,9 @@ pub const TRUE: Boolean = 1;
 /// Native UEFI `EFI_PHYSICAL_ADDRESS` (`UINT64` in `UefiBaseType.h:54`).
 pub type PhysicalAddress = u64;
 
+/// Native UEFI `EFI_VIRTUAL_ADDRESS` (`UINT64` in `UefiBaseType.h:59`).
+pub type VirtualAddress = u64;
+
 /// Native UEFI `EFI_EVENT` (`VOID *` in `UefiBaseType.h:41`).
 pub type Event = *mut c_void;
 
@@ -61,6 +64,9 @@ pub const EFI_DEVICE_ERROR: EfiStatus = EfiStatus::from_raw(ERROR_BIT | 7);
 
 // --- EFI_MEMORY_TYPE (`UefiMultiPhase.h:44-113`) ---
 
+/// `EfiReservedMemoryType` (`0`).
+pub const MEMORY_TYPE_RESERVED: u32 = 0;
+
 /// `EfiLoaderCode` (`1`).
 pub const MEMORY_TYPE_LOADER_CODE: u32 = 1;
 
@@ -78,6 +84,36 @@ pub const MEMORY_TYPE_RUNTIME_SERVICES_CODE: u32 = 5;
 
 /// `EfiRuntimeServicesData` (`6`).
 pub const MEMORY_TYPE_RUNTIME_SERVICES_DATA: u32 = 6;
+
+/// `EfiConventionalMemory` (`7`).
+pub const MEMORY_TYPE_CONVENTIONAL: u32 = 7;
+
+/// `EfiUnusableMemory` (`8`).
+pub const MEMORY_TYPE_UNUSABLE: u32 = 8;
+
+/// `EfiACPIReclaimMemory` (`9`).
+pub const MEMORY_TYPE_ACPI_RECLAIM: u32 = 9;
+
+/// `EfiACPIMemoryNVS` (`10`).
+pub const MEMORY_TYPE_ACPI_NVS: u32 = 10;
+
+/// `EfiMemoryMappedIO` (`11`).
+pub const MEMORY_TYPE_MMIO: u32 = 11;
+
+/// `EfiMemoryMappedIOPortSpace` (`12`).
+pub const MEMORY_TYPE_MMIO_PORT_SPACE: u32 = 12;
+
+/// `EfiPalCode` (`13`).
+pub const MEMORY_TYPE_PAL_CODE: u32 = 13;
+
+/// `EfiPersistentMemory` (`14`).
+pub const MEMORY_TYPE_PERSISTENT_MEMORY: u32 = 14;
+
+/// `EfiUnacceptedMemoryType` (`15`).
+pub const MEMORY_TYPE_UNACCEPTED: u32 = 15;
+
+/// `EFI_MEMORY_DESCRIPTOR_VERSION` (`1`, `UefiSpec.h`).
+pub const EFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
 
 // --- EFI_ALLOCATE_TYPE (`UefiSpec.h:32-50`) ---
 
@@ -251,6 +287,22 @@ pub struct TableHeader {
     pub header_size: u32,
     pub crc32: u32,
     pub reserved: u32,
+}
+
+/// UEFI Memory Descriptor (`EFI_MEMORY_DESCRIPTOR`, UEFI 2.10 Section 7.2,
+/// `UefiSpec.h`).
+///
+/// Firmware may return a `DescriptorSize` larger than `size_of::<Self>()` (for
+/// example 48 bytes on EDK2/OVMF x64); callers must always stride by the
+/// returned `DescriptorSize`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryDescriptor {
+    pub r#type: u32,
+    pub physical_start: PhysicalAddress,
+    pub virtual_start: VirtualAddress,
+    pub number_of_pages: u64,
+    pub attribute: u64,
 }
 
 /// UEFI Simple Text Output Protocol (`EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL`,
@@ -1494,6 +1546,15 @@ const _: () = {
     assert!(offset_of!(TableHeader, crc32) == 16);
     assert!(offset_of!(TableHeader, reserved) == 20);
 
+    assert!(size_of::<MemoryDescriptor>() == 40);
+    assert!(align_of::<MemoryDescriptor>() == 8);
+    assert!(offset_of!(MemoryDescriptor, r#type) == 0);
+    assert!(offset_of!(MemoryDescriptor, physical_start) == 8);
+    assert!(offset_of!(MemoryDescriptor, virtual_start) == 16);
+    assert!(offset_of!(MemoryDescriptor, number_of_pages) == 24);
+    assert!(offset_of!(MemoryDescriptor, attribute) == 32);
+    assert!(EFI_MEMORY_DESCRIPTOR_VERSION == 1);
+
     assert!(size_of::<DevicePathProtocol>() == 4);
     assert!(align_of::<DevicePathProtocol>() == 1);
     assert!(offset_of!(DevicePathProtocol, r#type) == 0);
@@ -1649,13 +1710,26 @@ mod tests {
 
     #[test]
     fn abi_layouts_and_guids_match_edk2_headers() {
+        assert_eq!(MEMORY_TYPE_RESERVED, 0);
         assert_eq!(MEMORY_TYPE_LOADER_DATA, 2);
         assert_eq!(MEMORY_TYPE_RUNTIME_SERVICES_DATA, 6);
+        assert_eq!(MEMORY_TYPE_CONVENTIONAL, 7);
+        assert_eq!(MEMORY_TYPE_ACPI_RECLAIM, 9);
+        assert_eq!(MEMORY_TYPE_MMIO, 11);
+        assert_eq!(MEMORY_TYPE_MMIO_PORT_SPACE, 12);
+        assert_eq!(EFI_MEMORY_DESCRIPTOR_VERSION, 1);
         assert_eq!(ALLOCATE_ANY_PAGES, 0);
         assert_eq!(LOCATE_BY_PROTOCOL, 2);
 
         assert_eq!(size_of::<Guid>(), 16);
         assert_eq!(size_of::<TableHeader>(), 24);
+        assert_eq!(size_of::<MemoryDescriptor>(), 40);
+        assert_eq!(align_of::<MemoryDescriptor>(), 8);
+        assert_eq!(offset_of!(MemoryDescriptor, r#type), 0);
+        assert_eq!(offset_of!(MemoryDescriptor, physical_start), 8);
+        assert_eq!(offset_of!(MemoryDescriptor, virtual_start), 16);
+        assert_eq!(offset_of!(MemoryDescriptor, number_of_pages), 24);
+        assert_eq!(offset_of!(MemoryDescriptor, attribute), 32);
         assert_eq!(size_of::<DevicePathProtocol>(), 4);
         assert_eq!(align_of::<DevicePathProtocol>(), 1);
 

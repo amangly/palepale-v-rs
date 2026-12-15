@@ -125,6 +125,8 @@ pub(crate) struct BootEnv {
     pub heap_size: usize,
     pub usable_heap_base: usize,
     pub cpu_count: usize,
+    pub ram_map_phys: usize,
+    pub ram_map_count: usize,
 }
 
 /// Returns the relative-displacement descriptor for the detected VMEXIT call
@@ -454,6 +456,8 @@ pub(crate) unsafe fn place_hooks_with(
         usable_heap_base: env.usable_heap_base,
         curr_cpu_id_gs_off,
         cpu_count: env.cpu_count,
+        ram_map_phys: env.ram_map_phys,
+        ram_map_count: env.ram_map_count,
     };
 
     let vmexit_detour = call_hva_entry(&bi);
@@ -542,6 +546,8 @@ pub unsafe fn place_hooks(entry_point: *mut c_void) -> EfiStatus {
                 heap_size: heap::size(),
                 usable_heap_base: heap::curr() as usize,
                 cpu_count: boot::cpu_count(),
+                ram_map_phys: crate::mem::ram_map::phys_addr() as usize,
+                ram_map_count: crate::mem::ram_map::count(),
             },
             |bi| {
                 // SAFETY: Caller guarantees `hyperv-attachment` is mapped in
@@ -607,7 +613,7 @@ mod test_sync {
 
 // Compile-time signature, ABI, and signature-metadata pins.
 const _: () = {
-    assert!(size_of::<BootInfo>() == 72);
+    assert!(size_of::<BootInfo>() == 88);
     assert!(size_of::<PhysRange>() == 16);
     assert!(sig::CODE_CAVE_16.pattern.len() == 16);
     assert!(sig::CODE_CAVE_16.pattern.len() >= STUB_SIZE);
@@ -658,6 +664,8 @@ mod tests {
         heap_size: 0x0200_0000,
         usable_heap_base: 0x0000_0000_4002_2000,
         cpu_count: 16,
+        ram_map_phys: 0x0000_0000_4000_2000,
+        ram_map_count: 5,
     };
 
     #[repr(align(4096))]
@@ -878,6 +886,8 @@ mod tests {
         assert_eq!(bi.usable_heap_base, SAMPLE_ENV.usable_heap_base);
         assert_eq!(bi.curr_cpu_id_gs_off, gs_off_val);
         assert_eq!(bi.cpu_count, SAMPLE_ENV.cpu_count);
+        assert_eq!(bi.ram_map_phys, SAMPLE_ENV.ram_map_phys);
+        assert_eq!(bi.ram_map_count, SAMPLE_ENV.ram_map_count);
 
         // SAFETY: `cave_off` and `vmexit_off` are within `buf`.
         let expected_cave = unsafe { base.add(cave_off) };

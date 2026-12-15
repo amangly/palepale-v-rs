@@ -6,14 +6,27 @@
 //!
 //! # Locking, Soundness, & Hardware Boundaries (`docs/PORTING.md` §4, §5 #5, #6, #11, #36, #37)
 //!
-//! - Fixes the reference C++ data race (`docs/PORTING.md` §5 #5): on the non-`HYPERV` branch,
-//!   [`handle`] acquires `slat::hook::HOOKS.write()` (Lock Level 2) directly and passes
-//!   `&mut HookState` to [`crate::slat::hook::page_split::handle_page_split`] (never performing an
-//!   in-place read-to-write lock upgrade, which would deadlock `RwSpinLock`).
-//! - On the `HYPERV` branch (`active_cr3.raw() == hyperv_cr3.raw()`), [`handle`] acquires
-//!   `slat::hook::HOOKS.read()` (Lock Level 2) for the page-masked hook-list scan, switches to
-//!   `slat::cr3::shadow()` and flushes the local SLAT cache on match, and returns `false` without
-//!   switching or flushing on miss.
+//! - Fixes the reference C++ data race (`docs/PORTING.md` §5 #5): on the `SHADOW` branch
+//!   (`shadow_cr3.raw() != 0 && active_cr3.raw() == shadow_cr3.raw()`), [`handle`] reads
+//!   `arch::rip()` **before** taking any lock and acquires `slat::hook::HOOKS.write()` (Lock
+//!   Level 2) only when `VirtAddr(rip).off() >= 4081` and at least one hook is active, passing
+//!   `(page_gpa, rip, &mut HookState)` to [`crate::slat::hook::page_split::handle_page_split`]
+//!   (never performing an in-place read-to-write lock upgrade, which would deadlock `RwSpinLock`).
+//!   If `handle_page_split` strictly transitions a neighbor leaf from NX to X (`true`), [`handle`]
+//!   stays in `SHADOW` and flushes the local SLAT cache; otherwise it switches back to `hyperv_cr3`
+//!   and flushes.
+//! - Multi-root (VBS/HVCI) safety: [`handle`] never treats an arbitrary `active_cr3 != hyperv_cr3`
+//!   as the shadow root. It switches back to `hyperv_cr3` **only** when `shadow_cr3` is published
+//!   (`raw() != 0`) and matches `active_cr3.raw()` across all 64 bits. When `active_cr3` is
+//!   neither `hyperv_cr3` nor our published `shadow_cr3` (for example a VBS/HVCI VTL1 or
+//!   secondary-partition root), [`handle`] fails closed (`false`) without locking, reading `rip`,
+//!   splitting, switching roots, or flushing.
+//! - On the `HYPERV` branch (`active_cr3.raw() == hyperv_cr3.raw()`), [`handle`] checks the
+//!   lock-free `HOOKS.active_hook_count()` fast path first (returning `false` immediately when
+//!   zero hooks exist). Otherwise it acquires `slat::hook::HOOKS.read()` (Lock Level 2) for the
+//!   page-masked hook-list scan, copies `shadow_cr3` out, **drops the `HOOKS.read()` guard**, and
+//!   then switches to `shadow_cr3`, flushes the local SLAT cache, and returns `true`. On miss or
+//!   unpublished `shadow_cr3` (`raw() == 0`) it returns `false` without switching or flushing.
 //! - Acquiring `HOOKS` proves **only** attachment-level software serialization of `HookState` and
 //!   attachment SLAT mutations; it does **not** quiesce Hyper-V, peer processors, external
 //!   software writers, or hardware page-table walkers / Accessed-Dirty updaters.
@@ -24,9 +37,8 @@ use crate::arch::{
 };
 use crate::slat::{
     cr3,
-    hook::{self, HookState},
+    hook::{self, HookState, HooksLock},
 };
-use crate::sync::RwSpinLock;
 use core::mem::size_of;
 use ia32::cr::Cr3;
 
@@ -40,28 +52,42 @@ const _: () = {
     assert!(PAGE_ALIGN_MASK == 0xFFFF_FFFF_FFFF_F000);
 };
 
-/// Core SLAT violation state machine parameterized only over lock reference, root loads,
-/// page-split helper dispatch, and privileged VMCS/VMCB operations (`violation.cpp:7-41`).
+/// Core SLAT violation state machine parameterized only over lock reference, root/RIP loads,
+/// page-split helper dispatch, and privileged VMCS/VMCB operations (`violation.cpp:7-41`, hardened
+/// for multi-root VBS/HVCI environments and low-contention hot paths).
 ///
-/// Preserves exact reference guard and branch order:
+/// Guard and branch order:
 /// 1. Reads the violation first; returns `false` immediately if `!caused_by_translation` or
 ///    `(access & PagePerm::EXECUTE) == PagePerm::NONE` without querying `slat_cr3`, `cr3::hyperv`,
-///    `cr3::shadow`, or acquiring `hooks`.
+///    `cr3::shadow`, `rip`, or acquiring `hooks`.
 /// 2. Page-aligns `violation.gpa` (`& !PAGE_MASK`) and compares the full 64-bit active
 ///    `slat_cr3.raw()` (including flags) against `hyperv_cr3.raw()`.
-/// 3. Non-`HYPERV` branch: acquires `hooks.write()`, invokes `on_page_split(page_gpa, &mut state)`,
-///    releases the write guard, then unconditionally switches to `hyperv_cr3`, flushes the local
-///    SLAT cache, and returns `true` (even when `on_page_split` is a no-op or hits split OOM).
-/// 4. `HYPERV` branch: acquires `hooks.read()`, scans `state.list` matching
-///    `(hook.gpa & !PAGE_MASK) == page_gpa`; on match loads `shadow_cr3`, switches to
-///    `shadow_cr3`, flushes the local SLAT cache, and returns `true`; otherwise returns `false`.
+/// 3. `HYPERV` branch (`active_cr3.raw() == hyperv_cr3.raw()`): checks the lock-free
+///    `hooks.active_hook_count() == 0` fast path first (returning `false` without locking when
+///    zero hooks exist). Otherwise acquires `hooks.read()`, scans `state.list` matching
+///    `(hook.gpa & !PAGE_MASK) == page_gpa`, loads `shadow_cr3` on match (failing closed if
+///    `shadow_cr3.raw() == 0`), copies `shadow_cr3` out, **drops `hooks.read()`**, and then calls
+///    `set_slat_cr3(shadow_cr3)`, calls `flush_slat_cache()`, and returns `true`.
+/// 4. `SHADOW` branch (`active_cr3.raw() != hyperv_cr3.raw()`): loads `shadow_cr3` and checks
+///    `shadow_cr3.raw() != 0 && active_cr3.raw() == shadow_cr3.raw()`. On an exact 64-bit match
+///    against our published shadow root, reads `rip` **before** taking any lock. Only when
+///    `is_split_boundary(rip)` (`off >= 4081`) and `hooks.active_hook_count() != 0` does it
+///    acquire `hooks.write()`, invoke `on_page_split(page_gpa, rip, &mut state)`, and release the
+///    write guard. If `on_page_split` returns `true` (monotonic NX -> X leaf grant), it stays in
+///    `SHADOW` and flushes the local SLAT cache; otherwise it restores `hyperv_cr3` and flushes.
+///    Returns `true` in all `SHADOW` cases (even when `on_page_split` is skipped, a no-op, or
+///    hits split OOM).
+/// 5. Unknown/foreign root branch (`active_cr3` is neither `hyperv_cr3` nor our published
+///    `shadow_cr3`): fails closed (`false`) without reading `rip`, acquiring `hooks`, splitting,
+///    modifying the active SLAT root, or flushing.
 #[allow(clippy::too_many_arguments)]
-fn handle_with<FViolation, FActiveCr3, FHypervCr3, FShadowCr3, FPageSplit, FSetCr3, FFlush>(
-    hooks: &RwSpinLock<HookState>,
+fn handle_with<FViolation, FActiveCr3, FHypervCr3, FShadowCr3, FRip, FPageSplit, FSetCr3, FFlush>(
+    hooks: &HooksLock,
     read_violation: FViolation,
     read_active_cr3: FActiveCr3,
     read_hyperv_cr3: FHypervCr3,
     read_shadow_cr3: FShadowCr3,
+    read_rip: FRip,
     on_page_split: FPageSplit,
     set_slat_cr3: FSetCr3,
     flush_slat_cache: FFlush,
@@ -71,7 +97,8 @@ where
     FActiveCr3: FnOnce() -> Cr3,
     FHypervCr3: FnOnce() -> Cr3,
     FShadowCr3: FnOnce() -> Cr3,
-    FPageSplit: FnOnce(PhysAddr, &mut HookState),
+    FRip: FnOnce() -> u64,
+    FPageSplit: FnOnce(PhysAddr, u64, &mut HookState) -> bool,
     FSetCr3: FnOnce(Cr3),
     FFlush: FnOnce(),
 {
@@ -90,26 +117,61 @@ where
     let active_cr3 = read_active_cr3();
     let hyperv_cr3 = read_hyperv_cr3();
 
-    if active_cr3.raw() != hyperv_cr3.raw() {
-        {
-            let mut state = hooks.write();
-            on_page_split(page_gpa, &mut state);
+    if active_cr3.raw() == hyperv_cr3.raw() {
+        // Lock-free fast path: skip `HOOKS.read()` when zero hooks exist.
+        // `hook::add` publishes the incremented count (`Release`) before making the HYPERV leaf
+        // non-executable, so any violation caused by a new hook observes `!= 0` here (`Acquire`).
+        if hooks.active_hook_count() == 0 {
+            return false;
         }
 
-        set_slat_cr3(hyperv_cr3);
+        let target_shadow = {
+            let state = hooks.read();
+            let mut matched = false;
+            for hook in &state.list {
+                if (hook.gpa & PAGE_ALIGN_MASK) == page_gpa {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return false;
+            }
+            let shadow_cr3 = read_shadow_cr3();
+            if shadow_cr3.raw() == 0 {
+                return false;
+            }
+            shadow_cr3
+        };
+        // `HOOKS.read()` is dropped before switching SLAT CR3 or flushing the SLAT cache.
+        set_slat_cr3(target_shadow);
         flush_slat_cache();
         return true;
     }
 
-    let state = hooks.read();
+    let shadow_cr3 = read_shadow_cr3();
+    if shadow_cr3.raw() != 0 && active_cr3.raw() == shadow_cr3.raw() {
+        // Read guest RIP before acquiring `HOOKS.write()` so ordinary non-boundary SHADOW exits
+        // (`off < 4081`) never contend on the global write lock.
+        let rip = read_rip();
+        let stay_in_shadow =
+            if hook::page_split::is_split_boundary(rip) && hooks.active_hook_count() != 0 {
+                let mut state = hooks.write();
+                on_page_split(page_gpa, rip, &mut state)
+            } else {
+                false
+            };
 
-    for hook in &state.list {
-        if (hook.gpa & PAGE_ALIGN_MASK) != page_gpa {
-            continue;
+        // Staying in `SHADOW` on `stay_in_shadow == true` is safe because `handle_page_split`
+        // returns `true` strictly on a monotonic NX -> X leaf transition (`NewlyGranted`). The
+        // local SLAT cache flush below makes the newly executable neighbor leaf visible so the
+        // cross-page instruction completes without a redundant `SHADOW -> HYPERV -> SHADOW`
+        // double VMEXIT. Any repeat fault (non-leaf NX, missing R/W, or concurrent unhook)
+        // returns `false` (`AlreadyExecutable` / `Failed` / unhooked) and falls back to restoring
+        // `hyperv_cr3`, preventing infinite fault loops.
+        if !stay_in_shadow {
+            set_slat_cr3(hyperv_cr3);
         }
-
-        let shadow_cr3 = read_shadow_cr3();
-        set_slat_cr3(shadow_cr3);
         flush_slat_cache();
         return true;
     }
@@ -180,11 +242,16 @@ pub unsafe fn handle() -> bool {
         },
         cr3::hyperv,
         cr3::shadow,
-        |page_gpa, state| {
+        || {
+            // SAFETY: Caller upholds `arch::rip` Ring -1 VMEXIT and post-`arch::init`
+            // preconditions.
+            unsafe { arch::rip() }
+        },
+        |page_gpa, rip, state| {
             // SAFETY: `HOOKS.write()` is held exclusively (Lock Level 2); caller upholds all
             // `handle_page_split` Ring -1, published-`SHADOW`, table-mapping, allocator, non-NMI,
             // and §5 #11 / #36 / #37 preconditions.
-            unsafe { hook::page_split::handle_page_split(page_gpa, state) };
+            unsafe { hook::page_split::handle_page_split(page_gpa, rip, state) }
         },
         |new_cr3| {
             // SAFETY: Caller upholds `arch::set_slat_cr3` Ring -1 VMEXIT, post-`arch::init`, and
@@ -206,7 +273,7 @@ mod tests {
     use crate::mem::alloc::page::{self, test_support::with_reserved};
     use crate::mem::map::test_override;
     use crate::mem::{map_phys, pfn_for_map};
-    use crate::slat::hook::{HOOKS, HookInfo, page_split};
+    use crate::slat::hook::{HOOKS, HookInfo, HooksLock, SplitExecGrant, page_split};
     use core::cell::RefCell;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -238,9 +305,16 @@ mod tests {
         ReadViolation,
         ReadActiveCr3,
         ReadHypervCr3,
-        ReadShadowCr3,
+        ReadShadowCr3 {
+            hooks_read_locked: bool,
+            hooks_unlocked: bool,
+        },
+        ReadRip {
+            hooks_unlocked: bool,
+        },
         PageSplit {
             page_gpa: PhysAddr,
+            rip: u64,
             hooks_write_locked: bool,
         },
         SetSlatCr3 {
@@ -281,6 +355,7 @@ mod tests {
     }
 
     fn assert_hooks_clean() {
+        assert_eq!(HOOKS.active_hook_count(), 0);
         let state = HOOKS.read();
         assert!(state.list.is_empty());
         assert_eq!(state.list.len(), 0);
@@ -290,21 +365,23 @@ mod tests {
         assert_eq!(state.heap_pages, 0);
         assert!(state.hidden_pages.is_empty());
         assert_eq!(state.hidden_pages.capacity(), 0);
+        assert!(state.split_exec_grants.is_empty());
+        assert_eq!(state.split_exec_grants.capacity(), 0);
     }
 
-    fn is_write_locked(hooks: &RwSpinLock<HookState>) -> bool {
+    fn is_write_locked(hooks: &HooksLock) -> bool {
         let can_read = hooks.try_read().is_some();
         let can_write = hooks.try_write().is_some();
         !can_read && !can_write
     }
 
-    fn is_read_locked(hooks: &RwSpinLock<HookState>) -> bool {
+    fn is_read_locked(hooks: &HooksLock) -> bool {
         let can_read = hooks.try_read().is_some();
         let can_write = hooks.try_write().is_some();
         can_read && !can_write
     }
 
-    fn is_unlocked(hooks: &RwSpinLock<HookState>) -> bool {
+    fn is_unlocked(hooks: &HooksLock) -> bool {
         hooks.try_write().is_some()
     }
 
@@ -436,7 +513,7 @@ mod tests {
     const fn expected_grant_exec(raw: u64) -> u64 {
         #[cfg(feature = "intel")]
         {
-            raw | (1u64 << 2)
+            raw | (1u64 << 2) | (1u64 << 10)
         }
         #[cfg(feature = "amd")]
         {
@@ -598,7 +675,7 @@ mod tests {
 
     #[test]
     fn early_guards_reject_without_later_arch_queries_or_locks() {
-        let local_hooks = RwSpinLock::new(HookState::new());
+        let local_hooks = HooksLock::new();
         // Hold write lock on the SAME thread: any attempt by early-rejected paths to acquire
         // `local_hooks` (read or write) would immediately deadlock.
         let _held_write = local_hooks.write();
@@ -631,14 +708,25 @@ mod tests {
                     Cr3(0x2000)
                 },
                 || {
-                    trace.push(Event::ReadShadowCr3);
+                    trace.push(Event::ReadShadowCr3 {
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
                     Cr3(0x3000)
                 },
-                |page_gpa, _state| {
+                || {
+                    trace.push(Event::ReadRip {
+                        hooks_unlocked: false,
+                    });
+                    0x1000_0FF1
+                },
+                |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
+                        rip,
                         hooks_write_locked: true,
                     });
+                    false
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -686,14 +774,25 @@ mod tests {
                     Cr3(0x2000)
                 },
                 || {
-                    trace.push(Event::ReadShadowCr3);
+                    trace.push(Event::ReadShadowCr3 {
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
                     Cr3(0x3000)
                 },
-                |page_gpa, _state| {
+                || {
+                    trace.push(Event::ReadRip {
+                        hooks_unlocked: false,
+                    });
+                    0x1000_0FF1
+                },
+                |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
+                        rip,
                         hooks_write_locked: true,
                     });
+                    false
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -743,14 +842,25 @@ mod tests {
                     Cr3(0x105E)
                 },
                 || {
-                    trace.push(Event::ReadShadowCr3);
+                    trace.push(Event::ReadShadowCr3 {
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
                     Cr3(0x205E)
                 },
-                |page_gpa, _state| {
+                || {
+                    trace.push(Event::ReadRip {
+                        hooks_unlocked: false,
+                    });
+                    0x1000_0FF1
+                },
+                |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
+                        rip,
                         hooks_write_locked: true,
                     });
+                    false
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -780,10 +890,15 @@ mod tests {
 
     #[test]
     fn raw_root_flag_equality_compares_all_64_bits() {
-        let local_hooks = RwSpinLock::new(HookState::new());
+        let local_hooks = HooksLock::new();
         let base_pfn = 0x0000_0001_2345_6000u64;
 
-        // Same PFN [47:12], differing in low flags [11:0] or high bits [63:48] -> non-HYPERV.
+        // Same PFN [47:12], differing in low flags [11:0] or high bits [63:48]:
+        // 1. When active_cr3 == shadow_cr3 (matching all 64 bits, nonzero) and differs from
+        //    hyperv_cr3 only in flags -> enters SHADOW branch and switches back to hyperv_cr3
+        //    (skipping `HOOKS.write()` / `on_page_split` on empty `local_hooks`).
+        // 2. When active_cr3 matches NEITHER hyperv_cr3 nor shadow_cr3 (same PFN, differing
+        //    flags) -> fails closed without reading RIP, locking, splitting, switching, or flushing.
         let mismatch_pairs = [
             (Cr3(base_pfn | 0x005E), Cr3(base_pfn | 0x001E)),
             (Cr3(base_pfn | 0x0001), Cr3(base_pfn)),
@@ -801,6 +916,7 @@ mod tests {
             );
             assert_ne!(active_cr3.raw(), hyperv_cr3.raw());
 
+            // 1. Exact 64-bit match with published `shadow_cr3` -> SHADOW branch.
             let trace = Trace::new();
             let handled = handle_with(
                 &local_hooks,
@@ -821,14 +937,25 @@ mod tests {
                     hyperv_cr3
                 },
                 || {
-                    trace.push(Event::ReadShadowCr3);
-                    Cr3(0x7000)
+                    trace.push(Event::ReadShadowCr3 {
+                        hooks_read_locked: is_read_locked(&local_hooks),
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                    active_cr3
                 },
-                |page_gpa, _state| {
+                || {
+                    trace.push(Event::ReadRip {
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                    0x1000_0FF1
+                },
+                |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
+                        rip,
                         hooks_write_locked: is_write_locked(&local_hooks),
                     });
+                    false
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -851,9 +978,12 @@ mod tests {
                     Event::ReadViolation,
                     Event::ReadActiveCr3,
                     Event::ReadHypervCr3,
-                    Event::PageSplit {
-                        page_gpa: 0x9000,
-                        hooks_write_locked: true,
+                    Event::ReadShadowCr3 {
+                        hooks_read_locked: false,
+                        hooks_unlocked: true,
+                    },
+                    Event::ReadRip {
+                        hooks_unlocked: true,
                     },
                     Event::SetSlatCr3 {
                         cr3_raw: hyperv_cr3.raw(),
@@ -861,6 +991,77 @@ mod tests {
                         hooks_unlocked: true,
                     },
                     Event::FlushSlatCache {
+                        hooks_read_locked: false,
+                        hooks_unlocked: true,
+                    },
+                ]
+            );
+            assert!(is_unlocked(&local_hooks));
+
+            // 2. Same PFN as `hyperv_cr3`, but distinct from both `hyperv_cr3` and `shadow_cr3`
+            //    -> must fail closed without touching SLAT root, reading RIP, or locking.
+            let trace = Trace::new();
+            let handled = handle_with(
+                &local_hooks,
+                || {
+                    trace.push(Event::ReadViolation);
+                    SlatViolation {
+                        gpa: 0x9ABC,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    }
+                },
+                || {
+                    trace.push(Event::ReadActiveCr3);
+                    active_cr3
+                },
+                || {
+                    trace.push(Event::ReadHypervCr3);
+                    hyperv_cr3
+                },
+                || {
+                    trace.push(Event::ReadShadowCr3 {
+                        hooks_read_locked: is_read_locked(&local_hooks),
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                    Cr3(0x7000)
+                },
+                || {
+                    trace.push(Event::ReadRip {
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                    0x1000_0FF1
+                },
+                |page_gpa, rip, _state| {
+                    trace.push(Event::PageSplit {
+                        page_gpa,
+                        rip,
+                        hooks_write_locked: is_write_locked(&local_hooks),
+                    });
+                    false
+                },
+                |cr3| {
+                    trace.push(Event::SetSlatCr3 {
+                        cr3_raw: cr3.raw(),
+                        hooks_read_locked: is_read_locked(&local_hooks),
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                },
+                || {
+                    trace.push(Event::FlushSlatCache {
+                        hooks_read_locked: is_read_locked(&local_hooks),
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                },
+            );
+            assert!(!handled);
+            assert_eq!(
+                trace.take(),
+                [
+                    Event::ReadViolation,
+                    Event::ReadActiveCr3,
+                    Event::ReadHypervCr3,
+                    Event::ReadShadowCr3 {
                         hooks_read_locked: false,
                         hooks_unlocked: true,
                     },
@@ -892,14 +1093,25 @@ mod tests {
                     equal_cr3
                 },
                 || {
-                    trace.push(Event::ReadShadowCr3);
+                    trace.push(Event::ReadShadowCr3 {
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
                     Cr3(0x7000)
                 },
-                |page_gpa, _state| {
+                || {
+                    trace.push(Event::ReadRip {
+                        hooks_unlocked: false,
+                    });
+                    0x1000_0FF1
+                },
+                |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
+                        rip,
                         hooks_write_locked: true,
                     });
+                    false
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -927,8 +1139,8 @@ mod tests {
         }
 
         // Positive hooked match when `active == HYPERV`, explicitly including AMD valid raw-zero
-        // `Cr3(0) == Cr3(0)`: must return `true` with exact SHADOW switch, flush, and held read
-        // lock across both `SetSlatCr3` and `FlushSlatCache`.
+        // `Cr3(0) == Cr3(0)`: must return `true` with `HOOKS.read()` held during `ReadShadowCr3`
+        // and dropped strictly before `SetSlatCr3` and `FlushSlatCache`.
         // SAFETY: Serialized single-threaded test with exclusive access to global `HOOKS` and
         // allocators; no `HOOKS` guard remains held on exit/unwind, no workers are spawned, and
         // no pointers or allocations escape before `HooksResetGuard` and backing teardown.
@@ -968,14 +1180,25 @@ mod tests {
                             equal_cr3
                         },
                         || {
-                            trace.push(Event::ReadShadowCr3);
+                            trace.push(Event::ReadShadowCr3 {
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
                             shadow_cr3
                         },
-                        |page_gpa, _state| {
+                        || {
+                            trace.push(Event::ReadRip {
+                                hooks_unlocked: false,
+                            });
+                            0x1000_0FF1
+                        },
+                        |page_gpa, rip, _state| {
                             trace.push(Event::PageSplit {
                                 page_gpa,
+                                rip,
                                 hooks_write_locked: true,
                             });
+                            false
                         },
                         |cr3| {
                             trace.push(Event::SetSlatCr3 {
@@ -998,15 +1221,18 @@ mod tests {
                             Event::ReadViolation,
                             Event::ReadActiveCr3,
                             Event::ReadHypervCr3,
-                            Event::ReadShadowCr3,
-                            Event::SetSlatCr3 {
-                                cr3_raw: shadow_cr3.raw(),
+                            Event::ReadShadowCr3 {
                                 hooks_read_locked: true,
                                 hooks_unlocked: false,
                             },
+                            Event::SetSlatCr3 {
+                                cr3_raw: shadow_cr3.raw(),
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
+                            },
                             Event::FlushSlatCache {
-                                hooks_read_locked: true,
-                                hooks_unlocked: false,
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
                             },
                         ]
                     );
@@ -1034,14 +1260,25 @@ mod tests {
                         Cr3(0)
                     },
                     || {
-                        trace.push(Event::ReadShadowCr3);
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: false,
+                        });
                         shadow_cr3
                     },
-                    |page_gpa, _state| {
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: false,
+                        });
+                        0x1000_0FF1
+                    },
+                    |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
+                            rip,
                             hooks_write_locked: true,
                         });
+                        false
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1102,14 +1339,25 @@ mod tests {
                         hv_cr3
                     },
                     || {
-                        trace.push(Event::ReadShadowCr3);
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: false,
+                        });
                         sh_cr3
                     },
-                    |page_gpa, _state| {
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: false,
+                        });
+                        0x1000_0FF1
+                    },
+                    |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
+                            rip,
                             hooks_write_locked: true,
                         });
+                        false
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1188,18 +1436,29 @@ mod tests {
                             hv_cr3
                         },
                         || {
-                            trace.push(Event::ReadShadowCr3);
+                            trace.push(Event::ReadShadowCr3 {
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
                             sh_cr3
                         },
-                        |page_gpa, _state| {
+                        || {
+                            trace.push(Event::ReadRip {
+                                hooks_unlocked: false,
+                            });
+                            0x1000_0FF1
+                        },
+                        |page_gpa, rip, _state| {
                             trace.push(Event::PageSplit {
                                 page_gpa,
+                                rip,
                                 hooks_write_locked: true,
                             });
+                            false
                         },
                         |cr3| {
-                            // `HOOKS.read()` must be held across both `SetSlatCr3` and
-                            // `FlushSlatCache` (another reader succeeds, writer fails).
+                            // `HOOKS.read()` must be dropped strictly BEFORE `SetSlatCr3` and
+                            // `FlushSlatCache`.
                             trace.push(Event::SetSlatCr3 {
                                 cr3_raw: cr3.raw(),
                                 hooks_read_locked: is_read_locked(&HOOKS),
@@ -1220,15 +1479,18 @@ mod tests {
                             Event::ReadViolation,
                             Event::ReadActiveCr3,
                             Event::ReadHypervCr3,
-                            Event::ReadShadowCr3,
-                            Event::SetSlatCr3 {
-                                cr3_raw: sh_cr3.raw(),
+                            Event::ReadShadowCr3 {
                                 hooks_read_locked: true,
                                 hooks_unlocked: false,
                             },
+                            Event::SetSlatCr3 {
+                                cr3_raw: sh_cr3.raw(),
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
+                            },
                             Event::FlushSlatCache {
-                                hooks_read_locked: true,
-                                hooks_unlocked: false,
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
                             },
                         ]
                     );
@@ -1256,14 +1518,25 @@ mod tests {
                         hv_cr3
                     },
                     || {
-                        trace.push(Event::ReadShadowCr3);
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: false,
+                        });
                         sh_cr3
                     },
-                    |page_gpa, _state| {
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: false,
+                        });
+                        0x1000_0FF1
+                    },
+                    |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
+                            rip,
                             hooks_write_locked: true,
                         });
+                        false
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1356,20 +1629,21 @@ mod tests {
                     expected_table_slat_entry(guest_pt_frame as u64),
                 );
 
-                // Wire guest VA `rip_page_va` -> `hooked_gpa`.
+                // Wire guest VA `rip_page_va` -> `hooked_gpa` and its next page -> `target_split_gpa`.
                 let rip_page_va = make_va(0, 0, 0, 4, 0);
                 let hooked_gpa = make_gpa(0, 0, 2, 0, 0);
+                let target_split_gpa = make_gpa(0, 0, 3, 15, 0);
+                let target_oom_gpa = make_gpa(0, 0, 4, 27, 0);
                 write_arena_word(guest_pml4_frame, 0, guest_pdpt_gpa | 0x3);
                 write_arena_word(guest_pdpt_frame, 0, guest_pd_gpa | 0x3);
                 write_arena_word(guest_pd_frame, 0, guest_pt_gpa | 0x3);
                 write_arena_word(guest_pt_frame, 4, hooked_gpa | 0x3);
+                write_arena_word(guest_pt_frame, 5, target_split_gpa | 0x3);
 
                 // Map two 2 MiB NX leaves in `shadow_pd` at indices 3 and 4.
-                let target_split_gpa = make_gpa(0, 0, 3, 15, 0);
                 let large_2m_split = rich_nx_2m_leaf(0x0000_0123);
                 write_arena_word(shadow_pd, 3, large_2m_split);
 
-                let target_oom_gpa = make_gpa(0, 0, 4, 27, 0);
                 let large_2m_oom = rich_nx_2m_leaf(0x0000_0456);
                 write_arena_word(shadow_pd, 4, large_2m_oom);
 
@@ -1388,7 +1662,8 @@ mod tests {
                 assert_eq!(free_after_hook, 15);
 
                 // Case A: Split-instruction match -> real `handle_page_split_with_shadow` splits
-                // 2 MiB leaf and grants execute on page 15 -> switches to HYPERV -> flushes -> true.
+                // 2 MiB leaf, records the `SplitExecGrant`, and grants execute on page 15
+                // (monotonic NX -> X) -> stays in SHADOW (skips `SetSlatCr3`) -> flushes -> true.
                 let trace = Trace::new();
                 let handled = handle_with(
                     &HOOKS,
@@ -1409,22 +1684,32 @@ mod tests {
                         hv_cr3
                     },
                     || {
-                        trace.push(Event::ReadShadowCr3);
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
                         shadow_cr3
                     },
-                    |page_gpa, state| {
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        rip_page_va | 0xFF1
+                    },
+                    |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
+                            rip,
                             hooks_write_locked: is_write_locked(&HOOKS),
                         });
                         // SAFETY: Valid synthetic tables under active `with_identity_map`.
                         page_split::handle_page_split_with_shadow(
                             shadow_cr3,
                             page_gpa,
+                            rip,
                             state,
-                            || rip_page_va | 0xFF1,
                             || guest_cr3,
-                        );
+                        )
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1447,8 +1732,126 @@ mod tests {
                         Event::ReadViolation,
                         Event::ReadActiveCr3,
                         Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
+                        },
                         Event::PageSplit {
                             page_gpa: target_split_gpa,
+                            rip: rip_page_va | 0xFF1,
+                            hooks_write_locked: true,
+                        },
+                        Event::FlushSlatCache {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                    ]
+                );
+                // 1 slab bucket page for `split_exec_grants` + 1 split PT page.
+                assert_eq!(page::free_count(), free_after_hook - 2);
+                assert_eq!(
+                    HOOKS.read().split_exec_grants.as_slice(),
+                    &[SplitExecGrant {
+                        hook_gpa: hooked_gpa,
+                        page_gpa: target_split_gpa,
+                    }]
+                );
+                let split_pde = read_arena_word(shadow_pd, 3);
+                let split_pt_frame = ((split_pde & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
+                assert_eq!(split_pde, expected_table_slat_entry(split_pt_frame as u64));
+                assert_eq!(
+                    read_arena_word(split_pt_frame, 15),
+                    expected_grant_exec(expected_split_pte(large_2m_split, 15))
+                );
+                assert_eq!(
+                    read_arena_word(split_pt_frame, 14),
+                    expected_split_pte(large_2m_split, 14)
+                );
+
+                // Case A2: Repeat violation on the already-executable `target_split_gpa` ->
+                // `handle_page_split_with_shadow` returns `false` (`AlreadyExecutable`), so
+                // `handle_with` falls back to restoring `HYPERV` and flushing (preventing loops).
+                let trace = Trace::new();
+                let handled = handle_with(
+                    &HOOKS,
+                    || {
+                        trace.push(Event::ReadViolation);
+                        SlatViolation {
+                            gpa: target_split_gpa | 0x789,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        }
+                    },
+                    || {
+                        trace.push(Event::ReadActiveCr3);
+                        shadow_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadHypervCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        shadow_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        rip_page_va | 0xFF1
+                    },
+                    |page_gpa, rip, state| {
+                        trace.push(Event::PageSplit {
+                            page_gpa,
+                            rip,
+                            hooks_write_locked: is_write_locked(&HOOKS),
+                        });
+                        // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                        page_split::handle_page_split_with_shadow(
+                            shadow_cr3,
+                            page_gpa,
+                            rip,
+                            state,
+                            || guest_cr3,
+                        )
+                    },
+                    |cr3| {
+                        trace.push(Event::SetSlatCr3 {
+                            cr3_raw: cr3.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushSlatCache {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                );
+                assert!(handled);
+                assert_eq!(
+                    trace.take(),
+                    [
+                        Event::ReadViolation,
+                        Event::ReadActiveCr3,
+                        Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
+                        },
+                        Event::PageSplit {
+                            page_gpa: target_split_gpa,
+                            rip: rip_page_va | 0xFF1,
                             hooks_write_locked: true,
                         },
                         Event::SetSlatCr3 {
@@ -1462,21 +1865,14 @@ mod tests {
                         },
                     ]
                 );
-                assert_eq!(page::free_count(), free_after_hook - 1);
-                let split_pde = read_arena_word(shadow_pd, 3);
-                let split_pt_frame = ((split_pde & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
-                assert_eq!(split_pde, expected_table_slat_entry(split_pt_frame as u64));
-                assert_eq!(
-                    read_arena_word(split_pt_frame, 15),
-                    expected_grant_exec(expected_split_pte(large_2m_split, 15))
-                );
-                assert_eq!(
-                    read_arena_word(split_pt_frame, 14),
-                    expected_split_pte(large_2m_split, 14)
-                );
 
-                // Case B: Helper is a no-op (`rip` offset 4080 < 4081) -> STILL sets HYPERV,
-                // flushes local SLAT cache, and returns `true`, without allocating or splitting.
+                // Point next instruction page to `target_oom_gpa` for Cases B and C.
+                write_arena_word(guest_pt_frame, 5, target_oom_gpa | 0x3);
+
+                // Case B: Non-boundary `rip` offset 4080 (`0xFF0 < 4081`) -> `handle_with` avoids
+                // acquiring `HOOKS.write()` and skips `on_page_split` completely, yet STILL sets
+                // HYPERV, flushes local SLAT cache, and returns `true`, without allocating or
+                // splitting.
                 let free_before_noop = page::free_count();
                 let trace = Trace::new();
                 let handled = handle_with(
@@ -1498,22 +1894,32 @@ mod tests {
                         hv_cr3
                     },
                     || {
-                        trace.push(Event::ReadShadowCr3);
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
                         shadow_cr3
                     },
-                    |page_gpa, state| {
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        rip_page_va | 0xFF0
+                    },
+                    |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
+                            rip,
                             hooks_write_locked: is_write_locked(&HOOKS),
                         });
                         // SAFETY: Valid synthetic tables under active `with_identity_map`.
                         page_split::handle_page_split_with_shadow(
                             shadow_cr3,
                             page_gpa,
+                            rip,
                             state,
-                            || rip_page_va | 0xFF0,
                             || guest_cr3,
-                        );
+                        )
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1538,9 +1944,12 @@ mod tests {
                         Event::ReadViolation,
                         Event::ReadActiveCr3,
                         Event::ReadHypervCr3,
-                        Event::PageSplit {
-                            page_gpa: target_oom_gpa,
-                            hooks_write_locked: true,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
                         },
                         Event::SetSlatCr3 {
                             cr3_raw: hv_cr3.raw(),
@@ -1554,8 +1963,9 @@ mod tests {
                     ]
                 );
 
-                // Case C: Helper hits real split OOM (0 free pages) -> 2 MiB PDE stays untouched,
-                // yet `handle_with` STILL sets HYPERV, flushes local SLAT cache, and returns `true`.
+                // Case C: Helper hits real split OOM (0 free pages) -> 2 MiB PDE stays untouched
+                // and no grant is recorded, yet `handle_with` STILL sets HYPERV, flushes local
+                // SLAT cache, and returns `true`.
                 let _drain = TempRunGuard::alloc(page::free_count());
                 assert_eq!(page::free_count(), 0);
                 let trace = Trace::new();
@@ -1578,22 +1988,32 @@ mod tests {
                         hv_cr3
                     },
                     || {
-                        trace.push(Event::ReadShadowCr3);
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
                         shadow_cr3
                     },
-                    |page_gpa, state| {
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        rip_page_va | 0xFFF
+                    },
+                    |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
+                            rip,
                             hooks_write_locked: is_write_locked(&HOOKS),
                         });
                         // SAFETY: Valid synthetic tables; allocator cleanly returns None on OOM.
                         page_split::handle_page_split_with_shadow(
                             shadow_cr3,
                             page_gpa,
+                            rip,
                             state,
-                            || rip_page_va | 0xFFF,
                             || guest_cr3,
-                        );
+                        )
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1612,13 +2032,28 @@ mod tests {
                 assert!(handled);
                 assert_eq!(read_arena_word(shadow_pd, 4), large_2m_oom);
                 assert_eq!(
+                    HOOKS.read().split_exec_grants.as_slice(),
+                    &[SplitExecGrant {
+                        hook_gpa: hooked_gpa,
+                        page_gpa: target_split_gpa,
+                    }]
+                );
+                assert_eq!(
                     trace.take(),
                     [
                         Event::ReadViolation,
                         Event::ReadActiveCr3,
                         Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
+                        },
                         Event::PageSplit {
                             page_gpa: target_oom_gpa,
+                            rip: rip_page_va | 0xFFF,
                             hooks_write_locked: true,
                         },
                         Event::SetSlatCr3 {
@@ -1667,6 +2102,8 @@ mod tests {
                 let phase1_validated = AtomicUsize::new(0);
                 let readers_holding_phase2 = AtomicUsize::new(0);
                 let writer_saw_read_contention = AtomicBool::new(false);
+                let readers_in_set_cr3_phase2 = AtomicUsize::new(0);
+                let writer_verified_drop_before_switch = AtomicBool::new(false);
                 let post_start_reader_validated = AtomicUsize::new(0);
                 let post_start_non_hv_validated = AtomicUsize::new(0);
                 let post_start_non_hv_polls = AtomicUsize::new(0);
@@ -1686,6 +2123,8 @@ mod tests {
                 let phase1_validated_ref = &phase1_validated;
                 let readers_holding_phase2_ref = &readers_holding_phase2;
                 let writer_saw_read_contention_ref = &writer_saw_read_contention;
+                let readers_in_set_cr3_phase2_ref = &readers_in_set_cr3_phase2;
+                let writer_verified_drop_before_switch_ref = &writer_verified_drop_before_switch;
                 let post_start_reader_validated_ref = &post_start_reader_validated;
                 let post_start_non_hv_validated_ref = &post_start_non_hv_validated;
                 let post_start_non_hv_polls_ref = &post_start_non_hv_polls;
@@ -1752,14 +2191,16 @@ mod tests {
                                     },
                                     || hv_cr3,
                                     || hv_cr3,
-                                    || sh_cr3,
-                                    |_, _| panic!("HYPERV branch must not call page_split"),
-                                    |c| {
+                                    || {
                                         assert!(is_read_locked(&HOOKS));
+                                        sh_cr3
+                                    },
+                                    || panic!("HYPERV branch must not read RIP"),
+                                    |_, _, _| panic!("HYPERV branch must not call page_split"),
+                                    |c| {
                                         switched_to = Some(c.raw());
                                     },
                                     || {
-                                        assert!(is_read_locked(&HOOKS));
                                         flushed = true;
                                     },
                                 );
@@ -1809,7 +2250,8 @@ mod tests {
                                     || hv_cr3,
                                     || hv_cr3,
                                     || sh_cr3,
-                                    |_, _| panic!("HYPERV branch must not call page_split"),
+                                    || panic!("HYPERV branch must not read RIP"),
+                                    |_, _, _| panic!("HYPERV branch must not call page_split"),
                                     |_| panic!("miss must not switch SLAT CR3"),
                                     || panic!("miss must not flush SLAT cache"),
                                 );
@@ -1819,9 +2261,10 @@ mod tests {
                             phase1_validated_ref.fetch_add(1, Ordering::Relaxed);
 
                             // Phase 2a: Wait until all workers finish Phase 1 (so the non-HYPERV
-                            // writer is not blocked), then hold `HOOKS.read()` simultaneously
-                            // inside `handle_with` so the mutator observes explicit read->write
-                            // contention.
+                            // writer is not blocked), hold `HOOKS.read()` simultaneously inside
+                            // `read_shadow_cr3` so the mutator observes read->write contention,
+                            // then park inside `set_slat_cr3` so the mutator proves `HOOKS.read()`
+                            // was dropped strictly before switching SLAT CR3.
                             wait_until_bounded(
                                 aborted_ref,
                                 || phase1_validated_ref.load(Ordering::Relaxed) == READER_COUNT + 1,
@@ -1839,21 +2282,36 @@ mod tests {
                                     },
                                     || hv_cr3,
                                     || hv_cr3,
-                                    || sh_cr3,
-                                    |_, _| panic!("HYPERV branch must not call page_split"),
-                                    |c| {
+                                    || {
                                         assert!(is_read_locked(&HOOKS));
-                                        switched_to = Some(c.raw());
                                         readers_holding_phase2_ref.fetch_add(1, Ordering::Relaxed);
                                         wait_until_bounded(
                                             aborted_ref,
-                                            || writer_saw_read_contention_ref.load(Ordering::Relaxed),
+                                            || {
+                                                writer_saw_read_contention_ref
+                                                    .load(Ordering::Relaxed)
+                                            },
                                             "writer to observe reader contention inside handle_with",
                                         );
                                         assert!(is_read_locked(&HOOKS));
+                                        sh_cr3
+                                    },
+                                    || panic!("HYPERV branch must not read RIP"),
+                                    |_, _, _| panic!("HYPERV branch must not call page_split"),
+                                    |c| {
+                                        switched_to = Some(c.raw());
+                                        readers_in_set_cr3_phase2_ref
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        wait_until_bounded(
+                                            aborted_ref,
+                                            || {
+                                                writer_verified_drop_before_switch_ref
+                                                    .load(Ordering::Relaxed)
+                                            },
+                                            "writer to verify HOOKS.read() dropped before set_slat_cr3",
+                                        );
                                     },
                                     || {
-                                        assert!(is_read_locked(&HOOKS));
                                         flushed = true;
                                     },
                                 );
@@ -1885,14 +2343,16 @@ mod tests {
                                     },
                                     || hv_cr3,
                                     || hv_cr3,
-                                    || sh_cr3,
-                                    |_, _| panic!("HYPERV branch must not call page_split"),
-                                    |c| {
+                                    || {
                                         assert!(is_read_locked(&HOOKS));
+                                        sh_cr3
+                                    },
+                                    || panic!("HYPERV branch must not read RIP"),
+                                    |_, _, _| panic!("HYPERV branch must not call page_split"),
+                                    |c| {
                                         switched_to = Some(c.raw());
                                     },
                                     || {
-                                        assert!(is_read_locked(&HOOKS));
                                         flushed = true;
                                     },
                                 );
@@ -1936,7 +2396,8 @@ mod tests {
                                 || hv_cr3,
                                 || hv_cr3,
                                 || sh_cr3,
-                                |_, _| panic!("HYPERV branch must not call page_split"),
+                                || panic!("HYPERV branch must not read RIP"),
+                                |_, _, _| panic!("HYPERV branch must not call page_split"),
                                 |_| panic!("miss must not switch SLAT CR3"),
                                 || panic!("miss must not flush SLAT cache"),
                             );
@@ -1971,14 +2432,16 @@ mod tests {
                                     },
                                     || hv_cr3,
                                     || hv_cr3,
-                                    || sh_cr3,
-                                    |_, _| panic!("HYPERV branch must not call page_split"),
-                                    |c| {
+                                    || {
                                         assert!(is_read_locked(&HOOKS));
+                                        sh_cr3
+                                    },
+                                    || panic!("HYPERV branch must not read RIP"),
+                                    |_, _, _| panic!("HYPERV branch must not call page_split"),
+                                    |c| {
                                         set_raw = Some(c.raw());
                                     },
                                     || {
-                                        assert!(is_read_locked(&HOOKS));
                                         did_flush = true;
                                     },
                                 );
@@ -2078,7 +2541,9 @@ mod tests {
                         ram.write_word(worker_guest_pdpt, 0, guest_pd_gpa | 0x3);
                         ram.write_word(worker_guest_pd, 0, guest_pt_gpa | 0x3);
                         ram.write_word(worker_guest_pt, 2, hooked_gpa | 0x3);
+                        ram.write_word(worker_guest_pt, 3, target_gpa | 0x3);
                         ram.write_word(worker_guest_pt, 6, post_start_hook_gpa | 0x3);
+                        ram.write_word(worker_guest_pt, 7, post_start_target_gpa | 0x3);
                         ram.write_word(worker_target_pt, 5, nx_leaf);
                         ram.write_word(worker_target_pt, 6, post_start_nx_leaf);
 
@@ -2133,7 +2598,8 @@ mod tests {
                                             || worker_shadow_cr3,
                                             || hv_cr3,
                                             || worker_shadow_cr3,
-                                            |page_gpa, state| {
+                                            || rip_va,
+                                            |page_gpa, rip, state| {
                                                 assert!(is_write_locked(&HOOKS));
                                                 worker_observed_write_lock_ref
                                                     .fetch_add(1, Ordering::Relaxed);
@@ -2141,10 +2607,10 @@ mod tests {
                                                 page_split::handle_page_split_with_shadow(
                                                     worker_shadow_cr3,
                                                     page_gpa,
+                                                    rip,
                                                     state,
-                                                    || rip_va,
                                                     || guest_cr3,
-                                                );
+                                                )
                                             },
                                             |c| restored = Some(c.raw()),
                                             || flushed = true,
@@ -2154,7 +2620,6 @@ mod tests {
                                             "peer aborted during Phase 1 baseline page_split"
                                         );
                                         assert!(handled);
-                                        assert_eq!(restored, Some(hv_cr3.raw()));
                                         assert!(flushed);
                                         let after = ram.read_word(worker_target_pt, 5);
                                         assert!(
@@ -2163,12 +2628,14 @@ mod tests {
                                             "baseline PTE must be unchanged NX or exact granted-exec word"
                                         );
                                         if after == expected_grant_exec(nx_leaf) {
+                                            assert_eq!(restored, None);
                                             assert!(
                                                 !writer_finished_ref.load(Ordering::Relaxed),
                                                 "non-HYPERV worker must validate baseline grant while writer is active"
                                             );
                                             saw_baseline_grant = true;
                                         } else {
+                                            assert_eq!(restored, Some(hv_cr3.raw()));
                                             if writer_finished_ref.load(Ordering::Relaxed) {
                                                 post_finish_yields += 1;
                                                 assert!(
@@ -2201,7 +2668,8 @@ mod tests {
                                         || worker_shadow_cr3,
                                         || hv_cr3,
                                         || worker_shadow_cr3,
-                                        |page_gpa, state| {
+                                        || post_start_rip_va,
+                                        |page_gpa, rip, state| {
                                             assert!(is_write_locked(&HOOKS));
                                             worker_observed_write_lock_ref
                                                 .fetch_add(1, Ordering::Relaxed);
@@ -2209,10 +2677,10 @@ mod tests {
                                             page_split::handle_page_split_with_shadow(
                                                 worker_shadow_cr3,
                                                 page_gpa,
+                                                rip,
                                                 state,
-                                                || post_start_rip_va,
                                                 || guest_cr3,
-                                            );
+                                            )
                                         },
                                         |c| restored = Some(c.raw()),
                                         || flushed = true,
@@ -2230,15 +2698,19 @@ mod tests {
                                 non_hv_grants_ref.fetch_add(1, Ordering::Relaxed);
                                 phase1_validated_ref.fetch_add(1, Ordering::Relaxed);
 
-                                // Phase 2: Wait for pre-publication read-contention gate, then
-                                // poll `handle_with` directly with NO post-publication atomic flag
-                                // so `HOOKS` is the sole edge publishing `post_start_hook_gpa`.
-                                // Validate exact execute grant on `worker_target_pt[6]` in the
-                                // worker before join while the writer remains active.
+                                // Phase 2: Wait for pre-publication Phase 2a drop-before-switch
+                                // verification, then poll `handle_with` directly with NO
+                                // post-publication atomic flag so `HOOKS` is the sole edge
+                                // publishing `post_start_hook_gpa`. Validate exact execute grant
+                                // on `worker_target_pt[6]` in the worker before join while the
+                                // writer remains active.
                                 wait_until_bounded(
                                     aborted_ref,
-                                    || writer_saw_read_contention_ref.load(Ordering::Relaxed),
-                                    "writer to finish observing Phase 2 reader contention",
+                                    || {
+                                        writer_verified_drop_before_switch_ref
+                                            .load(Ordering::Relaxed)
+                                    },
+                                    "writer to finish Phase 2a drop-before-switch verification",
                                 );
                                 {
                                     let mut saw_post_start_grant = false;
@@ -2261,7 +2733,8 @@ mod tests {
                                             || worker_shadow_cr3,
                                             || hv_cr3,
                                             || worker_shadow_cr3,
-                                            |page_gpa, state| {
+                                            || post_start_rip_va,
+                                            |page_gpa, rip, state| {
                                                 assert!(is_write_locked(&HOOKS));
                                                 worker_observed_write_lock_ref
                                                     .fetch_add(1, Ordering::Relaxed);
@@ -2269,10 +2742,10 @@ mod tests {
                                                 page_split::handle_page_split_with_shadow(
                                                     worker_shadow_cr3,
                                                     page_gpa,
+                                                    rip,
                                                     state,
-                                                    || post_start_rip_va,
                                                     || guest_cr3,
-                                                );
+                                                )
                                             },
                                             |c| restored = Some(c.raw()),
                                             || flushed = true,
@@ -2282,7 +2755,6 @@ mod tests {
                                             "peer aborted during post-start page_split poll"
                                         );
                                         assert!(handled);
-                                        assert_eq!(restored, Some(hv_cr3.raw()));
                                         assert!(flushed);
                                         post_start_non_hv_polls_ref
                                             .fetch_add(1, Ordering::Relaxed);
@@ -2294,12 +2766,14 @@ mod tests {
                                             "post-start PTE must be unchanged NX or exact granted-exec word"
                                         );
                                         if after == expected_grant_exec(post_start_nx_leaf) {
+                                            assert_eq!(restored, None);
                                             assert!(
                                                 !writer_finished_ref.load(Ordering::Relaxed),
                                                 "non-HYPERV worker must validate post-start grant while writer is active"
                                             );
                                             saw_post_start_grant = true;
                                         } else {
+                                            assert_eq!(restored, Some(hv_cr3.raw()));
                                             if writer_finished_ref.load(Ordering::Relaxed) {
                                                 post_finish_yields += 1;
                                                 assert!(
@@ -2343,7 +2817,8 @@ mod tests {
                                         || worker_shadow_cr3,
                                         || hv_cr3,
                                         || worker_shadow_cr3,
-                                        |page_gpa, state| {
+                                        || rip_va,
+                                        |page_gpa, rip, state| {
                                             assert!(is_write_locked(&HOOKS));
                                             worker_observed_write_lock_ref
                                                 .fetch_add(1, Ordering::Relaxed);
@@ -2351,16 +2826,15 @@ mod tests {
                                             page_split::handle_page_split_with_shadow(
                                                 worker_shadow_cr3,
                                                 page_gpa,
+                                                rip,
                                                 state,
-                                                || rip_va,
                                                 || guest_cr3,
-                                            );
+                                            )
                                         },
                                         |c| restored = Some(c.raw()),
                                         || flushed = true,
                                     );
                                     assert!(handled);
-                                    assert_eq!(restored, Some(hv_cr3.raw()));
                                     assert!(flushed);
                                     let after = ram.read_word(worker_target_pt, 5);
                                     assert!(
@@ -2368,7 +2842,10 @@ mod tests {
                                         "PTE must be either unchanged NX or exact granted-exec word"
                                     );
                                     if after == expected_grant_exec(nx_leaf) {
+                                        assert_eq!(restored, None);
                                         non_hv_grants_ref.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        assert_eq!(restored, Some(hv_cr3.raw()));
                                     }
                                     non_hv_runs_ref.fetch_add(1, Ordering::Relaxed);
                                     std::thread::yield_now();
@@ -2445,6 +2922,23 @@ mod tests {
                         );
                     }
                     writer_saw_read_contention_ref.store(true, Ordering::Relaxed);
+
+                    // Wait until both HYPERV readers have exited `read_shadow_cr3` and paused
+                    // inside `set_slat_cr3`; Worker 3 is still parked on
+                    // `writer_verified_drop_before_switch`, so `HOOKS.try_write()` MUST succeed,
+                    // proving `HOOKS.read()` was dropped strictly before `set_slat_cr3`.
+                    wait_until_bounded(
+                        aborted_ref,
+                        || readers_in_set_cr3_phase2_ref.load(Ordering::Relaxed) == READER_COUNT,
+                        "readers to reach set_slat_cr3 after dropping HOOKS.read()",
+                    );
+                    {
+                        let probe_write = HOOKS.try_write().expect(
+                            "try_write must succeed once HYPERV readers reach set_slat_cr3",
+                        );
+                        assert_eq!(probe_write.list.len(), 1);
+                    }
+                    writer_verified_drop_before_switch_ref.store(true, Ordering::Relaxed);
 
                     {
                         let mut state = HOOKS.write();
@@ -2553,17 +3047,807 @@ mod tests {
                     );
                     assert_eq!(post_start_non_hv_validated_ref.load(Ordering::Relaxed), 1);
                     assert!(post_start_non_hv_polls_ref.load(Ordering::Relaxed) >= 1);
-                    assert!(worker_observed_write_lock_ref.load(Ordering::Relaxed) >= 3 + ITERS);
+                    assert!(worker_observed_write_lock_ref.load(Ordering::Relaxed) >= 3);
 
                     writer_abort.disarm();
                 });
 
                 assert!(is_unlocked(&HOOKS));
+                assert_eq!(HOOKS.active_hook_count(), 0);
                 assert!(HOOKS.read().list.is_empty());
                 assert!(reader_matches.load(Ordering::Relaxed) >= 2);
                 assert!(reader_misses.load(Ordering::Relaxed) >= 2 + ITERS * 2);
                 assert_eq!(non_hv_runs.load(Ordering::Relaxed), 1 + ITERS);
                 assert!(non_hv_grants.load(Ordering::Relaxed) >= 1);
+            });
+        }
+    }
+
+    #[test]
+    fn multi_root_handler_distinguishes_ours_hyperv_and_other_roots() {
+        let hv_cr3 = Cr3(0x0000_0001_0010_005E);
+        let shadow_cr3 = Cr3(0x0000_0001_0020_005E);
+        let other_vbs_root = Cr3(0x0000_0002_0030_005E);
+        let shadow_flag_mismatch = Cr3(0x0000_0001_0020_001E);
+        let hooked_gpa = 0x0000_0000_0040_5000u64;
+
+        // SAFETY: Serialized single-threaded fixture with exclusive access to global `HOOKS` and
+        // allocators; all state resets cleanly before teardown.
+        unsafe {
+            with_violation_arena(16, |_base, _reserved| {
+                {
+                    let mut state = HOOKS.write();
+                    assert_eq!(
+                        state.list.push_front(HookInfo {
+                            gpa: hooked_gpa,
+                            original_hpa: 0x10_0000,
+                            shadow_hpa: 0x20_0000,
+                        }),
+                        Ok(())
+                    );
+                }
+
+                // 1. Active == HYPERV on hooked page -> switches to published shadow root with
+                //    `HOOKS.read()` dropped strictly before `SetSlatCr3` and `FlushSlatCache`.
+                let trace = Trace::new();
+                let handled = handle_with(
+                    &HOOKS,
+                    || {
+                        trace.push(Event::ReadViolation);
+                        SlatViolation {
+                            gpa: hooked_gpa | 0x123,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        }
+                    },
+                    || {
+                        trace.push(Event::ReadActiveCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadHypervCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        shadow_cr3
+                    },
+                    || panic!("HYPERV branch must not read RIP"),
+                    |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
+                    |cr3| {
+                        trace.push(Event::SetSlatCr3 {
+                            cr3_raw: cr3.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushSlatCache {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                );
+                assert!(handled);
+                assert_eq!(
+                    trace.take(),
+                    [
+                        Event::ReadViolation,
+                        Event::ReadActiveCr3,
+                        Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: true,
+                            hooks_unlocked: false,
+                        },
+                        Event::SetSlatCr3 {
+                            cr3_raw: shadow_cr3.raw(),
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::FlushSlatCache {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                    ]
+                );
+
+                // 2. Active == HYPERV on hooked page while shadow root is unpublished (`Cr3(0)`)
+                //    -> must fail closed without switching to `Cr3(0)` or flushing.
+                let trace = Trace::new();
+                let handled = handle_with(
+                    &HOOKS,
+                    || {
+                        trace.push(Event::ReadViolation);
+                        SlatViolation {
+                            gpa: hooked_gpa | 0x123,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        }
+                    },
+                    || {
+                        trace.push(Event::ReadActiveCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadHypervCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        Cr3(0)
+                    },
+                    || panic!("HYPERV branch must not read RIP"),
+                    |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
+                    |_| panic!("unpublished shadow root must not call set_slat_cr3"),
+                    || panic!("unpublished shadow root must not flush SLAT cache"),
+                );
+                assert!(!handled);
+                assert_eq!(
+                    trace.take(),
+                    [
+                        Event::ReadViolation,
+                        Event::ReadActiveCr3,
+                        Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: true,
+                            hooks_unlocked: false,
+                        },
+                    ]
+                );
+
+                // 3. Active == our published SHADOW root with boundary RIP (>= 4081) -> reads RIP
+                //    before locking, runs on_page_split under write lock, switches to HYPERV on
+                //    `false`, flushes, and returns true.
+                let trace = Trace::new();
+                let handled = handle_with(
+                    &HOOKS,
+                    || {
+                        trace.push(Event::ReadViolation);
+                        SlatViolation {
+                            gpa: 0x0000_0000_0050_2ABC,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        }
+                    },
+                    || {
+                        trace.push(Event::ReadActiveCr3);
+                        shadow_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadHypervCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        shadow_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        0x0000_1234_5678_9FF1
+                    },
+                    |page_gpa, rip, _state| {
+                        trace.push(Event::PageSplit {
+                            page_gpa,
+                            rip,
+                            hooks_write_locked: is_write_locked(&HOOKS),
+                        });
+                        false
+                    },
+                    |cr3| {
+                        trace.push(Event::SetSlatCr3 {
+                            cr3_raw: cr3.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushSlatCache {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                );
+                assert!(handled);
+                assert_eq!(
+                    trace.take(),
+                    [
+                        Event::ReadViolation,
+                        Event::ReadActiveCr3,
+                        Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
+                        },
+                        Event::PageSplit {
+                            page_gpa: 0x0000_0000_0050_2000,
+                            rip: 0x0000_1234_5678_9FF1,
+                            hooks_write_locked: true,
+                        },
+                        Event::SetSlatCr3 {
+                            cr3_raw: hv_cr3.raw(),
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::FlushSlatCache {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                    ]
+                );
+
+                // 4. Active == third/other SLAT root (VBS/HVCI VTL1 root, flag-mismatched shadow
+                //    root, or raw-zero foreign root when shadow is unpublished `Cr3(0)`) ->
+                //    must fail closed without reading RIP, acquiring `HOOKS`, splitting,
+                //    switching, or flushing. Hold `HOOKS.write()` across these calls to prove
+                //    zero lock acquisition occurs.
+                let _held_write = HOOKS.write();
+                for (foreign_active, current_shadow) in [
+                    (other_vbs_root, shadow_cr3),
+                    (other_vbs_root, Cr3(0)),
+                    (shadow_flag_mismatch, shadow_cr3),
+                    (Cr3(0), Cr3(0)),
+                ] {
+                    let trace = Trace::new();
+                    let handled = handle_with(
+                        &HOOKS,
+                        || {
+                            trace.push(Event::ReadViolation);
+                            SlatViolation {
+                                gpa: hooked_gpa | 0x456,
+                                access: PagePerm::EXECUTE,
+                                caused_by_translation: true,
+                            }
+                        },
+                        || {
+                            trace.push(Event::ReadActiveCr3);
+                            foreign_active
+                        },
+                        || {
+                            trace.push(Event::ReadHypervCr3);
+                            hv_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadShadowCr3 {
+                                hooks_read_locked: false,
+                                hooks_unlocked: false,
+                            });
+                            current_shadow
+                        },
+                        || panic!("foreign root must not read RIP"),
+                        |_, _, _| panic!("foreign root must not invoke on_page_split"),
+                        |_| panic!("foreign root must not modify active SLAT root"),
+                        || panic!("foreign root must not flush SLAT cache"),
+                    );
+                    assert!(!handled);
+                    assert_eq!(
+                        trace.take(),
+                        [
+                            Event::ReadViolation,
+                            Event::ReadActiveCr3,
+                            Event::ReadHypervCr3,
+                            Event::ReadShadowCr3 {
+                                hooks_read_locked: false,
+                                hooks_unlocked: false,
+                            },
+                        ]
+                    );
+                }
+                drop(_held_write);
+            });
+        }
+    }
+
+    #[test]
+    fn shadow_boundary_below_4081_avoids_write_lock_and_page_split() {
+        let hv_cr3 = Cr3(0x0000_0001_0010_005E);
+        let shadow_cr3 = Cr3(0x0000_0001_0020_005E);
+        let hooked_gpa = 0x0000_0000_0040_5000u64;
+
+        // SAFETY: Serialized single-threaded fixture with exclusive access to global `HOOKS` and
+        // allocators; all state resets cleanly before teardown.
+        unsafe {
+            with_violation_arena(16, |_base, _reserved| {
+                {
+                    let mut state = HOOKS.write();
+                    assert_eq!(
+                        state.list.push_front(HookInfo {
+                            gpa: hooked_gpa,
+                            original_hpa: 0x10_0000,
+                            shadow_hpa: 0x20_0000,
+                        }),
+                        Ok(())
+                    );
+                }
+                assert_eq!(HOOKS.active_hook_count(), 1);
+
+                // Hold `HOOKS.read()` on the same thread: any attempt to acquire `HOOKS.write()`
+                // for RIP offsets `< 4081` would deadlock immediately.
+                let held_read = HOOKS.read();
+                for off in [0u64, 1, 2048, 4079, 4080] {
+                    let rip = 0xFFFF_F800_1234_0000u64 | off;
+                    let trace = Trace::new();
+                    let handled = handle_with(
+                        &HOOKS,
+                        || {
+                            trace.push(Event::ReadViolation);
+                            SlatViolation {
+                                gpa: 0x0000_0000_0060_7ABC,
+                                access: PagePerm::EXECUTE,
+                                caused_by_translation: true,
+                            }
+                        },
+                        || {
+                            trace.push(Event::ReadActiveCr3);
+                            shadow_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadHypervCr3);
+                            hv_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadShadowCr3 {
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                            shadow_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadRip {
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                            rip
+                        },
+                        |_, _, _| panic!("offset {off} < 4081 must never call on_page_split"),
+                        |cr3| {
+                            trace.push(Event::SetSlatCr3 {
+                                cr3_raw: cr3.raw(),
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                        || {
+                            trace.push(Event::FlushSlatCache {
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                    );
+                    assert!(handled);
+                    assert_eq!(
+                        trace.take(),
+                        [
+                            Event::ReadViolation,
+                            Event::ReadActiveCr3,
+                            Event::ReadHypervCr3,
+                            Event::ReadShadowCr3 {
+                                hooks_read_locked: true,
+                                hooks_unlocked: false,
+                            },
+                            Event::ReadRip {
+                                hooks_unlocked: false,
+                            },
+                            Event::SetSlatCr3 {
+                                cr3_raw: hv_cr3.raw(),
+                                hooks_read_locked: true,
+                                hooks_unlocked: false,
+                            },
+                            Event::FlushSlatCache {
+                                hooks_read_locked: true,
+                                hooks_unlocked: false,
+                            },
+                        ]
+                    );
+                }
+                drop(held_read);
+
+                // Also hold `HOOKS.write()` on the same thread for `off == 4080`: proves neither
+                // read nor write lock is touched below 4081.
+                let held_write = HOOKS.write();
+                let mut switched = None;
+                let mut flushed = false;
+                let handled = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: 0x0000_0000_0060_7000,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || 0xFFFF_F800_1234_0FF0,
+                    |_, _, _| panic!("offset 4080 must never call on_page_split"),
+                    |cr3| switched = Some(cr3),
+                    || flushed = true,
+                );
+                assert!(handled);
+                assert_eq!(switched, Some(hv_cr3));
+                assert!(flushed);
+                drop(held_write);
+
+                // Positive boundary controls (`4081..=4095`): reads RIP BEFORE taking write lock,
+                // then acquires `HOOKS.write()` and invokes `on_page_split` with exact `(page_gpa, rip)`.
+                // Test both `on_page_split -> true` (stay in SHADOW) and `false` (switch to HYPERV).
+                for (off, grant_result) in [(4081u64, true), (4088u64, false), (4095u64, true)] {
+                    let rip = 0xFFFF_F800_1234_0000u64 | off;
+                    let trace = Trace::new();
+                    let handled = handle_with(
+                        &HOOKS,
+                        || {
+                            trace.push(Event::ReadViolation);
+                            SlatViolation {
+                                gpa: 0x0000_0000_0060_7DEF,
+                                access: PagePerm::EXECUTE,
+                                caused_by_translation: true,
+                            }
+                        },
+                        || {
+                            trace.push(Event::ReadActiveCr3);
+                            shadow_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadHypervCr3);
+                            hv_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadShadowCr3 {
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                            shadow_cr3
+                        },
+                        || {
+                            trace.push(Event::ReadRip {
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                            rip
+                        },
+                        |page_gpa, passed_rip, _state| {
+                            trace.push(Event::PageSplit {
+                                page_gpa,
+                                rip: passed_rip,
+                                hooks_write_locked: is_write_locked(&HOOKS),
+                            });
+                            grant_result
+                        },
+                        |cr3| {
+                            trace.push(Event::SetSlatCr3 {
+                                cr3_raw: cr3.raw(),
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                        || {
+                            trace.push(Event::FlushSlatCache {
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                    );
+                    assert!(handled);
+                    let mut expected = vec![
+                        Event::ReadViolation,
+                        Event::ReadActiveCr3,
+                        Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
+                        },
+                        Event::PageSplit {
+                            page_gpa: 0x0000_0000_0060_7000,
+                            rip,
+                            hooks_write_locked: true,
+                        },
+                    ];
+                    if !grant_result {
+                        expected.push(Event::SetSlatCr3 {
+                            cr3_raw: hv_cr3.raw(),
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        });
+                    }
+                    expected.push(Event::FlushSlatCache {
+                        hooks_read_locked: false,
+                        hooks_unlocked: true,
+                    });
+                    assert_eq!(trace.take(), expected);
+                    assert!(is_unlocked(&HOOKS));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn hyperv_read_guard_dropped_before_switch_and_zero_hook_fast_path_skips_lock() {
+        let hv_cr3 = Cr3(0x0000_0001_0010_005E);
+        let shadow_cr3 = Cr3(0x0000_0001_0020_005E);
+        let hooked_gpa = 0x0000_0000_0040_5000u64;
+
+        // SAFETY: Serialized single-threaded fixture with exclusive access to global `HOOKS` and
+        // allocators; all state resets cleanly before teardown.
+        unsafe {
+            with_violation_arena(16, |_base, _reserved| {
+                // Part 1: Zero-hook lock-free fast path.
+                // Hold `HOOKS.write()` while `active_hook_count() == 0`: any attempt to acquire
+                // `HOOKS.read()` on HYPERV or `HOOKS.write()` on SHADOW would deadlock immediately.
+                assert_eq!(HOOKS.active_hook_count(), 0);
+                let held_write = HOOKS.write();
+
+                let handled_hv = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: hooked_gpa,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || hv_cr3,
+                    || hv_cr3,
+                    || panic!("zero-hook HYPERV fast path must not read shadow_cr3"),
+                    || panic!("HYPERV branch must not read RIP"),
+                    |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
+                    |_| panic!("zero-hook HYPERV fast path must not switch SLAT CR3"),
+                    || panic!("zero-hook HYPERV fast path must not flush SLAT cache"),
+                );
+                assert!(!handled_hv);
+
+                // Even on the SHADOW branch with a boundary RIP (`>= 4081`), zero active hooks
+                // skips `HOOKS.write()` and `on_page_split`, while STILL restoring `HYPERV` and
+                // flushing so a vCPU stranded in SHADOW after the last hook removal recovers.
+                let mut restored = None;
+                let mut flushed = false;
+                let handled_sh = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: hooked_gpa,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || 0xFFFF_F800_0000_0FFF,
+                    |_, _, _| panic!("zero-hook SHADOW path must not acquire write lock or split"),
+                    |cr3| restored = Some(cr3),
+                    || flushed = true,
+                );
+                assert!(handled_sh);
+                assert_eq!(restored, Some(hv_cr3));
+                assert!(flushed);
+                drop(held_write);
+
+                // Part 2: With a hook installed, `HOOKS.read()` MUST be held during hook scan /
+                // `read_shadow_cr3` and DROPPED strictly before `set_slat_cr3` and
+                // `flush_slat_cache` (proven by acquiring `HOOKS.write()` inside both callbacks).
+                {
+                    let mut state = HOOKS.write();
+                    assert_eq!(
+                        state.list.push_front(HookInfo {
+                            gpa: hooked_gpa,
+                            original_hpa: 0x10_0000,
+                            shadow_hpa: 0x20_0000,
+                        }),
+                        Ok(())
+                    );
+                }
+                assert_eq!(HOOKS.active_hook_count(), 1);
+
+                let mut read_locked_at_shadow_load = false;
+                let mut acquired_write_in_set_cr3 = false;
+                let mut acquired_write_in_flush = false;
+                let handled = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: hooked_gpa | 0x222,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || hv_cr3,
+                    || hv_cr3,
+                    || {
+                        read_locked_at_shadow_load = is_read_locked(&HOOKS);
+                        shadow_cr3
+                    },
+                    || panic!("HYPERV branch must not read RIP"),
+                    |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
+                    |cr3| {
+                        assert_eq!(cr3, shadow_cr3);
+                        let guard = HOOKS
+                            .try_write()
+                            .expect("HOOKS.read() must be dropped before set_slat_cr3");
+                        assert_eq!(guard.list.len(), 1);
+                        acquired_write_in_set_cr3 = true;
+                    },
+                    || {
+                        let guard = HOOKS
+                            .try_write()
+                            .expect("HOOKS.read() must be dropped before flush_slat_cache");
+                        assert_eq!(guard.list.len(), 1);
+                        acquired_write_in_flush = true;
+                    },
+                );
+                assert!(handled);
+                assert!(read_locked_at_shadow_load);
+                assert!(acquired_write_in_set_cr3);
+                assert!(acquired_write_in_flush);
+                assert!(is_unlocked(&HOOKS));
+            });
+        }
+    }
+
+    #[cfg(feature = "intel")]
+    #[test]
+    fn intel_violation_page_split_keeps_mbec_user_mode_execute_consistent() {
+        // SAFETY: Serialized single-threaded fixture with exclusive access to global `HOOKS` and
+        // allocators; all state resets cleanly before teardown.
+        unsafe {
+            with_violation_arena(16, |_base, _reserved| {
+                let hv_cr3 = make_cr3(1, 0x005E);
+                let shadow_pml4 = 2usize;
+                let shadow_pdpt = 3usize;
+                let shadow_pd = 4usize;
+                let shadow_guest_pt = 5usize;
+                let shadow_target_pt = 6usize;
+                let guest_pml4_frame = 7usize;
+                let guest_pdpt_frame = 8usize;
+                let guest_pd_frame = 9usize;
+                let guest_pt_frame = 10usize;
+
+                let shadow_cr3 = make_cr3(shadow_pml4, 0x005E);
+                let guest_pml4_gpa = make_gpa(0, 0, 1, 0, 0);
+                let guest_pdpt_gpa = make_gpa(0, 0, 1, 1, 0);
+                let guest_pd_gpa = make_gpa(0, 0, 1, 2, 0);
+                let guest_pt_gpa = make_gpa(0, 0, 1, 3, 0);
+                let guest_cr3 = Cr3(guest_pml4_gpa);
+
+                write_arena_word(
+                    shadow_pml4,
+                    0,
+                    expected_table_slat_entry(shadow_pdpt as u64),
+                );
+                write_arena_word(shadow_pdpt, 0, expected_table_slat_entry(shadow_pd as u64));
+                write_arena_word(
+                    shadow_pd,
+                    1,
+                    expected_table_slat_entry(shadow_guest_pt as u64),
+                );
+                write_arena_word(
+                    shadow_pd,
+                    3,
+                    expected_table_slat_entry(shadow_target_pt as u64),
+                );
+                write_arena_word(
+                    shadow_guest_pt,
+                    0,
+                    expected_table_slat_entry(guest_pml4_frame as u64),
+                );
+                write_arena_word(
+                    shadow_guest_pt,
+                    1,
+                    expected_table_slat_entry(guest_pdpt_frame as u64),
+                );
+                write_arena_word(
+                    shadow_guest_pt,
+                    2,
+                    expected_table_slat_entry(guest_pd_frame as u64),
+                );
+                write_arena_word(
+                    shadow_guest_pt,
+                    3,
+                    expected_table_slat_entry(guest_pt_frame as u64),
+                );
+
+                let rip_page_va = make_va(0, 0, 0, 4, 0);
+                let hooked_gpa = make_gpa(0, 0, 2, 0, 0);
+                let target_gpa = make_gpa(0, 0, 3, 9, 0);
+                write_arena_word(guest_pml4_frame, 0, guest_pdpt_gpa | 0x3);
+                write_arena_word(guest_pdpt_frame, 0, guest_pd_gpa | 0x3);
+                write_arena_word(guest_pd_frame, 0, guest_pt_gpa | 0x3);
+                write_arena_word(guest_pt_frame, 4, hooked_gpa | 0x3);
+                write_arena_word(guest_pt_frame, 5, target_gpa | 0x3);
+
+                // Realistic MBEC shadow NX leaf: R=1, W=1, X=0 (bit 2 = 0), UME=0 (bit 10 = 0).
+                let nx_leaf_mbec_clear = ((0x0001_2345u64) << 12) | 0x0000_0000_0000_0B73;
+                assert_eq!(nx_leaf_mbec_clear & (1u64 << 2), 0);
+                assert_eq!(nx_leaf_mbec_clear & (1u64 << 10), 0);
+                write_arena_word(shadow_target_pt, 9, nx_leaf_mbec_clear);
+
+                {
+                    let mut state = HOOKS.write();
+                    assert_eq!(
+                        state.list.push_front(HookInfo {
+                            gpa: hooked_gpa,
+                            original_hpa: 0x10_0000,
+                            shadow_hpa: 0x20_0000,
+                        }),
+                        Ok(())
+                    );
+                }
+
+                // First violation: transitions leaf from NX to X+UME (`NewlyGranted`) -> stays in
+                // SHADOW (no `set_slat_cr3`) and flushes local SLAT cache.
+                let mut switched = None;
+                let mut flushed = false;
+                let handled = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: target_gpa | 0x10,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || rip_page_va | 0xFF1,
+                    |page_gpa, rip, state| {
+                        // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                        page_split::handle_page_split_with_shadow(
+                            shadow_cr3,
+                            page_gpa,
+                            rip,
+                            state,
+                            || guest_cr3,
+                        )
+                    },
+                    |cr3| switched = Some(cr3),
+                    || flushed = true,
+                );
+                assert!(handled);
+                assert_eq!(switched, None);
+                assert!(flushed);
+
+                // Granting execute on the split-instruction neighbor page must enable BOTH
+                // supervisor execute (bit 2) AND MBEC user-mode-execute (bit 10).
+                let updated = read_arena_word(shadow_target_pt, 9);
+                assert_eq!(updated, nx_leaf_mbec_clear | (1u64 << 2) | (1u64 << 10));
+
+                // Repeat violation on the already-executable leaf: returns `false`
+                // (`AlreadyExecutable`) and falls back to restoring `HYPERV` + flush.
+                let mut switched_repeat = None;
+                let mut flushed_repeat = false;
+                let handled_repeat = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: target_gpa | 0x10,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || rip_page_va | 0xFF1,
+                    |page_gpa, rip, state| {
+                        // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                        page_split::handle_page_split_with_shadow(
+                            shadow_cr3,
+                            page_gpa,
+                            rip,
+                            state,
+                            || guest_cr3,
+                        )
+                    },
+                    |cr3| switched_repeat = Some(cr3),
+                    || flushed_repeat = true,
+                );
+                assert!(handled_repeat);
+                assert_eq!(switched_repeat, Some(hv_cr3));
+                assert!(flushed_repeat);
             });
         }
     }

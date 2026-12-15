@@ -850,7 +850,7 @@ const _: () = {
     assert!(size_of::<EntryPointFn>() == 8);
     assert!(align_of::<EntryPointFn>() == 8);
     assert!(size_of::<Option<EntryPointFn>>() == 8);
-    assert!(size_of::<BootInfo>() == 72);
+    assert!(size_of::<BootInfo>() == 88);
     assert!(align_of::<BootInfo>() == 8);
     assert!(hva_identity_map_base() == 0x0000_7F80_0000_0000);
     assert!(HVA_IDENTITY_MAP_LIMIT == 0x0000_0080_0000_0000);
@@ -1362,7 +1362,7 @@ mod tests {
         assert_eq!(size_of::<EntryPointFn>(), 8);
         assert_eq!(align_of::<EntryPointFn>(), 8);
         assert_eq!(size_of::<Option<EntryPointFn>>(), 8);
-        assert_eq!(size_of::<BootInfo>(), 72);
+        assert_eq!(size_of::<BootInfo>(), 88);
         assert_eq!(hva_identity_map_base(), 0x0000_7F80_0000_0000);
     }
 
@@ -2103,6 +2103,8 @@ mod tests {
             usable_heap_base: 0x0201_0000,
             curr_cpu_id_gs_off: 0x0184,
             cpu_count: 16,
+            ram_map_phys: 0x0200_2000,
+            ram_map_count: 4,
         };
 
         // 1. Null-safe `call_entry_point` when unpublished (`HVA_ENTRY_POINT == 0`).
@@ -2216,6 +2218,8 @@ mod tests {
                 usable_heap_base: 0,
                 curr_cpu_id_gs_off: 0,
                 cpu_count: 0,
+                ram_map_phys: 0,
+                ram_map_count: 0,
             });
             static ENTRY_CALLS: SyncCell<usize> = SyncCell::new(0);
 

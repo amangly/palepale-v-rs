@@ -386,57 +386,82 @@ pub struct MergeOutcome {
     pub owned_by_heap: bool,
 }
 
-/// Attempts to collapse the 4 KiB SLAT page table covering `gpa` back into a 2 MiB large PDE
-/// initialized from `pt[va.pte()]` (`split.cpp:81-115`, `docs/PORTING.md` §5 #10, #11, #36, #62).
+/// Validates that all 512 4 KiB entries in `pt` are present, map contiguous 4 KiB frames starting
+/// at a 2 MiB-aligned base PFN, and collapse to the exact same 2 MiB large-page PDE (identical
+/// permissions and memory attributes, tolerating per-page hardware Accessed/Dirty variation).
 ///
-/// - **Four-level GPA indexing & below-48-bit physical schema:** Extracts four 9-bit table indices
-///   (`[47:39]`, `[38:30]`, `[29:21]`, `[20:12]`) from `gpa: PhysAddr` (`u64`) and ignores high
-///   GPA bits `[63:48]` (and page offset `[11:0]`).
-/// - **Walk & return contract:**
-///   - Non-present `PML4E`, non-present `PDPTE`, or 1 GiB large `PDPTE`: returns
-///     `MergeOutcome { ok: false, replaced_pt_phys: None, owned_by_heap: false }` without writing.
-///   - Non-present `PDE` or already-2-MiB-large `PDE`: returns
-///     `MergeOutcome { ok: true, replaced_pt_phys: None, owned_by_heap: false }` without writing.
-///   - Present 4 KiB-table `PDE`: reads `leaf = pt[va.pte()]` via single-read volatile snapshot,
-///     initializes a local `SlatPde2Mb` via [`arch::slat_init_merge_pde`], atomically publishes
-///     the replacement 2 MiB PDE with one aligned `AtomicU64` `Release` store, and returns
-///     `MergeOutcome { ok: true, replaced_pt_phys: Some(pt_phys), owned_by_heap }`.
-/// - **Conservative non-reclamation (`docs/PORTING.md` §5 #10, #62):** Acquires no locks and
-///   never calls `mem::alloc::page::free` on the retired page-table frame. `owned_by_heap` is
-///   computed lock-free via `mem::alloc::page::index_of`.
+/// Returns `Some(large)` iff all 512 entries are merge-compatible; returns `None` if any entry is
+/// non-present, misaligned, non-contiguous, or differs in permissions/attributes (for example due
+/// to an active hook, split-execute grant, hidden page, or Hyper-V per-page permission difference).
 ///
 /// # Safety
-/// - **Serialized structural mutation & software ownership:** Software mutations to the SLAT
-///   hierarchy rooted at `slat_cr3` (and any software writes, relocations, reclamations, or
-///   permission/PFN changes on reached tables) must be externally serialized (for example, under
-///   `slat::hook::HOOKS` write lock). No concurrent Rust or external software writer, and no
-///   conflicting live Rust `&`/`&mut` reference, may overlap any reached table; any 4 KiB-table
-///   `PDE` slot overwritten during a merge requires exclusive software ownership (no concurrent
-///   software readers or writers).
-/// - **Mapping, alignment, provenance, and lifetime:** `slat_cr3` must reference a live SLAT
-///   hierarchy matching the compiled architecture feature (`intel` EPT or `amd` NPT). Every table
-///   reached during the walk (`PML4`, and if present `PDPT`, `PD`, `PT`) must be mapped through
-///   `mem::map_phys` to a live, 4 KiB-aligned allocation of at least 512 initialized 8-byte entries
-///   (`4096` bytes) with compatible raw provenance: `PML4`, `PDPT`, and `PT` must be readable,
-///   and the reached `PD` slot must be readable (and readable/writable for atomic publication
-///   when `pde` is a present non-large 4 KiB table entry).
-/// - **Read-only source snapshots (`docs/PORTING.md` §5 #36):** Applies **only** to the
-///   `read_volatile` loads of `PML4E`, `PDPTE`, `PDE`, and `pt[va.pte()]`. Under §5 #36's
-///   explicit x86-64 boundary assumption, asynchronous hardware-only Accessed/Dirty variation
-///   during those read-only snapshots is admitted only if each read word resides in
-///   8-byte-aligned ordinary page-table RAM and lowers to a single-copy-atomic 64-bit load, with
-///   each fetched entry consumed once. §5 #36 does **not** authorize racing the parent PDE store
-///   against hardware updates.
-/// - **Parent publication (`docs/PORTING.md` §5 #11, #62; separate from §5 #36):** When replacing
-///   a 4 KiB-table `PDE` with a 2 MiB large PDE, the caller must separately establish:
-///   (1) exclusive software ownership and compatible raw provenance of `pde_ptr`, (2) semantic
-///   merge eligibility across all 512 sub-pages (e.g. no active hooks or hidden pages in the
-///   2 MiB region), and (3) either hardware page-walker / hardware A/D-updater quiescence on
-///   `pde_ptr` or all architectural x86-64 conditions required to overwrite a live PDE in place
-///   plus subsequent caller-managed SLAT/TLB cache synchronization. An `AtomicU64` `Release`
-///   store does **not** establish hardware quiescence, remote SLAT/TLB cache invalidation, or
-///   reclamation safety for the retired `PT`.
-pub unsafe fn merge(slat_cr3: Cr3, gpa: PhysAddr) -> MergeOutcome {
+/// `pt` must map a live, 4 KiB-aligned 512-entry `SlatPte` table with initialized 8-byte entries
+/// and no conflicting software writes/references (`docs/PORTING.md` §5 #36).
+unsafe fn mergeable_2mb_pde(pt: *const SlatPte) -> Option<SlatPde2Mb> {
+    // SAFETY: Caller guarantees `pt` maps a live, 4 KiB-aligned 512-entry PT (`docs/PORTING.md` §5 #36).
+    let first = unsafe { pt.read_volatile() };
+    if !arch::slat_is_present(first) {
+        return None;
+    }
+
+    let base_pfn = first.page_frame_number();
+    if (base_pfn & 0x1FF) != 0 {
+        return None;
+    }
+
+    let mut large = SlatPde2Mb::new();
+    arch::slat_init_merge_pde(&mut large, first);
+
+    for i in 1..PAGING_ENTRY_COUNT {
+        // SAFETY: `i < 512` stays strictly in bounds of the live 512-entry PT (`docs/PORTING.md` §5 #36).
+        let entry = unsafe { pt.add(i).read_volatile() };
+        if !arch::slat_is_present(entry) {
+            return None;
+        }
+        if entry.page_frame_number() != base_pfn.wrapping_add(i as u64) {
+            return None;
+        }
+        let mut cand = SlatPde2Mb::new();
+        arch::slat_init_merge_pde(&mut cand, entry);
+        if cand.raw() != large.raw() {
+            return None;
+        }
+    }
+
+    Some(large)
+}
+
+/// Attempts to collapse the 4 KiB SLAT page table covering `gpa` back into a 2 MiB large PDE
+/// using an already-locked [`crate::slat::hook::HookState`] (`split.cpp:81-115`,
+/// `docs/PORTING.md` §5 #10, #11, #36, #62).
+///
+/// Refuses to merge (returning `MergeOutcome { ok: false, replaced_pt_phys: None, owned_by_heap: false }`
+/// without modifying any table entry) whenever:
+/// - [`crate::slat::hook::is_2mb_merge_blocked`] reports any active hook, hidden heap page,
+///   arbitrary hidden page, or split-execute grant in `gpa`'s 2 MiB region, OR
+/// - any of the 512 4 KiB PTEs in the target page table is non-present, non-contiguous/unaligned
+///   relative to a 2 MiB base frame, or differs in merged permissions/attributes (tolerating
+///   per-page hardware Accessed/Dirty bits).
+///
+/// # Safety
+/// - Callers must already hold `slat::hook::HOOKS` (or an exclusive quiescent `HookState`) so
+///   `state` reflects serialized attachment hook/hide/split-grant inventories; this function
+///   acquires no locks itself.
+/// - Upholds all [`merge`] table-mapping, software-ownership, §5 #36 snapshot, and §5 #11/#62
+///   parent-publication preconditions.
+pub(in crate::slat) unsafe fn merge_with_state(
+    slat_cr3: Cr3,
+    gpa: PhysAddr,
+    state: &crate::slat::hook::HookState,
+) -> MergeOutcome {
+    if crate::slat::hook::is_2mb_merge_blocked(state, gpa) {
+        return MergeOutcome {
+            ok: false,
+            replaced_pt_phys: None,
+            owned_by_heap: false,
+        };
+    }
+
     let va = VirtAddr(gpa);
 
     let pml4 = map_phys::<SlatPml4e>((slat_cr3.address_of_page_directory() << PAGE_SHIFT) as usize)
@@ -485,12 +510,14 @@ pub unsafe fn merge(slat_cr3: Cr3, gpa: PhysAddr) -> MergeOutcome {
     let pt_phys: PhysAddr = pde.page_frame_number() << PAGE_SHIFT;
     let pt = map_phys::<SlatPte>(pt_phys as usize).cast_const();
     // SAFETY: Caller guarantees `pt` maps a live, 4 KiB-aligned 512-entry PT with initialized
-    // 8-byte entries and no conflicting software writes/references (`va.pte() < 512`); read-only
-    // snapshot boundary per `docs/PORTING.md` §5 #36.
-    let leaf = unsafe { pt.add(va.pte()).read_volatile() };
-
-    let mut large = SlatPde2Mb::new();
-    arch::slat_init_merge_pde(&mut large, leaf);
+    // 8-byte entries and no conflicting software writes/references (`docs/PORTING.md` §5 #36).
+    let Some(large) = (unsafe { mergeable_2mb_pde(pt) }) else {
+        return MergeOutcome {
+            ok: false,
+            replaced_pt_phys: None,
+            owned_by_heap: false,
+        };
+    };
 
     // SAFETY: Caller guarantees `pde_ptr` is non-null, 8-byte-aligned, live, and valid for
     // atomic read/write with exclusive software ownership (no concurrent software readers/writers
@@ -508,6 +535,48 @@ pub unsafe fn merge(slat_cr3: Cr3, gpa: PhysAddr) -> MergeOutcome {
         replaced_pt_phys: Some(pt_phys),
         owned_by_heap,
     }
+}
+
+/// Attempts to collapse the 4 KiB SLAT page table covering `gpa` back into a 2 MiB large PDE
+/// after verifying both attachment hook/hide/split-grant merge eligibility and full 512-entry
+/// page-table contiguity and attribute homogeneity (`split.cpp:81-115`, `docs/PORTING.md` §5 #10,
+/// #11, #36, #62).
+///
+/// Acquires `slat::hook::HOOKS.read()` (Lock Level 2) to check all four merge-blocking
+/// inventories (active hooks, hidden heap, arbitrary hidden pages, and split-execute grants);
+/// callers already holding `HOOKS.write()` must invoke [`merge_with_state`] instead to avoid
+/// self-deadlock.
+///
+/// - **Conservative non-reclamation (`docs/PORTING.md` §5 #10, #62):** Never calls
+///   `mem::alloc::page::free` on the retired page-table frame. `owned_by_heap` is computed
+///   lock-free via `mem::alloc::page::index_of`.
+///
+/// # Safety
+/// - **No NMI & lock ordering:** Must never be called from NMI context or while already holding
+///   `slat::hook::HOOKS.write()` (acquires `HOOKS.read()` at Lock Level 2).
+/// - **Serialized structural mutation & software ownership:** Software mutations to the SLAT
+///   hierarchy rooted at `slat_cr3` (and any software writes, relocations, reclamations, or
+///   permission/PFN changes on reached tables) must be externally serialized. No concurrent Rust
+///   or external software writer, and no conflicting live Rust `&`/`&mut` reference, may overlap
+///   any reached table; any 4 KiB-table `PDE` slot overwritten during a merge requires exclusive
+///   software ownership (no concurrent software readers or writers).
+/// - **Mapping, alignment, provenance, and lifetime:** `slat_cr3` must reference a live SLAT
+///   hierarchy matching the compiled architecture feature (`intel` EPT or `amd` NPT). Every table
+///   reached during the walk (`PML4`, and if present `PDPT`, `PD`, `PT`) must be mapped through
+///   `mem::map_phys` to a live, 4 KiB-aligned allocation of at least 512 initialized 8-byte entries
+///   (`4096` bytes) with compatible raw provenance: `PML4`, `PDPT`, and `PT` must be readable,
+///   and the reached `PD` slot must be readable (and readable/writable for atomic publication
+///   when `pde` is a present non-large 4 KiB table entry).
+/// - **Read-only source snapshots (`docs/PORTING.md` §5 #36) & Parent publication (`docs/PORTING.md`
+///   §5 #11, #62):** Read-only snapshots of `PML4E`, `PDPTE`, `PDE`, and `pt[0..512]` rely on
+///   §5 #36; replacing `pde_ptr` via aligned `AtomicU64::store(..., Ordering::Release)` requires
+///   caller-managed hardware walker/updater quiescence or architectural live-PDE tolerances plus
+///   subsequent SLAT/TLB cache synchronization.
+pub unsafe fn merge(slat_cr3: Cr3, gpa: PhysAddr) -> MergeOutcome {
+    let state = crate::slat::hook::HOOKS.read();
+    // SAFETY: `HOOKS.read()` is held (Lock Level 2); caller upholds all table-mapping, software
+    // ownership, §5 #36 snapshot, and §5 #11/#62 parent-publication preconditions.
+    unsafe { merge_with_state(slat_cr3, gpa, &state) }
 }
 
 #[cfg(test)]
@@ -2517,6 +2586,18 @@ mod tests {
         (pte_raw & AMD_MERGE_ATTR_MASK) | BIT_LARGE_PAGE | pat_bit12 | (pte_raw & MASK_2MB_PFN_IN_RAW)
     }
 
+    /// Populates all 512 slots of `pt_frame` with contiguous 4 KiB entries derived from
+    /// `template_leaf`'s 2 MiB base PFN and attributes.
+    unsafe fn fill_contiguous_2mb_pt(pt_frame: usize, template_leaf: u64) {
+        let base_pfn = (template_leaf & MASK_2MB_PFN_IN_RAW) >> PAGE_SHIFT;
+        let attrs = template_leaf & !MASK_4KB_PFN_IN_RAW;
+        for j in 0..PAGING_ENTRY_COUNT {
+            let entry = attrs | ((base_pfn + j as u64) << PAGE_SHIFT);
+            // SAFETY: Caller guarantees `pt_frame` is within the active identity-mapped arena.
+            unsafe { write_word(pt_frame, j, entry) };
+        }
+    }
+
     /// Unwind-safe 4 KiB-aligned external page buffer allocated strictly outside the
     /// `mem::alloc::page` 32 MiB arena to model Hyper-V-owned page tables under host/Miri.
     struct ExternalAlignedPages {
@@ -2598,17 +2679,16 @@ mod tests {
                             // Viable downstream chain rooted at frame 0 (for raw `0` and PFN-0 words):
                             write_word(0, 4, expected_table_entry(chain0_pd as u64));
                             write_word(0, 5, expected_table_entry(chain0_pt as u64));
-                            write_word(0, 6, LEAF_ZERO_CHAIN);
                             write_word(chain0_pd, 5, expected_table_entry(chain0_pt as u64));
                             write_word(chain0_pd, 0, SIBLING_SENTINEL);
-                            write_word(chain0_pt, 6, LEAF_ZERO_CHAIN);
+                            fill_contiguous_2mb_pt(chain0_pt, LEAF_ZERO_CHAIN);
 
                             // Viable downstream chain rooted at nonzero frames `31 -> 32 -> 33`:
                             write_word(pdpt_frame, 4, expected_table_entry(pd_frame as u64));
                             write_word(pdpt_frame, 0, SIBLING_SENTINEL);
                             write_word(pd_frame, 5, expected_table_entry(pt_frame as u64));
                             write_word(pd_frame, 0, SIBLING_SENTINEL);
-                            write_word(pt_frame, 6, LEAF_NZ_CHAIN);
+                            fill_contiguous_2mb_pt(pt_frame, LEAF_NZ_CHAIN);
                         }
                     };
 
@@ -2815,12 +2895,12 @@ mod tests {
                             zero_frame(pd_frame);
                             zero_frame(pt_frame);
 
-                            write_word(0, 6, LEAF_FRAME0);
+                            fill_contiguous_2mb_pt(0, LEAF_FRAME0);
                             write_word(pml4_frame, 2, expected_table_entry(pdpt_frame as u64));
                             write_word(pdpt_frame, 3, expected_table_entry(pd_frame as u64));
                             write_word(pd_frame, 0, SIBLING_SENTINEL);
                             write_word(pd_frame, 511, SIBLING_SENTINEL);
-                            write_word(pt_frame, 6, LEAF_PT);
+                            fill_contiguous_2mb_pt(pt_frame, LEAF_PT);
                         }
                     };
 
@@ -3038,22 +3118,38 @@ mod tests {
                         assert_eq!(pt_frame, reserved + case_idx);
                         retired_pts.push(pt_pg);
 
-                        for j in 0..PAGING_ENTRY_COUNT {
-                            write_word(
-                                pt_frame,
-                                j,
-                                if j == pte_idx {
-                                    target_pte_raw
-                                } else {
-                                    poison_pte
-                                },
-                            );
-                        }
+                        // First confirm heterogeneous PT (with 1 differing poison slot) is refused.
+                        fill_contiguous_2mb_pt(pt_frame, target_pte_raw);
+                        let poison_slot = if pte_idx == 0 { 1 } else { 0 };
+                        write_word(pt_frame, poison_slot, poison_pte);
                         write_word(pd_frame, pde_idx, expected_table_entry(pt_frame as u64));
 
                         let free_before_merge = page::free_count();
                         let off = 0x246usize;
                         let gpa = make_gpa(4, 7, pde_idx, pte_idx, off) | 0xCAFE_0000_0000_0000u64;
+
+                        assert_eq!(
+                            merge(slat_cr3, gpa),
+                            MergeOutcome {
+                                ok: false,
+                                replaced_pt_phys: None,
+                                owned_by_heap: false,
+                            }
+                        );
+                        assert_eq!(
+                            read_word(pd_frame, pde_idx),
+                            expected_table_entry(pt_frame as u64)
+                        );
+
+                        // Restore full 512-entry homogeneity (with differing A/D bits across
+                        // siblings to prove hardware A/D variation is tolerated).
+                        fill_contiguous_2mb_pt(pt_frame, target_pte_raw);
+                        #[cfg(feature = "intel")]
+                        const AD_BITS: u64 = (1u64 << 8) | (1u64 << 9);
+                        #[cfg(feature = "amd")]
+                        const AD_BITS: u64 = (1u64 << 5) | (1u64 << 6);
+                        let toggled = read_word(pt_frame, poison_slot) ^ AD_BITS;
+                        write_word(pt_frame, poison_slot, toggled);
 
                         let out = merge(slat_cr3, gpa);
                         assert_eq!(
@@ -3199,21 +3295,28 @@ mod tests {
                             write_word(pd_frame, 10, expected_table_entry(ext_pt_nonzero as u64));
                             write_word(pd_frame, 20, expected_table_entry(ext_pt_zero as u64));
 
-                            for j in 0..PAGING_ENTRY_COUNT {
-                                write_word(
-                                    ext_pt_nonzero,
-                                    j,
-                                    if j == 137 { leaf_a } else { poison },
-                                );
-                                write_word(
-                                    ext_pt_zero,
-                                    j,
-                                    if j == 511 { leaf_b } else { poison },
-                                );
-                            }
+                            fill_contiguous_2mb_pt(ext_pt_nonzero, leaf_a);
+                            fill_contiguous_2mb_pt(ext_pt_zero, leaf_b);
+
+                            // Heterogeneous PT negative control: a single differing sibling blocks merge.
+                            let saved_a0 = read_word(ext_pt_nonzero, 0);
+                            write_word(ext_pt_nonzero, 0, poison);
+                            let gpa_a = make_gpa(0, 0, 10, 137, 0x345);
+                            assert_eq!(
+                                merge(slat_cr3, gpa_a),
+                                MergeOutcome {
+                                    ok: false,
+                                    replaced_pt_phys: None,
+                                    owned_by_heap: false,
+                                }
+                            );
+                            assert_eq!(
+                                read_word(pd_frame, 10),
+                                expected_table_entry(ext_pt_nonzero as u64)
+                            );
+                            write_word(ext_pt_nonzero, 0, saved_a0);
 
                             // Case A: Nonzero external PT (`pt_phys == 4 * PAGE_SIZE`).
-                            let gpa_a = make_gpa(0, 0, 10, 137, 0x345);
                             let out_a = merge(slat_cr3, gpa_a);
                             assert_eq!(
                                 out_a,
@@ -3225,7 +3328,12 @@ mod tests {
                             );
                             assert_eq!(read_word(pd_frame, 10), expected_merge_pde2mb(leaf_a));
                             assert_eq!(read_word(pd_frame, 0), SIBLING_SENTINEL);
-                            assert_eq!(read_word(ext_pt_nonzero, 137), leaf_a);
+                            assert_eq!(
+                                read_word(ext_pt_nonzero, 137),
+                                (leaf_a & !MASK_4KB_PFN_IN_RAW)
+                                    | (leaf_a & MASK_2MB_PFN_IN_RAW)
+                                    | (137u64 << PAGE_SHIFT)
+                            );
                             assert_eq!(
                                 translate_slat(slat_cr3, gpa_a as usize),
                                 (pfn_a << 21) | (137u64 << 12) | 0x345
@@ -3255,7 +3363,12 @@ mod tests {
                                 }
                             );
                             assert_eq!(read_word(pd_frame, 20), expected_merge_pde2mb(leaf_b));
-                            assert_eq!(read_word(ext_pt_zero, 511), leaf_b);
+                            assert_eq!(
+                                read_word(ext_pt_zero, 511),
+                                (leaf_b & !MASK_4KB_PFN_IN_RAW)
+                                    | (leaf_b & MASK_2MB_PFN_IN_RAW)
+                                    | (511u64 << PAGE_SHIFT)
+                            );
                             assert_eq!(
                                 translate_slat(slat_cr3, gpa_b as usize),
                                 (pfn_b << 21) | (511u64 << 12) | 0xABC
@@ -3517,18 +3630,37 @@ mod tests {
                     write_word(pdpt_frame, 2, expected_table_entry(pd_frame as u64));
 
                     for (idx, &raw_attrs) in pte_vectors.iter().enumerate() {
-                        let pte_raw = if raw_attrs == 0 || raw_attrs == u64::MAX {
-                            raw_attrs
-                        } else {
-                            ((0x10u64 + idx as u64) << 21)
-                                | (((idx as u64) & 0x1FE) << 12)
-                                | raw_attrs
-                        };
                         let pte_idx = (idx * 13 + 1) % PAGING_ENTRY_COUNT;
-                        write_word(pd_frame, idx, expected_table_entry(pt_frame as u64));
-                        write_word(pt_frame, pte_idx, pte_raw);
-
                         let gpa = make_gpa(1, 2, idx, pte_idx, 0);
+                        write_word(pd_frame, idx, expected_table_entry(pt_frame as u64));
+
+                        if raw_attrs == 0 {
+                            // Non-present leaves must be refused rather than merged into a
+                            // non-present 2 MiB PDE.
+                            zero_frame(pt_frame);
+                            assert_eq!(
+                                merge(slat_cr3, gpa),
+                                MergeOutcome {
+                                    ok: false,
+                                    replaced_pt_phys: None,
+                                    owned_by_heap: false,
+                                }
+                            );
+                            assert_eq!(
+                                read_word(pd_frame, idx),
+                                expected_table_entry(pt_frame as u64)
+                            );
+                            continue;
+                        }
+
+                        let template_raw = if raw_attrs == u64::MAX {
+                            // Every non-PFN attribute bit set with max 2 MiB-aligned PFN.
+                            (0x07FF_FFFFu64 << 21) | (u64::MAX & !MASK_4KB_PFN_IN_RAW)
+                        } else {
+                            ((0x10u64 + idx as u64) << 21) | raw_attrs
+                        };
+                        fill_contiguous_2mb_pt(pt_frame, template_raw);
+
                         let out = merge(slat_cr3, gpa);
                         assert_eq!(
                             out,
@@ -3538,12 +3670,15 @@ mod tests {
                                 owned_by_heap: true,
                             }
                         );
-                        assert_eq!(read_word(pd_frame, idx), expected_merge_pde2mb(pte_raw));
+                        assert_eq!(
+                            read_word(pd_frame, idx),
+                            expected_merge_pde2mb(template_raw)
+                        );
                     }
                     assert_eq!(page::free_count(), 8);
 
                     // Physical frame `0` valid at every table level during `merge`:
-                    let sample_leaf = (0x33u64 << 21) | (0x77u64 << 12) | NONLEAF_TABLE_FLAGS;
+                    let sample_leaf = (0x33u64 << 21) | NONLEAF_TABLE_FLAGS;
 
                     // Case A: Raw zero root `Cr3(0)` (PML4 at frame 0).
                     for f in 0..4 {
@@ -3552,7 +3687,7 @@ mod tests {
                     write_word(0, 0, expected_table_entry(1));
                     write_word(1, 0, expected_table_entry(2));
                     write_word(2, 0, expected_table_entry(3));
-                    write_word(3, 9, sample_leaf);
+                    fill_contiguous_2mb_pt(3, sample_leaf);
                     assert_eq!(
                         merge(Cr3(0), make_gpa(0, 0, 0, 9, 0)),
                         MergeOutcome {
@@ -3570,7 +3705,7 @@ mod tests {
                     write_word(1, 1, expected_table_entry(0));
                     write_word(0, 2, expected_table_entry(2));
                     write_word(2, 3, expected_table_entry(3));
-                    write_word(3, 4, sample_leaf);
+                    fill_contiguous_2mb_pt(3, sample_leaf);
                     assert_eq!(
                         merge(make_cr3(1, 0), make_gpa(1, 2, 3, 4, 0)),
                         MergeOutcome {
@@ -3588,7 +3723,7 @@ mod tests {
                     write_word(1, 1, expected_table_entry(2));
                     write_word(2, 2, expected_table_entry(0));
                     write_word(0, 3, expected_table_entry(3));
-                    write_word(3, 4, sample_leaf);
+                    fill_contiguous_2mb_pt(3, sample_leaf);
                     assert_eq!(
                         merge(make_cr3(1, 0), make_gpa(1, 2, 3, 4, 0)),
                         MergeOutcome {
@@ -3606,7 +3741,7 @@ mod tests {
                     write_word(1, 1, expected_table_entry(2));
                     write_word(2, 2, expected_table_entry(3));
                     write_word(3, 3, expected_table_entry(0));
-                    write_word(0, 4, sample_leaf);
+                    fill_contiguous_2mb_pt(0, sample_leaf);
                     assert_eq!(
                         merge(make_cr3(1, 0), make_gpa(1, 2, 3, 4, 0)),
                         MergeOutcome {
@@ -3618,6 +3753,171 @@ mod tests {
                     assert_eq!(read_word(3, 3), expected_merge_pde2mb(sample_leaf));
                     assert_eq!(page::free_count(), 8);
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn merge_refuses_on_active_hook_split_grant_or_pt_heterogeneity() {
+        use crate::slat::hook::{HOOKS, HookInfo, HookState, SplitExecGrant};
+        use crate::sync::SlabVec;
+
+        struct HooksResetGuard;
+        impl Drop for HooksResetGuard {
+            fn drop(&mut self) {
+                let mut state = HOOKS.write();
+                let old = core::mem::replace(&mut *state, HookState::new());
+                drop(old);
+            }
+        }
+
+        // SAFETY: Serialized single-threaded test; `HooksResetGuard` releases all `HOOKS` slab
+        // backing strictly before arena teardown, and no pointers escape.
+        unsafe {
+            with_split_arena(16, |_base, _reserved| {
+                let _reset = HooksResetGuard;
+                let pml4_frame = 60;
+                let pdpt_frame = 61;
+                let pd_frame = 62;
+                let pt_frame = 63;
+                let slat_cr3 = make_cr3(pml4_frame, 0);
+                let target_gpa = make_gpa(0, 0, 2, 7, 0); // 0x0040_7000 (2 MiB region 0x0040_0000)
+
+                #[cfg(feature = "intel")]
+                let nx_leaf_template = (0x20u64 << 21) | 0x0000_0000_0000_0033; // R|W, X=0, UME=0, MT=6
+                #[cfg(feature = "intel")]
+                let exec_bits = (1u64 << 2) | (1u64 << 10);
+                #[cfg(feature = "amd")]
+                let nx_leaf_template = (0x20u64 << 21) | 0x8000_0000_0000_0007; // P|W|U, XD=1
+                #[cfg(feature = "amd")]
+                let exec_bits = 1u64 << 63;
+
+                let refused = MergeOutcome {
+                    ok: false,
+                    replaced_pt_phys: None,
+                    owned_by_heap: false,
+                };
+
+                zero_frame(pml4_frame);
+                zero_frame(pdpt_frame);
+                zero_frame(pd_frame);
+                write_word(pml4_frame, 0, expected_table_entry(pdpt_frame as u64));
+                write_word(pdpt_frame, 0, expected_table_entry(pd_frame as u64));
+                write_word(pd_frame, 2, expected_table_entry(pt_frame as u64));
+                fill_contiguous_2mb_pt(pt_frame, nx_leaf_template);
+
+                // 1. Homogeneous PT still refused when `HOOKS` contains an active hook in the
+                //    same 2 MiB region.
+                {
+                    let mut state = HOOKS.write();
+                    assert_eq!(
+                        state.list.push_front(HookInfo {
+                            gpa: make_gpa(0, 0, 2, 100, 0),
+                            original_hpa: 0x0406_4000,
+                            shadow_hpa: 0x0900_0000,
+                        }),
+                        Ok(())
+                    );
+                }
+                assert_eq!(merge(slat_cr3, target_gpa), refused);
+                assert_eq!(
+                    read_word(pd_frame, 2),
+                    expected_table_entry(pt_frame as u64)
+                );
+                {
+                    let mut state = HOOKS.write();
+                    state.list.clear();
+                }
+
+                // 2. Homogeneous PT still refused when `HOOKS` contains a tracked split-execute
+                //    grant in the same 2 MiB region (even if merging `HYPERV`, whose PT is uniform).
+                {
+                    let mut state = HOOKS.write();
+                    let mut grants = SlabVec::with_capacity(4).expect("grants alloc");
+                    assert!(
+                        grants
+                            .try_push(SplitExecGrant {
+                                hook_gpa: make_gpa(0, 0, 1, 511, 0), // adjacent 2 MiB region
+                                page_gpa: make_gpa(0, 0, 2, 0, 0),   // first page of region 0x40_0000
+                            })
+                            .is_ok()
+                    );
+                    state.split_exec_grants = grants;
+                }
+                assert_eq!(merge(slat_cr3, target_gpa), refused);
+                assert_eq!(
+                    read_word(pd_frame, 2),
+                    expected_table_entry(pt_frame as u64)
+                );
+                {
+                    let mut state = HOOKS.write();
+                    state.split_exec_grants.clear();
+                }
+
+                // 3. With `HOOKS` clean, PT heterogeneity (single split-execute PTE in `SHADOW`,
+                //    single redirected PFN, single non-present hole, or misaligned base PFN) must
+                //    each refuse merge without modifying the PDE.
+                // 3a. Single split-execute PTE (X=1/UME=1 on Intel, XD=0 on AMD) at slot 42.
+                fill_contiguous_2mb_pt(pt_frame, nx_leaf_template);
+                let orig_42 = read_word(pt_frame, 42);
+                write_word(pt_frame, 42, orig_42 ^ exec_bits);
+                assert_eq!(merge(slat_cr3, target_gpa), refused);
+                assert_eq!(
+                    read_word(pd_frame, 2),
+                    expected_table_entry(pt_frame as u64)
+                );
+
+                // 3b. Single redirected PFN (e.g. shadow_hpa or zero_page_hpa) at slot 7.
+                fill_contiguous_2mb_pt(pt_frame, nx_leaf_template);
+                let orig_7 = read_word(pt_frame, 7);
+                write_word(
+                    pt_frame,
+                    7,
+                    (orig_7 & !MASK_4KB_PFN_IN_RAW) | (0x0000_0099_0000u64 << PAGE_SHIFT),
+                );
+                assert_eq!(merge(slat_cr3, target_gpa), refused);
+                assert_eq!(
+                    read_word(pd_frame, 2),
+                    expected_table_entry(pt_frame as u64)
+                );
+
+                // 3c. Single non-present entry at slot 511.
+                fill_contiguous_2mb_pt(pt_frame, nx_leaf_template);
+                write_word(pt_frame, 511, 0);
+                assert_eq!(merge(slat_cr3, target_gpa), refused);
+                assert_eq!(
+                    read_word(pd_frame, 2),
+                    expected_table_entry(pt_frame as u64)
+                );
+
+                // 3d. Misaligned 2 MiB base PFN (`base_pfn & 0x1FF == 1`, contiguous +1).
+                let attrs = nx_leaf_template & !MASK_4KB_PFN_IN_RAW;
+                let bad_base = (0x20u64 << 9) + 1;
+                for j in 0..PAGING_ENTRY_COUNT {
+                    write_word(pt_frame, j, attrs | ((bad_base + j as u64) << PAGE_SHIFT));
+                }
+                assert_eq!(merge(slat_cr3, target_gpa), refused);
+                assert_eq!(
+                    read_word(pd_frame, 2),
+                    expected_table_entry(pt_frame as u64)
+                );
+
+                // 4. Positive control: all 512 entries contiguous uniform NX -> merges to 2 MiB NX PDE.
+                fill_contiguous_2mb_pt(pt_frame, nx_leaf_template);
+                assert_eq!(
+                    merge(slat_cr3, target_gpa),
+                    MergeOutcome {
+                        ok: true,
+                        replaced_pt_phys: Some((pt_frame * PAGE_SIZE) as u64),
+                        owned_by_heap: true,
+                    }
+                );
+                let merged_pde = read_word(pd_frame, 2);
+                assert_eq!(merged_pde, expected_merge_pde2mb(nx_leaf_template));
+                #[cfg(feature = "intel")]
+                assert_eq!(merged_pde & ((1u64 << 2) | (1u64 << 10)), 0);
+                #[cfg(feature = "amd")]
+                assert_ne!(merged_pde & (1u64 << 63), 0);
             });
         }
     }

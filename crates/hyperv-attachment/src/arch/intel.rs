@@ -7,6 +7,7 @@
 use crate::arch::defs::{PagePerm, PhysAddr, SlatViolation};
 use crate::arch::exit_reason::ExitReason;
 use crate::arch::{ArchBackend, SlatEntry, SlatLargeEntry};
+use core::sync::atomic::{AtomicBool, Ordering};
 use ia32::cr::Cr3;
 use ia32::ept::{EptPde, EptPde2Mb, EptPdpte, EptPdpte1Gb, EptPml4e, EptPte};
 use ia32::vmx::{
@@ -18,6 +19,60 @@ use ia32::vmx::{
 };
 use shared::boot_info::BootInfo;
 use shared::guest_regs::GuestRegs;
+
+/// `CPUID.01H:ECX[5]`: Virtual Machine Extensions (`VMX`) support bit.
+pub const CPUID_01_ECX_VMX: u32 = 1u32 << 5;
+
+/// Intel `IA32_VMX_PROCBASED_CTLS` MSR index (`0x482`, Intel SDM Vol. 3 App. A.3.2).
+pub const IA32_VMX_PROCBASED_CTLS: u32 = 0x0000_0482;
+
+/// Allowed 1-setting of "activate secondary controls" (`IA32_VMX_PROCBASED_CTLS` bit 63).
+pub const IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS: u64 = 1u64 << 63;
+
+/// Intel `IA32_VMX_PROCBASED_CTLS2` MSR index (`0x48B`, Intel SDM Vol. 3 App. A.3.3).
+pub const IA32_VMX_PROCBASED_CTLS2: u32 = 0x0000_048B;
+
+/// Allowed 1-setting of "enable EPT" (`IA32_VMX_PROCBASED_CTLS2` bit 33).
+pub const IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT: u64 = 1u64 << 33;
+
+/// Allowed 1-setting of "enable VPID" (`IA32_VMX_PROCBASED_CTLS2` bit 37).
+pub const IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID: u64 = 1u64 << 37;
+
+/// Intel `IA32_VMX_EPT_VPID_CAP` MSR index (`0x48C`, Intel SDM Vol. 3 App. A.10).
+pub const IA32_VMX_EPT_VPID_CAP: u32 = 0x0000_048C;
+
+/// Single-context `INVEPT` support bit (`IA32_VMX_EPT_VPID_CAP` bit 25).
+pub const IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT: u64 = 1u64 << 25;
+
+const _: () = {
+    assert!(CPUID_01_ECX_VMX == 0x0000_0020);
+    assert!(IA32_VMX_PROCBASED_CTLS == 0x482);
+    assert!(IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS == (1u64 << 63));
+    assert!(IA32_VMX_PROCBASED_CTLS2 == 0x48B);
+    assert!(IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT == (1u64 << 33));
+    assert!(IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID == (1u64 << 37));
+    assert!(IA32_VMX_EPT_VPID_CAP == 0x48C);
+    assert!(IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT == 0x0200_0000);
+};
+
+/// Cached `IA32_VMX_EPT_VPID_CAP[25]` (single-context `INVEPT`) capability probed once during
+/// [`Intel::init`].
+///
+/// Defaults to `false` so any flush before [`Intel::init`] or without single-context `INVEPT`
+/// support falls back conservatively to [`InveptType::AllContext`]. Published with
+/// `Ordering::Release` in [`Intel::init`] and read lock-free/NMI-safe with `Ordering::Acquire`.
+static SINGLE_CONTEXT_INVEPT: AtomicBool = AtomicBool::new(false);
+
+/// Planned local `INVEPT` invalidation sequence for [`Intel::flush_slat_cache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InveptPlan {
+    /// All-context `INVEPT` fallback (single-context unsupported or `HYPERV` unpublished).
+    AllContext(InveptDescriptor),
+    /// Single-context `INVEPT` for one EPT root (`HYPERV` only, or deduplicated root).
+    Single(InveptDescriptor),
+    /// Single-context `INVEPT` for both distinct `HYPERV` and `SHADOW` EPT roots.
+    Both(InveptDescriptor, InveptDescriptor),
+}
 
 /// Zero-sized Intel VT-x / EPT backend implementing [`ArchBackend`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,9 +170,14 @@ macro_rules! impl_intel_slat_entry {
 
                 #[inline]
                 fn set_perm(&mut self, perm: PagePerm) {
+                    let execute = (perm & PagePerm::EXECUTE) != PagePerm::NONE;
                     self.set_read_access((perm & PagePerm::READ) != PagePerm::NONE);
                     self.set_write_access((perm & PagePerm::WRITE) != PagePerm::NONE);
-                    self.set_execute_access((perm & PagePerm::EXECUTE) != PagePerm::NONE);
+                    self.set_execute_access(execute);
+                    // Keep MBEC user-mode-execute (bit 10) consistent with supervisor execute
+                    // (bit 2). Ignored by hardware when MBEC is disabled; prevents user-mode
+                    // execute bypasses or fault loops when MBEC is enabled (VBS/HVCI).
+                    self.set_user_mode_execute(execute);
                 }
             }
         )+
@@ -148,7 +208,8 @@ impl Intel {
         E::is_present(entry)
     }
 
-    /// Updates only the EPT read/write/execute permission bits on `entry`.
+    /// Updates the EPT read/write/execute permission bits on `entry`, keeping MBEC
+    /// `user_mode_execute` (bit 10) consistent with `execute_access` (bit 2).
     #[inline]
     pub fn slat_set_perm<E: SlatEntry<Self>>(entry: &mut E, perm: PagePerm) {
         E::set_perm(entry, perm);
@@ -366,13 +427,155 @@ impl Intel {
         unsafe { inner.write_volatile(*regs) };
     }
 
-    /// No-op on Intel VT-x (`intel.hpp:131`).
+    /// Pure decoder for `IA32_VMX_EPT_VPID_CAP[25]` (single-context `INVEPT` support).
+    #[inline]
+    pub const fn decode_single_context_invept(ept_vpid_cap: u64) -> bool {
+        (ept_vpid_cap & IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT) != 0
+    }
+
+    /// Probes `IA32_VMX_EPT_VPID_CAP` (`0x48C`) safely through injectable `CPUID.01H:ECX` and
+    /// `RDMSR` callbacks, verifying Intel SDM Vol. 3 Appendix A.10 MSR-existence preconditions
+    /// (`CPUID.01H:ECX[VMX] == 1`, `IA32_VMX_PROCBASED_CTLS[63] == 1`, and
+    /// `IA32_VMX_PROCBASED_CTLS2[33 | 37] != 0`) before reading `0x48C`.
+    #[inline]
+    pub fn probe_ept_vpid_cap_with<FCpuid, FMsr>(
+        read_cpuid_01_ecx: FCpuid,
+        mut read_msr: FMsr,
+    ) -> u64
+    where
+        FCpuid: FnOnce() -> u32,
+        FMsr: FnMut(u32) -> u64,
+    {
+        if (read_cpuid_01_ecx() & CPUID_01_ECX_VMX) == 0 {
+            return 0;
+        }
+        if (read_msr(IA32_VMX_PROCBASED_CTLS) & IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS) == 0 {
+            return 0;
+        }
+        let ctls2 = read_msr(IA32_VMX_PROCBASED_CTLS2);
+        if (ctls2 & (IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT | IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID))
+            == 0
+        {
+            return 0;
+        }
+        read_msr(IA32_VMX_EPT_VPID_CAP)
+    }
+
+    /// Selects the `INVEPT` invalidation type from cached single-context capability.
+    #[inline]
+    pub const fn select_invept_type(single_context: bool) -> InveptType {
+        if single_context {
+            InveptType::SingleContext
+        } else {
+            InveptType::AllContext
+        }
+    }
+
+    /// Builds an [`InveptDescriptor`] for `invept_type` and `root`:
+    /// - [`InveptType::SingleContext`]: `{ ept_pointer: root.raw(), reserved: 0 }`
+    /// - [`InveptType::AllContext`]: `{ ept_pointer: 0, reserved: 0 }`
+    #[inline]
+    pub const fn build_invept_descriptor(invept_type: InveptType, root: Cr3) -> InveptDescriptor {
+        match invept_type {
+            InveptType::SingleContext => InveptDescriptor::new(root.raw()),
+            InveptType::AllContext => InveptDescriptor::new(0),
+        }
+    }
+
+    /// Plans the local `INVEPT` operation(s) required to flush `hyperv` and (when published and
+    /// distinct) `shadow`.
+    ///
+    /// Falls back to [`InveptPlan::AllContext`] with an all-zero descriptor when `single_context`
+    /// is `false` or when `hyperv.raw() == 0` (unpublished root — passing `ept_pointer == 0` to
+    /// single-context `INVEPT` fails with VMfailValid because page-walk length 0 is illegal).
+    #[inline]
+    pub const fn plan_slat_flush(single_context: bool, hyperv: Cr3, shadow: Cr3) -> InveptPlan {
+        if !single_context || hyperv.raw() == 0 {
+            return InveptPlan::AllContext(Self::build_invept_descriptor(
+                InveptType::AllContext,
+                Cr3::new(),
+            ));
+        }
+
+        let hv_desc = Self::build_invept_descriptor(InveptType::SingleContext, hyperv);
+        if shadow.raw() == 0 || shadow.raw() == hyperv.raw() {
+            InveptPlan::Single(hv_desc)
+        } else {
+            let sh_desc = Self::build_invept_descriptor(InveptType::SingleContext, shadow);
+            InveptPlan::Both(hv_desc, sh_desc)
+        }
+    }
+
+    /// Executes an [`InveptPlan`] through an injectable `INVEPT` sink.
+    #[inline]
+    pub fn execute_invept_plan_with<F>(plan: InveptPlan, mut do_invept: F)
+    where
+        F: FnMut(InveptType, &InveptDescriptor),
+    {
+        match plan {
+            InveptPlan::AllContext(desc) => do_invept(InveptType::AllContext, &desc),
+            InveptPlan::Single(desc) => do_invept(InveptType::SingleContext, &desc),
+            InveptPlan::Both(first, second) => {
+                do_invept(InveptType::SingleContext, &first);
+                do_invept(InveptType::SingleContext, &second);
+            }
+        }
+    }
+
+    /// Returns the cached `IA32_VMX_EPT_VPID_CAP[25]` (single-context `INVEPT`) capability probed
+    /// once during [`Self::init`].
+    ///
+    /// Lock-free and allocation-free (NMI-safe).
+    #[inline]
+    pub fn single_context_invept_supported() -> bool {
+        SINGLE_CONTEXT_INVEPT.load(Ordering::Acquire)
+    }
+
+    /// Injectable core of [`Self::init`]: probes `IA32_VMX_EPT_VPID_CAP` (`0x48C`) bit 25 via
+    /// `read_cpuid_01_ecx` and `read_msr` and publishes the cached capability.
+    #[inline]
+    pub fn init_with<FCpuid, FMsr>(_bi: &BootInfo, read_cpuid_01_ecx: FCpuid, read_msr: FMsr)
+    where
+        FCpuid: FnOnce() -> u32,
+        FMsr: FnMut(u32) -> u64,
+    {
+        let cap = Self::probe_ept_vpid_cap_with(read_cpuid_01_ecx, read_msr);
+        SINGLE_CONTEXT_INVEPT.store(Self::decode_single_context_invept(cap), Ordering::Release);
+    }
+
+    /// Injectable core of [`Self::flush_slat_cache`]: reads the cached single-context capability
+    /// and the supplied `hyperv`/`shadow` roots, plans the flush, and invokes `do_invept`.
+    #[inline]
+    pub fn flush_slat_cache_with<F>(hyperv: Cr3, shadow: Cr3, do_invept: F)
+    where
+        F: FnMut(InveptType, &InveptDescriptor),
+    {
+        let plan = Self::plan_slat_flush(Self::single_context_invept_supported(), hyperv, shadow);
+        Self::execute_invept_plan_with(plan, do_invept);
+    }
+
+    /// Probes `IA32_VMX_EPT_VPID_CAP` MSR (`0x48C`) bit 25 (single-context `INVEPT`) once during
+    /// single-threaded initialization and caches the result for subsequent SLAT cache flushes.
     ///
     /// # Safety
-    /// Write-once attachment initialization contract: call during single-threaded initialization
-    /// before VMEXIT handling begins.
+    /// - Write-once attachment initialization contract: call at most once during single-threaded
+    ///   initialization strictly before VMEXIT handling begins.
+    /// - Caller must execute on `x86_64` hardware (unavailable under Miri) at Ring 0 / VMX root
+    ///   where `RDMSR` on `IA32_VMX_PROCBASED_CTLS` (`0x482`), `IA32_VMX_PROCBASED_CTLS2`
+    ///   (`0x48B`), and `IA32_VMX_EPT_VPID_CAP` (`0x48C`) is permitted when advertised by
+    ///   `CPUID.01H:ECX[5]`.
     #[inline]
-    pub unsafe fn init(_bi: &BootInfo) {}
+    pub unsafe fn init(bi: &BootInfo) {
+        Self::init_with(
+            bi,
+            || apic::intrin::cpuid_01().ecx,
+            |msr| {
+                // SAFETY: Caller guarantees Ring 0 / VMX-root privilege; `probe_ept_vpid_cap_with`
+                // verifies architectural existence preconditions before each VMX capability MSR read.
+                unsafe { apic::intrin::rdmsr(msr) }
+            },
+        );
+    }
 
     /// Executes `VMREAD` on the current active VMCS and returns the 64-bit value (or `0` on VMfail).
     ///
@@ -598,18 +801,33 @@ impl Intel {
         unsafe { Self::vmwrite_as(VMCS_CTRL_EPT_POINTER, cr3) };
     }
 
-    /// Flushes all EPT-derived translations on the current logical processor (`INVEPT` all-context).
+    /// Flushes cached EPT translations on the current logical processor.
     ///
-    /// Lock-free and allocation-free; safe to call from NMI context when preconditions hold.
+    /// Uses single-context `INVEPT` for `slat::cr3::hyperv()` and (when published and distinct)
+    /// `slat::cr3::shadow()` when `IA32_VMX_EPT_VPID_CAP` (`0x48C`) bit 25 was advertised during
+    /// [`Self::init`], falling back to all-context `INVEPT` when unsupported or before
+    /// `slat::cr3::HYPERV` is published.
+    ///
+    /// Lock-free and allocation-free (never executes `VMREAD`); safe to call from host IDT\[2\]
+    /// NMI context when hardware preconditions hold.
     ///
     /// # Safety
-    /// Caller must execute in Intel VMX root operation at CPL 0 on a CPU supporting all-context
-    /// `INVEPT`.
+    /// - Caller must execute in Intel VMX root operation at CPL 0 strictly after [`Self::init`]
+    ///   on a CPU supporting the selected `INVEPT` invalidation type (single-context when bit 25
+    ///   is set, all-context fallback otherwise).
+    /// - When `slat::cr3::hyperv()` (and optionally `slat::cr3::shadow()`) is non-zero, it must
+    ///   encode a valid hardware EPTP for single-context `INVEPT`.
     #[inline]
     pub unsafe fn flush_slat_cache() {
-        let desc = InveptDescriptor::default();
-        // SAFETY: Caller guarantees VMX root operation with all-context INVEPT support.
-        unsafe { Self::invept(InveptType::AllContext, &desc) };
+        Self::flush_slat_cache_with(
+            crate::slat::cr3::hyperv(),
+            crate::slat::cr3::shadow(),
+            |invept_type, desc| {
+                // SAFETY: Caller guarantees Intel VMX root operation at CPL 0 with INVEPT support
+                // matching the probed `IA32_VMX_EPT_VPID_CAP` capability and valid EPTP descriptors.
+                unsafe { Self::invept(invept_type, desc) };
+            },
+        );
     }
 
     /// Reads and decodes the current EPT violation from `VMCS_EXIT_QUALIFICATION` and
@@ -748,5 +966,18 @@ impl ArchBackend for Intel {
     unsafe fn slat_violation() -> SlatViolation {
         // SAFETY: Preconditions match `ArchBackend::slat_violation`.
         unsafe { Intel::slat_violation() }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    pub(in crate::arch) fn read_single_context_invept() -> bool {
+        SINGLE_CONTEXT_INVEPT.load(Ordering::Acquire)
+    }
+
+    pub(in crate::arch) fn reset_single_context_invept() {
+        SINGLE_CONTEXT_INVEPT.store(false, Ordering::Release);
     }
 }

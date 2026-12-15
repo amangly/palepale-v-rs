@@ -33,7 +33,7 @@ const _: () = {
     assert!(size_of::<usize>() == 8);
     assert!(size_of::<PhysRange>() == 16);
     assert!(align_of::<PhysRange>() == 8);
-    assert!(size_of::<BootInfo>() == 72);
+    assert!(size_of::<BootInfo>() == 88);
     assert!(align_of::<BootInfo>() == 8);
 
     const fn assert_copy<T: Copy>() {}
@@ -586,6 +586,8 @@ mod tests {
                 usable_heap_base: 0x5556_0000,
                 curr_cpu_id_gs_off: 0x184,
                 cpu_count: 8,
+                ram_map_phys: 0,
+                ram_map_count: 0,
             };
             // SAFETY: Serialized single-threaded test; `arena.ptr` is 4 KiB-aligned, covers
             // 2 pages (`8192` bytes), and strictly contains `[0x137..0x133C)`.

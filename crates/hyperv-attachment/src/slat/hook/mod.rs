@@ -20,12 +20,13 @@
 //!   update only the target permission/PFN fields on the local value, and publish the whole word
 //!   via one aligned `AtomicU64::store(Ordering::Release)` — never forming `&` or `&mut` to live
 //!   page tables.
-//! - Before [`remove`] requests a 2 MiB merge via `slat::cr3::merge`, [`is_2mb_merge_blocked`]
-//!   checks **all three** attachment inventories (`docs/PORTING.md` §5 #10): remaining hooks in
-//!   `HookState.list`, the declared hidden heap range `(heap_gpa, heap_pages)`, and tracked
-//!   arbitrary hidden pages in `HookState.hidden_pages`. Per `docs/PORTING.md` §5 #62's
-//!   conservative non-reclamation rule, neither `cr3::merge` nor [`remove`] frees replaced PT
-//!   pages after the unacknowledged asynchronous [`cache::flush_all`] broadcast.
+//! - Before [`remove`] requests a 2 MiB merge via `slat::cr3::merge_with_state`,
+//!   [`is_2mb_merge_blocked`] checks **all four** attachment inventories (`docs/PORTING.md` §5 #10):
+//!   remaining hooks in `HookState.list`, the declared hidden heap range `(heap_gpa, heap_pages)`,
+//!   tracked arbitrary hidden pages in `HookState.hidden_pages`, and tracked split-execute grants in
+//!   `HookState.split_exec_grants`. Per `docs/PORTING.md` §5 #62's conservative non-reclamation
+//!   rule, neither `cr3::merge` nor [`remove`] frees replaced PT pages after the unacknowledged
+//!   asynchronous [`cache::flush_all`] broadcast.
 
 pub mod cache;
 mod hide;
@@ -33,18 +34,21 @@ mod info;
 pub(in crate::slat) mod page_split;
 
 pub use hide::{hide, hide_heap, init_hide};
-pub(in crate::slat) use info::{HOOKS, HookInfo, HookState};
+pub(in crate::slat) use info::{HOOKS, HookInfo, HookState, HooksLock, SplitExecGrant};
 
 use crate::arch::{
     self, SlatPte,
     defs::{LARGE_PAGE_SHIFT, PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PagePerm, PhysAddr},
 };
 use crate::slat::cr3;
-use crate::sync::{RwSpinLock, SpinLock};
+use crate::sync::SpinLock;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 use ia32::cr::Cr3;
 use shared::boot_info::BootInfo;
+
+/// Bitmask clearing the 12-bit 4 KiB page offset (`~page_mask`, `0xFFFF_FFFF_FFFF_F000`).
+const PAGE_ALIGN_MASK: PhysAddr = !(PAGE_MASK as u64);
 
 /// Size of one 2 MiB large page in bytes (`1 << 21 == 0x20_0000`).
 const LARGE_PAGE_2MB_SIZE: PhysAddr = 1u64 << LARGE_PAGE_SHIFT;
@@ -69,6 +73,7 @@ const _: () = {
     assert!(PAGE_SHIFT == 12);
     assert!(PAGE_SIZE == 0x1000);
     assert!(PAGE_MASK == 0x0FFF);
+    assert!(PAGE_ALIGN_MASK == 0xFFFF_FFFF_FFFF_F000);
     assert!(LARGE_PAGE_SHIFT == 21);
     assert!(LARGE_PAGE_2MB_SIZE == 0x0020_0000);
     assert!(LARGE_PAGE_2MB_MASK == 0x001F_FFFF);
@@ -141,13 +146,15 @@ const fn heap_intersects_2mb_region(
 }
 
 /// Returns `true` if merging the 2 MiB SLAT region containing `gpa` is blocked by any of the
-/// three attachment inventories (`docs/PORTING.md` §5 #10, #63):
+/// four attachment inventories (`docs/PORTING.md` §5 #10, #63):
 /// 1. Any remaining active hook in `state.list` inside the same 2 MiB region,
 /// 2. Any 4 KiB page of the declared hidden heap range `[state.heap_gpa, state.heap_pages)`
 ///    intersecting the same 2 MiB region (with 64-bit wrapping page arithmetic matching `hide.rs`),
-/// 3. Any tracked arbitrary hidden page in `state.hidden_pages` inside the same 2 MiB region.
+/// 3. Any tracked arbitrary hidden page in `state.hidden_pages` inside the same 2 MiB region,
+/// 4. Any tracked cross-page split-execute grant in `state.split_exec_grants` inside the same
+///    2 MiB region.
 #[inline]
-fn is_2mb_merge_blocked(state: &HookState, gpa: PhysAddr) -> bool {
+pub(in crate::slat) fn is_2mb_merge_blocked(state: &HookState, gpa: PhysAddr) -> bool {
     let region_base = gpa & LARGE_PAGE_2MB_ALIGN_MASK;
 
     for entry in &state.list {
@@ -162,6 +169,12 @@ fn is_2mb_merge_blocked(state: &HookState, gpa: PhysAddr) -> bool {
 
     for &hidden_gpa in state.hidden_pages.as_slice() {
         if (hidden_gpa & LARGE_PAGE_2MB_ALIGN_MASK) == region_base {
+            return true;
+        }
+    }
+
+    for grant in state.split_exec_grants.as_slice() {
+        if (grant.page_gpa & LARGE_PAGE_2MB_ALIGN_MASK) == region_base {
             return true;
         }
     }
@@ -257,11 +270,13 @@ unsafe fn ensure_shadow() -> bool {
 /// Injectable core for [`add`] (`hook.cpp:51-79`, `docs/PORTING.md` §4, §5 #11, #36, #37, #63).
 ///
 /// Invokes `ensure_shadow_fn()` strictly before acquiring `hooks.write()` (preserving Lock Level 1
-/// -> released -> Lock Level 2 ordering). Under `hooks.write()`, resolves both leaf PTEs,
-/// snapshots both entries by value, records `HookInfo` in `state.list` BEFORE mutating either PTE
-/// (returning `false` with both PTEs untouched on slab OOM), commits `PagePerm::RW` on `orig_pte`
-/// and `(shadow_hpa >> PAGE_SHIFT, PagePerm::RWX)` on `shadow_pte` via aligned `AtomicU64`
-/// `Release` stores, drops `hooks.write()`, and finally calls `flush_all()`.
+/// -> released -> Lock Level 2 ordering). Under `hooks.write()`, rejects duplicate hooks on the
+/// same 4 KiB page GPA fail-closed (returning `false` with zero table/list/PTE mutation and no
+/// flush), resolves both leaf PTEs, snapshots both entries by value, records `HookInfo` in
+/// `state.list` BEFORE mutating either PTE (returning `false` with both PTEs untouched on slab
+/// OOM), publishes the updated active-hook count before PTE mutation, commits `PagePerm::RW` on
+/// `orig_pte` and `(shadow_hpa >> PAGE_SHIFT, PagePerm::RWX)` on `shadow_pte` via aligned
+/// `AtomicU64` `Release` stores, drops `hooks.write()`, and finally calls `flush_all()`.
 ///
 /// # Safety
 /// - Caller must not already hold `hooks` or any lock at level `>= 3`, and must not execute in
@@ -273,7 +288,7 @@ unsafe fn ensure_shadow() -> bool {
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 unsafe fn add_with<FEnsure, FHyperv, FShadow, FFindLeaf, FFlush>(
-    hooks: &RwSpinLock<HookState>,
+    hooks: &HooksLock,
     ensure_shadow_fn: FEnsure,
     read_hyperv: FHyperv,
     read_shadow: FShadow,
@@ -293,17 +308,29 @@ where
         return false;
     }
 
+    let page_gpa = gpa & PAGE_ALIGN_MASK;
+
     {
         let mut state = hooks.write();
 
+        // Fail closed when an active hook already exists on the same 4 KiB page so we never
+        // overwrite an active hook's `shadow_hpa` or orphan its original HPA.
+        if state
+            .list
+            .iter()
+            .any(|entry| (entry.gpa & PAGE_ALIGN_MASK) == page_gpa)
+        {
+            return false;
+        }
+
         let hyperv_cr3 = read_hyperv();
-        let orig_pte = find_leaf(hyperv_cr3, gpa);
+        let orig_pte = find_leaf(hyperv_cr3, page_gpa);
         if orig_pte.is_null() {
             return false;
         }
 
         let shadow_cr3 = read_shadow();
-        let shadow_pte = find_leaf(shadow_cr3, gpa);
+        let shadow_pte = find_leaf(shadow_cr3, page_gpa);
         if shadow_pte.is_null() {
             return false;
         }
@@ -322,7 +349,7 @@ where
         if state
             .list
             .push_front(HookInfo {
-                gpa,
+                gpa: page_gpa,
                 original_hpa,
                 shadow_hpa,
             })
@@ -330,6 +357,10 @@ where
         {
             return false;
         }
+
+        // Publish the incremented active hook count BEFORE making `orig_pte` non-executable so
+        // no peer vCPU hitting `orig_pte` can take the zero-hook fast path in `violation::handle`.
+        state.publish_active_hook_count();
 
         arch::slat_set_perm(&mut orig_entry, PagePerm::RW);
         // SAFETY: Caller upholds aligned `AtomicU64` `Release` live-leaf publication preconditions
@@ -349,10 +380,13 @@ where
 
 /// Injectable core for [`remove`] (`hook.cpp:81-118`, `docs/PORTING.md` §4, §5 #10, #11, #62, #63).
 ///
-/// Under `hooks.write()`, removes every entry in `state.list` with exact `entry.gpa == gpa`,
+/// Under `hooks.write()`, removes the active entry matching `page_gpa = gpa & !PAGE_MASK`,
 /// restoring `orig_pte` (`PagePerm::RWX`) and `shadow_pte` (`entry.original_hpa >> PAGE_SHIFT`,
-/// `PagePerm::RWX`) via aligned `AtomicU64` `Release` stores. When at least one entry was removed
-/// and [`is_2mb_merge_blocked`] reports all three inventories clear for `gpa`'s 2 MiB region,
+/// `PagePerm::RW` — non-executable so subsequent 2 MiB merges never make a shadow region
+/// executable) via aligned `AtomicU64` `Release` stores. Cleans up any `page_split` tracking
+/// entries associated with `page_gpa` and revokes `PagePerm::EXECUTE` on tracked split neighbor
+/// pages that are no longer needed by any remaining hook or split grant. When
+/// [`is_2mb_merge_blocked`] reports all four inventories clear for `page_gpa`'s 2 MiB region,
 /// invokes `merge_fn` on `HYPERV` and `SHADOW` (without freeing replaced PT pages, per §5 #62).
 /// Drops `hooks.write()` strictly before invoking `flush_all()` when `found` is `true`.
 ///
@@ -365,7 +399,7 @@ where
 ///   boundaries.
 #[must_use]
 unsafe fn remove_with<FHyperv, FShadow, FFindLeaf, FMerge, FFlush>(
-    hooks: &RwSpinLock<HookState>,
+    hooks: &HooksLock,
     mut read_hyperv: FHyperv,
     mut read_shadow: FShadow,
     mut find_leaf: FFindLeaf,
@@ -377,23 +411,30 @@ where
     FHyperv: FnMut() -> Cr3,
     FShadow: FnMut() -> Cr3,
     FFindLeaf: FnMut(Cr3, PhysAddr) -> *mut SlatPte,
-    FMerge: FnMut(Cr3, PhysAddr),
+    FMerge: FnMut(Cr3, PhysAddr, &HookState),
     FFlush: FnOnce(),
 {
+    let page_gpa = gpa & PAGE_ALIGN_MASK;
     let mut found = false;
 
     {
         let mut state = hooks.write();
 
+        let mut removed_entry: Option<HookInfo> = None;
         state.list.remove_if(|entry| {
-            if entry.gpa != gpa {
-                return false;
+            if removed_entry.is_none() && (entry.gpa & PAGE_ALIGN_MASK) == page_gpa {
+                removed_entry = Some(*entry);
+                true
+            } else {
+                false
             }
+        });
 
+        if let Some(entry) = removed_entry {
             found = true;
 
             let hyperv_cr3 = read_hyperv();
-            let orig_pte = find_leaf(hyperv_cr3, gpa);
+            let orig_pte = find_leaf(hyperv_cr3, page_gpa);
             if !orig_pte.is_null() {
                 // SAFETY: `orig_pte` is non-null, 8-byte-aligned, live, initialized, and
                 // exclusively software-owned with compatible raw read/write provenance
@@ -406,27 +447,71 @@ where
             }
 
             let shadow_cr3 = read_shadow();
-            let shadow_pte = find_leaf(shadow_cr3, gpa);
+            let shadow_pte = find_leaf(shadow_cr3, page_gpa);
             if !shadow_pte.is_null() {
                 // SAFETY: `shadow_pte` is non-null, 8-byte-aligned, live, initialized, and
                 // exclusively software-owned with compatible raw read/write provenance
                 // (`docs/PORTING.md` §5 #11, #36, #37).
                 let mut shadow_entry = unsafe { shadow_pte.read_volatile() };
                 shadow_entry.set_page_frame_number(entry.original_hpa >> PAGE_SHIFT);
-                arch::slat_set_perm(&mut shadow_entry, PagePerm::RWX);
+                // Restore SHADOW to non-executable `PagePerm::RW` BEFORE any 2 MiB merge so
+                // unhooked shadow pages (and merged 2 MiB shadow PDEs) stay NX.
+                arch::slat_set_perm(&mut shadow_entry, PagePerm::RW);
                 // SAFETY: Caller upholds aligned `AtomicU64` `Release` live-leaf publication
                 // preconditions on `shadow_pte` (`docs/PORTING.md` §5 #11, #37).
                 unsafe { store_pte_release(shadow_pte, shadow_entry) };
             }
 
-            true
-        });
+            // Drop any stale split-execute tracking targeting `page_gpa` itself (whose SHADOW PTE
+            // was just restored to `PagePerm::RW`; if another active hook still needs a split into
+            // `page_gpa`, `page_split` will cleanly re-grant and re-record it on demand).
+            let mut idx = state.split_exec_grants.len();
+            while idx > 0 {
+                idx -= 1;
+                if state.split_exec_grants[idx].page_gpa == page_gpa {
+                    let _ = state.split_exec_grants.remove(idx);
+                }
+            }
 
-        if found && !is_2mb_merge_blocked(&state, gpa) {
-            let hyperv_cr3 = read_hyperv();
-            merge_fn(hyperv_cr3, gpa);
-            let shadow_cr3 = read_shadow();
-            merge_fn(shadow_cr3, gpa);
+            // Remove all split-execute grants owned by `page_gpa` and revoke `PagePerm::EXECUTE`
+            // on each neighbor page that is no longer referenced by any remaining split grant and
+            // is not itself an active hook.
+            let mut idx = state.split_exec_grants.len();
+            while idx > 0 {
+                idx -= 1;
+                if state.split_exec_grants[idx].hook_gpa == page_gpa {
+                    let grant = state.split_exec_grants.remove(idx);
+                    let target = grant.page_gpa;
+                    let still_needed = state
+                        .split_exec_grants
+                        .as_slice()
+                        .iter()
+                        .any(|other| other.page_gpa == target)
+                        || state
+                            .list
+                            .iter()
+                            .any(|h| (h.gpa & PAGE_ALIGN_MASK) == target);
+                    if !still_needed {
+                        let split_pte = find_leaf(shadow_cr3, target);
+                        if !split_pte.is_null() {
+                            // SAFETY: `split_pte` is non-null, 8-byte-aligned, live, initialized,
+                            // and exclusively software-owned with compatible raw provenance.
+                            let mut split_entry = unsafe { split_pte.read_volatile() };
+                            let perm = arch::slat_perm(split_entry) & !PagePerm::EXECUTE;
+                            arch::slat_set_perm(&mut split_entry, perm);
+                            // SAFETY: Caller upholds aligned `AtomicU64` `Release` publication.
+                            unsafe { store_pte_release(split_pte, split_entry) };
+                        }
+                    }
+                }
+            }
+
+            if !is_2mb_merge_blocked(&state, page_gpa) {
+                let hyperv_cr3 = read_hyperv();
+                merge_fn(hyperv_cr3, page_gpa, &state);
+                let shadow_cr3 = read_shadow();
+                merge_fn(shadow_cr3, page_gpa, &state);
+            }
         }
     }
 
@@ -504,15 +589,16 @@ pub unsafe fn add(gpa: PhysAddr, shadow_hpa: PhysAddr) -> bool {
     }
 }
 
-/// Removes all SLAT shadow hooks matching exact `gpa`, restores `HYPERV` (`PagePerm::RWX`) and
-/// `SHADOW` (`entry.original_hpa >> PAGE_SHIFT`, `PagePerm::RWX`) leaf PTEs, optionally merges
-/// the enclosing 2 MiB region when unblocked across all three inventories, drops [`HOOKS`], and
-/// broadcasts [`cache::flush_all`] when at least one hook was removed (`hook.cpp:81-118`,
-/// `docs/PORTING.md` §5 #10, #62, #63).
+/// Removes the active SLAT shadow hook on `gpa`'s 4 KiB page, restores `HYPERV` (`PagePerm::RWX`)
+/// and `SHADOW` (`entry.original_hpa >> PAGE_SHIFT`, `PagePerm::RW` — non-executable) leaf PTEs,
+/// cleans up and revokes execute on tracked `page_split` neighbor pages no longer needed by any
+/// remaining hook, optionally merges the enclosing 2 MiB region via `cr3::merge_with_state` when
+/// unblocked across all four inventories, drops [`HOOKS`], and broadcasts [`cache::flush_all`]
+/// (`hook.cpp:81-118`, `docs/PORTING.md` §5 #10, #62, #63).
 ///
 /// Per `docs/PORTING.md` §5 #62's conservative non-reclamation rule, replaced PT pages reported by
-/// `cr3::merge` are intentionally not freed after the unacknowledged asynchronous NMI flush
-/// broadcast.
+/// `cr3::merge_with_state` are intentionally not freed after the unacknowledged asynchronous NMI
+/// flush broadcast.
 ///
 /// # Concurrency & Lock Order (`docs/PORTING.md` §4, §5 #63)
 /// - Must **never** be called from NMI context.
@@ -522,14 +608,14 @@ pub unsafe fn add(gpa: PhysAddr, shadow_hpa: PhysAddr) -> bool {
 /// # Safety
 /// - `slat::cr3::init()` must have completed (happens-before this call), and whenever a matching
 ///   hook exists in `HOOKS`, `slat::cr3::shadow()` must hold the live published shadow SLAT root.
-/// - Caller must uphold every precondition of [`cr3::find_split_leaf`], `cr3::merge`, live
-///   leaf-PTE atomic `Release` publication (`docs/PORTING.md` §5 #10, #11, #36, #37, #62), and
+/// - Caller must uphold every precondition of [`cr3::find_split_leaf`], `cr3::merge_with_state`,
+///   live leaf-PTE atomic `Release` publication (`docs/PORTING.md` §5 #10, #11, #36, #37, #62), and
 ///   [`cache::flush_all`] (Ring -1 VMX root / SVM host context after `vcpu::init`, `arch::init`,
 ///   and `intr::nmi::init` with valid `GS` and APIC state).
 #[must_use]
 pub unsafe fn remove(gpa: PhysAddr) -> bool {
     // SAFETY: Caller upholds all non-NMI, lock-hierarchy, `cr3::init()`/`init_shadow()`
-    // happens-before, `find_split_leaf`/`merge`, live-leaf atomic `Release` publication
+    // happens-before, `find_split_leaf`/`merge_with_state`, live-leaf atomic `Release` publication
     // (§5 #10/#11/#36/#37/#62), and `cache::flush_all` Ring -1 / vCPU / APIC preconditions.
     unsafe {
         remove_with(
@@ -541,12 +627,12 @@ pub unsafe fn remove(gpa: PhysAddr) -> bool {
                 // `cr3::find_split_leaf` live-table, allocator, and §5 #11/#36/#37 preconditions.
                 cr3::find_split_leaf(root, addr)
             },
-            |root, addr| {
+            |root, addr, state| {
                 // SAFETY: `HOOKS.write()` is held exclusively (Lock Level 2); caller upholds all
-                // `cr3::merge` live-table and §5 #10/#11/#36/#62 preconditions. The returned
-                // `MergeOutcome` is intentionally discarded without calling `page::free` per
-                // §5 #62's conservative non-reclamation rule.
-                let _ = cr3::merge(root, addr);
+                // `cr3::merge_with_state` live-table and §5 #10/#11/#36/#62 preconditions. The
+                // returned `MergeOutcome` is intentionally discarded without calling `page::free`
+                // per §5 #62's conservative non-reclamation rule.
+                let _ = cr3::merge_with_state(root, addr, state);
             },
             || {
                 // SAFETY: `HOOKS.write()` has been dropped; caller upholds `cache::flush_all`
@@ -576,15 +662,15 @@ mod tests {
 
     // Independent literal architectural permission masks (`docs/PORTING.md` §5 #36).
     #[cfg(feature = "intel")]
-    const PERM_BITS_MASK: u64 = 0x0000_0000_0000_0007;
+    const PERM_BITS_MASK: u64 = 0x0000_0000_0000_0407; // R | W | X | MBEC UME (bit 10)
     #[cfg(feature = "intel")]
-    const RW_PERM_BITS: u64 = 0x0000_0000_0000_0003; // R=1, W=1, X=0
+    const RW_PERM_BITS: u64 = 0x0000_0000_0000_0003; // R=1, W=1, X=0, UME=0
     #[cfg(feature = "intel")]
-    const RWX_PERM_BITS: u64 = 0x0000_0000_0000_0007; // R=1, W=1, X=1
+    const RWX_PERM_BITS: u64 = 0x0000_0000_0000_0407; // R=1, W=1, X=1, UME=1
     #[cfg(feature = "intel")]
-    const ORIG_DIRTY_ATTRS: u64 = 0xA50A_0000_0000_0778;
+    const ORIG_DIRTY_ATTRS: u64 = 0xA50A_0000_0000_0378;
     #[cfg(feature = "intel")]
-    const SHADOW_DIRTY_ATTRS: u64 = 0x9205_0000_0000_0530;
+    const SHADOW_DIRTY_ATTRS: u64 = 0x9205_0000_0000_0130;
 
     #[cfg(feature = "amd")]
     const PERM_BITS_MASK: u64 = 0x8000_0000_0000_0003;
@@ -633,7 +719,7 @@ mod tests {
         ((pfn & 0x000F_FFFF_FFFF) << PAGE_SHIFT) | attrs | perm_bits
     }
 
-    fn is_hooks_write_locked(hooks: &RwSpinLock<HookState>) -> bool {
+    fn is_hooks_write_locked(hooks: &HooksLock) -> bool {
         // Probe read and write in separate scopes so a temporary guard never masks the peer check
         // (`docs/PORTING.md` §5 #26).
         let can_read = { hooks.try_read().is_some() };
@@ -641,7 +727,7 @@ mod tests {
         !can_read && !can_write
     }
 
-    fn is_hooks_unlocked(hooks: &RwSpinLock<HookState>) -> bool {
+    fn is_hooks_unlocked(hooks: &HooksLock) -> bool {
         let can_read = { hooks.try_read().is_some() };
         let can_write = { hooks.try_write().is_some() };
         can_read && can_write
@@ -656,6 +742,10 @@ mod tests {
         assert_eq!(state.heap_pages, 0);
         assert!(state.hidden_pages.is_empty());
         assert_eq!(state.hidden_pages.capacity(), 0);
+        assert!(state.split_exec_grants.is_empty());
+        assert_eq!(state.split_exec_grants.capacity(), 0);
+        drop(state);
+        assert_eq!(HOOKS.active_hook_count(), 0);
     }
 
     struct HooksResetGuard;
@@ -1013,6 +1103,24 @@ mod tests {
             assert!(is_2mb_merge_blocked(&state, 0x0680_0000));
             assert!(is_2mb_merge_blocked(&state, 0x069F_F000));
             assert!(!is_2mb_merge_blocked(&state, 0x06A0_0000));
+
+            state.hidden_pages.clear();
+
+            // 4. Inventory 4: tracked split-execute grants in `state.split_exec_grants`.
+            let mut grants = SlabVec::with_capacity(4).expect("split_exec_grants alloc");
+            assert!(
+                grants
+                    .try_push(SplitExecGrant {
+                        hook_gpa: 0x07FF_F000, // in 2 MiB region 0x07E0_0000
+                        page_gpa: 0x0800_0000, // in 2 MiB region 0x0800_0000
+                    })
+                    .is_ok()
+            );
+            state.split_exec_grants = grants;
+            assert!(!is_2mb_merge_blocked(&state, 0x07E0_0000));
+            assert!(is_2mb_merge_blocked(&state, 0x0800_0000));
+            assert!(is_2mb_merge_blocked(&state, 0x081F_F000));
+            assert!(!is_2mb_merge_blocked(&state, 0x0820_0000));
         };
         // SAFETY: Serialized single-threaded fixture; local `HookState` drops before teardown.
         unsafe {
@@ -1374,7 +1482,7 @@ mod tests {
                     || panic!("miss must not read hyperv"),
                     || panic!("miss must not read shadow"),
                     |_, _| panic!("miss must not walk tables"),
-                    |_, _| panic!("miss must not merge"),
+                    |_, _, _| panic!("miss must not merge"),
                     || panic!("miss must not flush"),
                     0x0040_0000,
                 )
@@ -1383,8 +1491,8 @@ mod tests {
             assert!(is_hooks_unlocked(&HOOKS));
 
             // Case B: single hook (including valid physical frame 0!) -> add then remove restores
-            // RWX + original_hpa (PFN 0), merges both HV and SH under HOOKS.write(), drops HOOKS
-            // strictly before flush_all.
+            // HYPERV to RWX and SHADOW to RW (non-executable) + original_hpa (PFN 0), merges both
+            // HV and SH under HOOKS.write(), drops HOOKS strictly before flush_all.
             const GPA_ZERO_FRAME: PhysAddr = 0x0020_4000;
             const SHADOW_PFN_A: u64 = 0x0000_0000_0777;
             let orig_a = MockPte::new(make_pte_raw(0, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
@@ -1438,7 +1546,7 @@ mod tests {
                             shadow_a.as_ptr()
                         }
                     },
-                    |root, addr| {
+                    |root, addr, _state| {
                         assert!(
                             is_hooks_write_locked(&HOOKS),
                             "cr3::merge must execute under HOOKS.write()"
@@ -1468,7 +1576,7 @@ mod tests {
             );
             assert_eq!(
                 shadow_a.load_raw(),
-                make_pte_raw(0, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS)
+                make_pte_raw(0, SHADOW_DIRTY_ATTRS, RW_PERM_BITS)
             );
             assert_eq!(
                 merges.borrow().as_slice(),
@@ -1547,7 +1655,7 @@ mod tests {
                             sh_s1.as_ptr()
                         }
                     },
-                    |root, addr| sib_merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| sib_merges.borrow_mut().push((root.raw(), addr)),
                     || {
                         assert!(HOOKS.try_write().is_some());
                         sib_flushes.set(sib_flushes.get() + 1);
@@ -1566,7 +1674,7 @@ mod tests {
             );
             assert_eq!(
                 sh_s1.load_raw(),
-                make_pte_raw(PFN_SIB_1, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS)
+                make_pte_raw(PFN_SIB_1, SHADOW_DIRTY_ATTRS, RW_PERM_BITS)
             );
 
             // Removing the last remaining hook in 0x0040_0000 unblocks the 2 MiB merge.
@@ -1583,7 +1691,7 @@ mod tests {
                             sh_s2.as_ptr()
                         }
                     },
-                    |root, addr| sib_merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| sib_merges.borrow_mut().push((root.raw(), addr)),
                     || {
                         assert!(HOOKS.try_write().is_some());
                         sib_flushes.set(sib_flushes.get() + 1);
@@ -1643,7 +1751,7 @@ mod tests {
                             sh_h1.as_ptr()
                         }
                     },
-                    |root, addr| heap_merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| heap_merges.borrow_mut().push((root.raw(), addr)),
                     || assert!(HOOKS.try_write().is_some()),
                     GPA_IN_HEAP_2M,
                 )
@@ -1686,7 +1794,7 @@ mod tests {
                             sh_h2.as_ptr()
                         }
                     },
-                    |root, addr| heap_merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| heap_merges.borrow_mut().push((root.raw(), addr)),
                     || assert!(HOOKS.try_write().is_some()),
                     GPA_ADJ_HEAP_2M,
                 )
@@ -1748,7 +1856,7 @@ mod tests {
                             sh_p1.as_ptr()
                         }
                     },
-                    |root, addr| hidden_merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| hidden_merges.borrow_mut().push((root.raw(), addr)),
                     || assert!(HOOKS.try_write().is_some()),
                     GPA_IN_HIDDEN_2M,
                 )
@@ -1791,7 +1899,7 @@ mod tests {
                             sh_p2.as_ptr()
                         }
                     },
-                    |root, addr| hidden_merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| hidden_merges.borrow_mut().push((root.raw(), addr)),
                     || assert!(HOOKS.try_write().is_some()),
                     GPA_ADJ_HIDDEN_2M,
                 )
@@ -1811,112 +1919,151 @@ mod tests {
     }
 
     #[test]
-    fn remove_with_handles_duplicate_gpa_entries_and_null_leaf_tolerance() {
+    fn duplicate_gpa_add_fails_closed_and_remove_handles_single_entry_and_null_leaf() {
         let run = || {
             assert_hooks_clean();
             let _reset = HooksResetGuard;
 
             const HV_CR3: Cr3 = Cr3(0x0001_001E);
             const SH_CR3: Cr3 = Cr3(0x0002_001E);
-            const DUP_GPA: PhysAddr = 0x0100_3000;
-            const OTHER_GPA: PhysAddr = 0x0120_3000;
-            const OLD_ORIG_PFN: u64 = 0x0000_0007_1111;
-            const NEW_ORIG_PFN: u64 = 0x0000_0007_2222;
+            const GPA_A: PhysAddr = 0x0100_3000;
+            const GPA_B: PhysAddr = 0x0120_3000;
+            const ORIG_PFN_A: u64 = 0x0000_0007_1111;
+            const SHADOW_PFN_A1: u64 = 0x0000_0008_1111;
+            const SHADOW_PFN_A2: u64 = 0x0000_0008_2222;
+            const ORIG_PFN_B: u64 = 0x0000_0007_3333;
+            const SHADOW_PFN_B: u64 = 0x0000_0008_3333;
 
-            {
-                let mut state = HOOKS.write();
-                // Older entry first, newer entry pushed on top (LIFO).
-                assert_eq!(
-                    state.list.push_front(HookInfo {
-                        gpa: DUP_GPA,
-                        original_hpa: OLD_ORIG_PFN << PAGE_SHIFT,
-                        shadow_hpa: 0x0000_0008_1111_0000,
-                    }),
-                    Ok(())
-                );
-                assert_eq!(
-                    state.list.push_front(HookInfo {
-                        gpa: OTHER_GPA,
-                        original_hpa: 0x0000_0007_3333 << PAGE_SHIFT,
-                        shadow_hpa: 0x0000_0008_3333_0000,
-                    }),
-                    Ok(())
-                );
-                assert_eq!(
-                    state.list.push_front(HookInfo {
-                        gpa: DUP_GPA,
-                        original_hpa: NEW_ORIG_PFN << PAGE_SHIFT,
-                        shadow_hpa: 0x0000_0008_2222_0000,
-                    }),
-                    Ok(())
-                );
+            let orig_a = MockPte::new(make_pte_raw(ORIG_PFN_A, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
+            let sh_a = MockPte::new(make_pte_raw(ORIG_PFN_A, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+            let orig_b = MockPte::new(make_pte_raw(ORIG_PFN_B, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
+            let sh_b = MockPte::new(make_pte_raw(ORIG_PFN_B, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+
+            // 1. First install on GPA_A succeeds.
+            assert!(unsafe {
+                add_with(
+                    &HOOKS,
+                    || true,
+                    || HV_CR3,
+                    || SH_CR3,
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            orig_a.as_ptr()
+                        } else {
+                            sh_a.as_ptr()
+                        }
+                    },
+                    || {},
+                    GPA_A,
+                    SHADOW_PFN_A1 << PAGE_SHIFT,
+                )
+            });
+            let orig_a_hooked = orig_a.load_raw();
+            let sh_a_hooked = sh_a.load_raw();
+            assert_eq!(
+                orig_a_hooked,
+                make_pte_raw(ORIG_PFN_A, ORIG_DIRTY_ATTRS, RW_PERM_BITS)
+            );
+            assert_eq!(
+                sh_a_hooked,
+                make_pte_raw(SHADOW_PFN_A1, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS)
+            );
+            assert_eq!(HOOKS.active_hook_count(), 1);
+
+            // 2. Duplicate install on exact GPA_A AND unaligned offset on same 4 KiB page MUST fail
+            //    closed with zero table walk, zero list mutation, zero PTE mutation, and zero flush.
+            for dup_gpa in [GPA_A, GPA_A | 0x001, GPA_A | 0xABC, GPA_A | 0xFFF] {
+                let dup_ok = unsafe {
+                    add_with(
+                        &HOOKS,
+                        || true,
+                        || panic!("duplicate GPA add must not read hyperv"),
+                        || panic!("duplicate GPA add must not read shadow"),
+                        |_, _| panic!("duplicate GPA add must not walk/split tables"),
+                        || panic!("duplicate GPA add must not flush"),
+                        dup_gpa,
+                        SHADOW_PFN_A2 << PAGE_SHIFT,
+                    )
+                };
+                assert!(!dup_ok, "duplicate add on {dup_gpa:#x} must fail closed");
+                assert_eq!(orig_a.load_raw(), orig_a_hooked);
+                assert_eq!(sh_a.load_raw(), sh_a_hooked);
+                assert_eq!(HOOKS.read().list.len(), 1);
+                assert_eq!(HOOKS.active_hook_count(), 1);
+                assert!(is_hooks_unlocked(&HOOKS));
             }
 
-            let orig_pte = MockPte::new(make_pte_raw(OLD_ORIG_PFN, ORIG_DIRTY_ATTRS, RW_PERM_BITS));
-            let sh_pte = MockPte::new(make_pte_raw(0x8_2222, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS));
-            let observed_shadow_pfns = RefCell::new(Vec::new());
+            // 3. Install on distinct 4 KiB page GPA_B succeeds alongside GPA_A.
+            assert!(unsafe {
+                add_with(
+                    &HOOKS,
+                    || true,
+                    || HV_CR3,
+                    || SH_CR3,
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            orig_b.as_ptr()
+                        } else {
+                            sh_b.as_ptr()
+                        }
+                    },
+                    || {},
+                    GPA_B,
+                    SHADOW_PFN_B << PAGE_SHIFT,
+                )
+            });
+            assert_eq!(HOOKS.read().list.len(), 2);
+            assert_eq!(HOOKS.active_hook_count(), 2);
+
+            // 4. Removing GPA_A (even via an unaligned offset on page GPA_A) removes ONLY GPA_A,
+            //    restoring HYPERV to RWX and SHADOW to RW (NX), leaving GPA_B untouched.
             let merges = RefCell::new(Vec::new());
             let flushes = Cell::new(0usize);
-
-            // SAFETY: Both `MockPte` cells are live, aligned, initialized, and exclusively owned.
-            let removed = unsafe {
+            assert!(unsafe {
                 remove_with(
                     &HOOKS,
                     || HV_CR3,
                     || SH_CR3,
                     |root, addr| {
-                        assert_eq!(addr, DUP_GPA);
+                        assert_eq!(addr, GPA_A);
                         if root.raw() == HV_CR3.raw() {
-                            orig_pte.as_ptr()
+                            orig_a.as_ptr()
                         } else {
-                            // Capture previous shadow PFN before this entry overwrites it.
-                            observed_shadow_pfns.borrow_mut().push(
-                                (sh_pte.load_raw() & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT,
-                            );
-                            sh_pte.as_ptr()
+                            sh_a.as_ptr()
                         }
                     },
-                    |root, addr| merges.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| merges.borrow_mut().push((root.raw(), addr)),
                     || {
                         assert!(HOOKS.try_write().is_some());
                         flushes.set(flushes.get() + 1);
                     },
-                    DUP_GPA,
+                    GPA_A | 0x456,
                 )
-            };
-            assert!(removed);
-            // LIFO order visits newer entry (`NEW_ORIG_PFN`) first, then older (`OLD_ORIG_PFN`)
-            // last, so `sh_pte` ends with the earliest `OLD_ORIG_PFN`.
+            });
             assert_eq!(
-                observed_shadow_pfns.borrow().as_slice(),
-                &[0x8_2222, NEW_ORIG_PFN]
+                orig_a.load_raw(),
+                make_pte_raw(ORIG_PFN_A, ORIG_DIRTY_ATTRS, RWX_PERM_BITS)
             );
             assert_eq!(
-                orig_pte.load_raw(),
-                make_pte_raw(OLD_ORIG_PFN, ORIG_DIRTY_ATTRS, RWX_PERM_BITS)
-            );
-            assert_eq!(
-                sh_pte.load_raw(),
-                make_pte_raw(OLD_ORIG_PFN, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS)
+                sh_a.load_raw(),
+                make_pte_raw(ORIG_PFN_A, SHADOW_DIRTY_ATTRS, RW_PERM_BITS)
             );
             assert_eq!(
                 merges.borrow().as_slice(),
-                &[(HV_CR3.raw(), DUP_GPA), (SH_CR3.raw(), DUP_GPA)]
+                &[(HV_CR3.raw(), GPA_A), (SH_CR3.raw(), GPA_A)]
             );
             assert_eq!(flushes.get(), 1);
+            assert_eq!(HOOKS.active_hook_count(), 1);
             {
                 let state = HOOKS.read();
                 let remaining: Vec<PhysAddr> = state.list.iter().map(|e| e.gpa).collect();
-                assert_eq!(remaining, [OTHER_GPA]);
+                assert_eq!(remaining, [GPA_B]);
             }
 
-            // Null-leaf tolerance: when `find_leaf(HV_CR3)` returns null, `remove_with` still
-            // removes the matching entry, restores `SH_CR3`, merges, and flushes after unlock.
-            let sh_other = MockPte::new(make_pte_raw(0x8_3333, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+            // 5. Null-leaf tolerance on GPA_B: when `find_leaf(HV_CR3)` returns null, `remove_with`
+            //    still removes GPA_B, restores SHADOW to RW (NX), merges, and flushes after unlock.
             let merges_null = RefCell::new(Vec::new());
             let flushes_null = Cell::new(0usize);
-            // SAFETY: `sh_other` is live, aligned, initialized, and exclusively owned; `HV_CR3`
-            // returns null and is not dereferenced.
             let removed_other = unsafe {
                 remove_with(
                     &HOOKS,
@@ -1926,33 +2073,299 @@ mod tests {
                         if root.raw() == HV_CR3.raw() {
                             ptr::null_mut()
                         } else {
-                            sh_other.as_ptr()
+                            sh_b.as_ptr()
                         }
                     },
-                    |root, addr| merges_null.borrow_mut().push((root.raw(), addr)),
+                    |root, addr, _| merges_null.borrow_mut().push((root.raw(), addr)),
                     || {
                         assert!(HOOKS.try_write().is_some());
                         flushes_null.set(flushes_null.get() + 1);
                     },
-                    OTHER_GPA,
+                    GPA_B,
                 )
             };
             assert!(removed_other);
             assert_eq!(
-                sh_other.load_raw(),
-                make_pte_raw(0x7_3333, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS)
+                sh_b.load_raw(),
+                make_pte_raw(ORIG_PFN_B, SHADOW_DIRTY_ATTRS, RW_PERM_BITS)
             );
             assert_eq!(
                 merges_null.borrow().as_slice(),
-                &[(HV_CR3.raw(), OTHER_GPA), (SH_CR3.raw(), OTHER_GPA)]
+                &[(HV_CR3.raw(), GPA_B), (SH_CR3.raw(), GPA_B)]
             );
             assert_eq!(flushes_null.get(), 1);
             assert!(HOOKS.read().list.is_empty());
+            assert_eq!(HOOKS.active_hook_count(), 0);
             assert!(is_hooks_unlocked(&HOOKS));
         };
         // SAFETY: Serialized single-threaded fixture; all state resets before teardown.
         unsafe {
             with_heap(run);
+        }
+    }
+
+    #[test]
+    fn shadow_nx_after_remove_4kb_and_merged_2mb_and_split_grant_merge_blocking_and_revocation() {
+        use crate::arch::defs::PAGING_ENTRY_COUNT;
+        use crate::mem::map::test_override;
+        use crate::mem::{map_phys, pfn_for_map};
+
+        const BIT_LARGE_PAGE: u64 = 1u64 << 7;
+        #[cfg(feature = "intel")]
+        const NONLEAF_FLAGS: u64 = 0x0000_0000_0000_0407; // R|W|X|UME
+        #[cfg(feature = "amd")]
+        const NONLEAF_FLAGS: u64 = 0x0000_0000_0000_0007; // P|W|U
+
+        #[cfg(feature = "intel")]
+        const LARGE_2M_RWX_ATTRS: u64 = 0x0000_0000_0000_0437 | BIT_LARGE_PAGE; // R|W|X|MT=6|UME|large
+        #[cfg(feature = "intel")]
+        const LARGE_2M_RW_ATTRS: u64 = 0x0000_0000_0000_0033 | BIT_LARGE_PAGE; // R|W|MT=6|large (X=0, UME=0)
+
+        #[cfg(feature = "amd")]
+        const LARGE_2M_RWX_ATTRS: u64 = 0x0000_0000_0000_0007 | BIT_LARGE_PAGE; // P|W|U|large (XD=0)
+        #[cfg(feature = "amd")]
+        const LARGE_2M_RW_ATTRS: u64 = 0x8000_0000_0000_0007 | BIT_LARGE_PAGE; // P|W|U|large|XD=1
+
+        let make_table = |frame: usize| ((frame as u64) << PAGE_SHIFT) | NONLEAF_FLAGS;
+        let read_word = |frame: usize, idx: usize| -> u64 {
+            assert!(frame < HVA_HEAP_PAGE_COUNT && idx < PAGING_ENTRY_COUNT);
+            // SAFETY: In-bounds 8-byte-aligned word inside the active synthetic arena.
+            unsafe { map_phys::<u64>(frame * PAGE_SIZE).add(idx).read_volatile() }
+        };
+        let write_word = |frame: usize, idx: usize, val: u64| {
+            assert!(frame < HVA_HEAP_PAGE_COUNT && idx < PAGING_ENTRY_COUNT);
+            // SAFETY: In-bounds 8-byte-aligned word inside the active synthetic arena.
+            unsafe {
+                map_phys::<u64>(frame * PAGE_SIZE)
+                    .add(idx)
+                    .write_volatile(val);
+            }
+        };
+
+        let usable_pages = 32usize;
+        let reserved = HVA_HEAP_PAGE_COUNT - usable_pages;
+
+        let run = || {
+            assert_hooks_clean();
+            let _reset = HooksResetGuard;
+
+            let probe = page::alloc(1).expect("probe allocation");
+            assert_eq!(page::index_of(probe.as_ptr()), Some(reserved));
+            // SAFETY: `probe` resides at frame `reserved` in the contiguous 32 MiB arena.
+            let arena_base = unsafe { probe.as_ptr().sub(reserved * PAGE_SIZE) };
+            // SAFETY: `probe` is exclusively owned with no aliases.
+            unsafe { page::free(probe.as_ptr(), 1) };
+
+            // SAFETY: `arena_base` covers 32 MiB for the closure; serialized single-threaded test.
+            unsafe {
+                test_override::with_identity_map(arena_base, || {
+                    assert_eq!(pfn_for_map(arena_base), 0);
+
+                    // Build real synthetic `HYPERV` (2 MiB RWX) and `SHADOW` (2 MiB RW NX) trees
+                    // covering two adjacent 2 MiB regions: PDE 0 (`0x0000_0000..0x0020_0000`) and
+                    // PDE 1 (`0x0020_0000..0x0040_0000`).
+                    let hv_pml4 = 1usize;
+                    let hv_pdpt = 2usize;
+                    let hv_pd = 3usize;
+                    let sh_pml4 = 4usize;
+                    let sh_pdpt = 5usize;
+                    let sh_pd = 6usize;
+
+                    for f in 1..=6 {
+                        map_phys::<u8>(f * PAGE_SIZE).write_bytes(0, PAGE_SIZE);
+                    }
+                    write_word(hv_pml4, 0, make_table(hv_pdpt));
+                    write_word(hv_pdpt, 0, make_table(hv_pd));
+                    write_word(hv_pd, 0, (0x10u64 << LARGE_PAGE_SHIFT) | LARGE_2M_RWX_ATTRS);
+                    write_word(hv_pd, 1, (0x11u64 << LARGE_PAGE_SHIFT) | LARGE_2M_RWX_ATTRS);
+
+                    write_word(sh_pml4, 0, make_table(sh_pdpt));
+                    write_word(sh_pdpt, 0, make_table(sh_pd));
+                    write_word(sh_pd, 0, (0x10u64 << LARGE_PAGE_SHIFT) | LARGE_2M_RW_ATTRS);
+                    write_word(sh_pd, 1, (0x11u64 << LARGE_PAGE_SHIFT) | LARGE_2M_RW_ATTRS);
+
+                    let hv_cr3 = Cr3((hv_pml4 as u64) << PAGE_SHIFT);
+                    let sh_cr3 = Cr3((sh_pml4 as u64) << PAGE_SHIFT);
+
+                    let add_real = |gpa: PhysAddr, shadow_hpa: PhysAddr| -> bool {
+                        add_with(
+                            &HOOKS,
+                            || true,
+                            || hv_cr3,
+                            || sh_cr3,
+                            |root, addr| cr3::find_split_leaf(root, addr),
+                            || {},
+                            gpa,
+                            shadow_hpa,
+                        )
+                    };
+                    let remove_real = |gpa: PhysAddr| -> bool {
+                        remove_with(
+                            &HOOKS,
+                            || hv_cr3,
+                            || sh_cr3,
+                            |root, addr| cr3::find_split_leaf(root, addr),
+                            |root, addr, state| {
+                                let _ = cr3::merge_with_state(root, addr, state);
+                            },
+                            || {},
+                            gpa,
+                        )
+                    };
+
+                    // Part 1: Shadow NX after remove (4 KiB while sibling hook blocks merge, then
+                    // merged 2 MiB NX after removing the last hook in region 0).
+                    let gpa_r0_a = 0x0000_3000u64; // PDE 0, PTE 3
+                    let gpa_r0_b = 0x0000_5000u64; // PDE 0, PTE 5
+                    assert!(add_real(gpa_r0_a, 0x0500_0000));
+                    assert!(add_real(gpa_r0_b, 0x0500_1000));
+
+                    // Remove `gpa_r0_a` while `gpa_r0_b` remains active -> PDE 0 stays 4 KiB PT,
+                    // and `SHADOW` PTE 3 MUST be NX (`PagePerm::RW`, original PFN).
+                    assert!(remove_real(gpa_r0_a));
+                    let sh_pde0_mid = read_word(sh_pd, 0);
+                    assert_eq!(sh_pde0_mid & BIT_LARGE_PAGE, 0, "sibling hook must keep 4 KiB PT");
+                    let sh_pt0_frame = ((sh_pde0_mid & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
+                    let sh_pte3 = SlatPte::from_raw(read_word(sh_pt0_frame, 3));
+                    assert_eq!(arch::slat_perm(sh_pte3), PagePerm::RW);
+                    assert_eq!(sh_pte3.page_frame_number(), (0x10u64 << 9) + 3);
+                    #[cfg(feature = "intel")]
+                    assert_eq!(sh_pte3.raw() & ((1u64 << 2) | (1u64 << 10)), 0);
+                    #[cfg(feature = "amd")]
+                    assert_ne!(sh_pte3.raw() & (1u64 << 63), 0);
+
+                    // Remove last hook `gpa_r0_b` -> BOTH `HYPERV` and `SHADOW` PDE 0 merge back
+                    // into 2 MiB large PDEs; `HYPERV` is RWX and `SHADOW` MUST be NX (RW)!
+                    assert!(remove_real(gpa_r0_b));
+                    let hv_pde0_after = read_word(hv_pd, 0);
+                    let sh_pde0_after = read_word(sh_pd, 0);
+                    assert_ne!(hv_pde0_after & BIT_LARGE_PAGE, 0);
+                    assert_ne!(sh_pde0_after & BIT_LARGE_PAGE, 0);
+                    assert_eq!(
+                        arch::slat_perm(crate::arch::SlatPde2Mb::from_raw(hv_pde0_after)),
+                        PagePerm::RWX
+                    );
+                    assert_eq!(
+                        arch::slat_perm(crate::arch::SlatPde2Mb::from_raw(sh_pde0_after)),
+                        PagePerm::RW
+                    );
+                    #[cfg(feature = "intel")]
+                    assert_eq!(sh_pde0_after & ((1u64 << 2) | (1u64 << 10)), 0);
+                    #[cfg(feature = "amd")]
+                    assert_ne!(sh_pde0_after & (1u64 << 63), 0);
+
+                    // Part 2: Split-execute grant blocks 2 MiB merge across regions AND revokes
+                    // execute on hook remove while preserving shared grants and active hooks.
+                    let hook_r0_last = 0x001F_F000u64; // PDE 0, PTE 511
+                    let split_r1_first = 0x0020_0000u64; // PDE 1, PTE 0 (granted for hook_r0_last)
+                    let split_r0_only = 0x001F_E000u64; // PDE 0, PTE 510 (granted only for hook_r0_last)
+                    let hook_r1_other = 0x0020_4000u64; // PDE 1, PTE 4
+                    let hook_r1_sharer = 0x0020_1000u64; // PDE 1, PTE 1 (also shares split_r1_first)
+                    let hook_r0_active = 0x001F_D000u64; // PDE 0, PTE 509 (active hook)
+
+                    assert!(add_real(hook_r0_last, 0x0600_0000));
+                    assert!(add_real(hook_r1_other, 0x0600_1000));
+                    assert!(add_real(hook_r0_active, 0x0600_2000));
+
+                    // Simulate `page_split` granting execute on `split_r1_first`, `split_r0_only`,
+                    // and an entry referencing `hook_r0_active` (for `hook_r0_last`).
+                    {
+                        let mut state = HOOKS.write();
+                        let mut grants = SlabVec::with_capacity(8).expect("grants alloc");
+                        for &target in &[split_r1_first, split_r0_only, hook_r0_active] {
+                            let pte = cr3::find_split_leaf(sh_cr3, target);
+                            assert!(!pte.is_null());
+                            let mut entry = pte.read_volatile();
+                            let perm = arch::slat_perm(entry) | PagePerm::EXECUTE;
+                            arch::slat_set_perm(&mut entry, perm);
+                            store_pte_release(pte, entry);
+                            assert!(
+                                grants
+                                    .try_push(SplitExecGrant {
+                                        hook_gpa: hook_r0_last,
+                                        page_gpa: target,
+                                    })
+                                    .is_ok()
+                            );
+                        }
+                        state.split_exec_grants = grants;
+                    }
+
+                    // Removing `hook_r1_other` leaves ZERO hooks in PDE 1, yet `split_r1_first`
+                    // (owned by `hook_r0_last` in PDE 0) MUST block merging PDE 1!
+                    assert!(remove_real(hook_r1_other));
+                    assert_eq!(
+                        read_word(hv_pd, 1) & BIT_LARGE_PAGE,
+                        0,
+                        "split-execute grant in PDE 1 must block HYPERV 2 MiB merge"
+                    );
+                    assert_eq!(
+                        read_word(sh_pd, 1) & BIT_LARGE_PAGE,
+                        0,
+                        "split-execute grant in PDE 1 must block SHADOW 2 MiB merge"
+                    );
+                    assert!(!cr3::merge(hv_cr3, hook_r1_other).ok);
+                    assert!(!cr3::merge(sh_cr3, hook_r1_other).ok);
+
+                    // Add `hook_r1_sharer` and attach a second grant `(hook_r1_sharer -> split_r1_first)`.
+                    assert!(add_real(hook_r1_sharer, 0x0600_3000));
+                    {
+                        let mut state = HOOKS.write();
+                        assert!(
+                            state
+                                .split_exec_grants
+                                .try_push(SplitExecGrant {
+                                    hook_gpa: hook_r1_sharer,
+                                    page_gpa: split_r1_first,
+                                })
+                                .is_ok()
+                        );
+                    }
+
+                    // Remove `hook_r0_last`:
+                    // - `split_r0_only` (only owned by `hook_r0_last`) MUST be revoked to NX (`RW`).
+                    // - `hook_r0_active` (still an active hook) MUST remain `RWX`.
+                    // - `split_r1_first` (still needed by `hook_r1_sharer`) MUST remain `RWX`.
+                    assert!(remove_real(hook_r0_last));
+                    let pte_r0_only = cr3::find_split_leaf(sh_cr3, split_r0_only).read_volatile();
+                    assert_eq!(arch::slat_perm(pte_r0_only), PagePerm::RW);
+                    let pte_r0_active =
+                        cr3::find_split_leaf(sh_cr3, hook_r0_active).read_volatile();
+                    assert_eq!(arch::slat_perm(pte_r0_active), PagePerm::RWX);
+                    let pte_r1_shared =
+                        cr3::find_split_leaf(sh_cr3, split_r1_first).read_volatile();
+                    assert_eq!(arch::slat_perm(pte_r1_shared), PagePerm::RWX);
+
+                    // Now remove `hook_r1_sharer`: `split_r1_first` is no longer needed, so it is
+                    // revoked to NX BEFORE merge, allowing PDE 1 to merge cleanly into a 2 MiB NX
+                    // PDE in `SHADOW` and 2 MiB RWX PDE in `HYPERV`!
+                    assert!(remove_real(hook_r1_sharer));
+                    assert!(HOOKS.read().split_exec_grants.is_empty());
+                    assert_ne!(read_word(hv_pd, 1) & BIT_LARGE_PAGE, 0);
+                    assert_ne!(read_word(sh_pd, 1) & BIT_LARGE_PAGE, 0);
+                    assert_eq!(
+                        arch::slat_perm(crate::arch::SlatPde2Mb::from_raw(read_word(hv_pd, 1))),
+                        PagePerm::RWX
+                    );
+                    assert_eq!(
+                        arch::slat_perm(crate::arch::SlatPde2Mb::from_raw(read_word(sh_pd, 1))),
+                        PagePerm::RW
+                    );
+
+                    // Remove final remaining hook `hook_r0_active`: PDE 0 also merges to 2 MiB NX.
+                    assert!(remove_real(hook_r0_active));
+                    assert_ne!(read_word(sh_pd, 0) & BIT_LARGE_PAGE, 0);
+                    assert_eq!(
+                        arch::slat_perm(crate::arch::SlatPde2Mb::from_raw(read_word(sh_pd, 0))),
+                        PagePerm::RW
+                    );
+                });
+            }
+        };
+
+        // SAFETY: Serialized single-threaded fixture; all allocations/state reset before teardown.
+        unsafe {
+            with_reserved(reserved, run);
         }
     }
 }

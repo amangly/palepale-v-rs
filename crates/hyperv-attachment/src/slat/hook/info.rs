@@ -21,13 +21,18 @@
 use crate::{
     arch::defs::PhysAddr,
     mem::alloc::slab,
-    sync::{RwSpinLock, SlabVec},
+    sync::{
+        RwSpinLock, SlabVec,
+        rw_spin_lock::{ReadGuard, WriteGuard},
+    },
 };
 use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem::{align_of, offset_of, size_of},
+    ops::{Deref, DerefMut},
     ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// Single SLAT shadow-hook record mapping a guest physical address to its original and shadow HPAs.
@@ -41,6 +46,17 @@ pub(in crate::slat) struct HookInfo {
     pub(in crate::slat) shadow_hpa: PhysAddr,
 }
 
+/// Tracked cross-page split-instruction execute grant in `slat::cr3::SHADOW`.
+///
+/// Associates the 4 KiB-aligned neighbor `page_gpa` that received `PagePerm::EXECUTE` with the
+/// 4 KiB-aligned `hook_gpa` whose cross-page instruction required it, enabling 2 MiB merge
+/// blocking and execute revocation when `hook_gpa` is removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::slat) struct SplitExecGrant {
+    pub(in crate::slat) hook_gpa: PhysAddr,
+    pub(in crate::slat) page_gpa: PhysAddr,
+}
+
 #[repr(C)]
 struct Node {
     next: Option<NonNull<Node>>,
@@ -50,6 +66,8 @@ struct Node {
 const _: () = {
     assert!(size_of::<HookInfo>() == 24);
     assert!(align_of::<HookInfo>() == 8);
+    assert!(size_of::<SplitExecGrant>() == 16);
+    assert!(align_of::<SplitExecGrant>() == 8);
     assert!(size_of::<Node>() == 32);
     assert!(align_of::<Node>() == 8);
     assert!(offset_of!(Node, next) == 0);
@@ -75,6 +93,9 @@ const _: () = {
     let state_hidden_len = empty_state.hidden_pages.len();
     let state_hidden_cap = empty_state.hidden_pages.capacity();
     let state_hidden_empty = empty_state.hidden_pages.is_empty();
+    let state_split_len = empty_state.split_exec_grants.len();
+    let state_split_cap = empty_state.split_exec_grants.capacity();
+    let state_split_empty = empty_state.split_exec_grants.is_empty();
     core::mem::forget(empty_state);
     assert!(state_list_len == 0);
     assert!(state_list_empty);
@@ -84,6 +105,9 @@ const _: () = {
     assert!(state_hidden_len == 0);
     assert!(state_hidden_cap == 0);
     assert!(state_hidden_empty);
+    assert!(state_split_len == 0);
+    assert!(state_split_cap == 0);
+    assert!(state_split_empty);
 };
 
 /// Const-empty, slab-owned singly-linked list specialized for [`HookInfo`] entries.
@@ -306,16 +330,18 @@ impl<'a> IntoIterator for &'a HookList {
     }
 }
 
-/// Global SLAT hook and hidden-page metadata protected by [`HOOKS`].
+/// Global SLAT hook, hidden-page, and split-execute-grant metadata protected by [`HOOKS`].
 ///
 /// Consolidates `slat::hook::list` (`info.hpp`), `zero_page_hpa` / `heap_gpa` / `heap_pages`
-/// (`hide.cpp`), and `hidden_pages` (`PORTING.md` §5 #10) under one `RwSpinLock` (Lock Level 2).
+/// (`hide.cpp`), `hidden_pages` (`PORTING.md` §5 #10), and `split_exec_grants` under one
+/// `RwSpinLock` (Lock Level 2).
 pub(in crate::slat) struct HookState {
     pub(in crate::slat) list: HookList,
     pub(in crate::slat) zero_page_hpa: PhysAddr,
     pub(in crate::slat) heap_gpa: PhysAddr,
     pub(in crate::slat) heap_pages: usize,
     pub(in crate::slat) hidden_pages: SlabVec<u64>,
+    pub(in crate::slat) split_exec_grants: SlabVec<SplitExecGrant>,
 }
 
 impl Default for HookState {
@@ -334,7 +360,106 @@ impl HookState {
             heap_gpa: 0,
             heap_pages: 0,
             hidden_pages: SlabVec::new(),
+            split_exec_grants: SlabVec::new(),
         }
+    }
+}
+
+/// Exclusive write guard for [`HooksLock`] that synchronizes the lock-free `active_hooks` counter
+/// with `HookState.list.len()` before releasing the underlying [`RwSpinLock`].
+#[must_use = "dropping the guard releases exclusive ownership"]
+pub(in crate::slat) struct HooksWriteGuard<'a> {
+    guard: WriteGuard<'a, HookState>,
+    active_hooks: &'a AtomicUsize,
+}
+
+impl HooksWriteGuard<'_> {
+    /// Publishes `self.list.len()` to the lock-free `active_hooks` counter with `Ordering::Release`
+    /// while the write lock remains held (used by `hook::add` strictly before mutating `HYPERV`
+    /// PTEs so peer vCPUs never fast-path miss a newly installed hook).
+    #[inline]
+    pub(in crate::slat) fn publish_active_hook_count(&self) {
+        self.active_hooks
+            .store(self.guard.list.len(), Ordering::Release);
+    }
+}
+
+impl Deref for HooksWriteGuard<'_> {
+    type Target = HookState;
+
+    #[inline]
+    fn deref(&self) -> &HookState {
+        &self.guard
+    }
+}
+
+impl DerefMut for HooksWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut HookState {
+        &mut self.guard
+    }
+}
+
+impl Drop for HooksWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Store the current hook count strictly before `self.guard` drops and releases the
+        // `RwSpinLock`, guaranteeing serialized writer updates and Release/Acquire visibility.
+        self.active_hooks
+            .store(self.guard.list.len(), Ordering::Release);
+    }
+}
+
+/// Lock-protected SLAT hook state (**Lock Level 2**) paired with a synchronized lock-free
+/// active-hook count fast path (`active_hook_count`).
+pub(in crate::slat) struct HooksLock {
+    inner: RwSpinLock<HookState>,
+    active_hooks: AtomicUsize,
+}
+
+impl HooksLock {
+    /// Creates a `const`-initialized empty [`HooksLock`] (zero `.CRT$XCU`).
+    #[must_use]
+    pub(in crate::slat) const fn new() -> Self {
+        Self {
+            inner: RwSpinLock::new(HookState::new()),
+            active_hooks: AtomicUsize::new(0),
+        }
+    }
+
+    /// Lock-free `Ordering::Acquire` snapshot of the active hook count (`HookState.list.len()`).
+    #[must_use]
+    #[inline]
+    pub(in crate::slat) fn active_hook_count(&self) -> usize {
+        self.active_hooks.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(in crate::slat) fn read(&self) -> ReadGuard<'_, HookState> {
+        self.inner.read()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::slat) fn try_read(&self) -> Option<ReadGuard<'_, HookState>> {
+        self.inner.try_read()
+    }
+
+    #[inline]
+    pub(in crate::slat) fn write(&self) -> HooksWriteGuard<'_> {
+        HooksWriteGuard {
+            guard: self.inner.write(),
+            active_hooks: &self.active_hooks,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::slat) fn try_write(&self) -> Option<HooksWriteGuard<'_>> {
+        self.inner.try_write().map(|guard| HooksWriteGuard {
+            guard,
+            active_hooks: &self.active_hooks,
+        })
     }
 }
 
@@ -342,7 +467,7 @@ impl HookState {
 ///
 /// Lock order: `SHADOW_MTX` (1) -> `HOOKS` (2) -> `slab::BUCKETS[i]` (4) -> `page::PAGE_MTX` (5).
 /// Never upgrade a read guard to a write guard in place.
-pub(in crate::slat) static HOOKS: RwSpinLock<HookState> = RwSpinLock::new(HookState::new());
+pub(in crate::slat) static HOOKS: HooksLock = HooksLock::new();
 
 #[cfg(test)]
 mod tests {
@@ -443,6 +568,10 @@ mod tests {
         assert_eq!(state.heap_pages, 0);
         assert!(state.hidden_pages.is_empty());
         assert_eq!(state.hidden_pages.capacity(), 0);
+        assert!(state.split_exec_grants.is_empty());
+        assert_eq!(state.split_exec_grants.capacity(), 0);
+        drop(state);
+        assert_eq!(HOOKS.active_hook_count(), 0);
     }
 
     struct HooksResetGuard;
@@ -639,6 +768,8 @@ mod tests {
                 assert_eq!(state.heap_pages, 0);
                 assert!(state.hidden_pages.is_empty());
                 assert_eq!(state.hidden_pages.capacity(), 0);
+                assert!(state.split_exec_grants.is_empty());
+                assert_eq!(state.split_exec_grants.capacity(), 0);
                 drop(state);
             }
 
@@ -1347,6 +1478,8 @@ mod tests {
 
         assert_send::<HookInfo>();
         assert_sync::<HookInfo>();
+        assert_send::<SplitExecGrant>();
+        assert_sync::<SplitExecGrant>();
         assert_send::<HookList>();
         assert_sync::<HookList>();
         assert_send::<HookState>();
@@ -1356,6 +1489,8 @@ mod tests {
         assert_sync::<HookListIter<'static>>();
         assert_send::<RwSpinLock<HookState>>();
         assert_sync::<RwSpinLock<HookState>>();
+        assert_send::<HooksLock>();
+        assert_sync::<HooksLock>();
 
         const READERS: usize = 3;
         const TOTAL_PARTICIPANTS: usize = READERS + 1;

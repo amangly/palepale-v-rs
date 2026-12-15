@@ -6,7 +6,7 @@
 - **Miri (Tier 3):** `nightly` toolchain with the `miri` component.
 - **LLVM (only required for `secure-chain/` `uacpi-sys`):** `clang.exe`, `llvm-ar.exe`, and `libclang.dll` (e.g. `C:\Program Files\LLVM\bin` in `PATH` and `LIBCLANG_PATH`). Root `palepale-v-rs` crates require **zero** C/LLVM/EDK2/NASM tooling.
 - **Low-IL workspace / `dist\` handling:** If the checkout carries an inherited NTFS `Mandatory Label\Low Mandatory Level:(OI)(CI)` ACE, building inside the workspace caps output binaries to Low integrity (breaking `cl.exe`/`clang.exe` or runtime `bcdedit`/`mountvol`/TPM calls). Build from a normal elevated PowerShell with an external `CARGO_TARGET_DIR`, `TMP`, and `TEMP` (see `scripts/build-all-high.ps1` and `scripts/build-securechain-high.ps1`), or strip a single EXE's label with `icacls <exe> /setintegritylevel High`. `loader-gui.exe` also self-elevates by staging a SHA-256-verified copy into `%LOCALAPPDATA%\hyper-v-rs-loader\`.
-- **Minimal Windows CRT note:** Release host EXEs dynamically link `vcruntime140.dll`; targets lacking the release VC++ runtime (e.g. Windows 11 IoT COMPACT) need app-local `vcruntime140.dll` unless built with `+crt-static`.
+- **Minimal Windows CRT note:** `palepale-v-rs.exe` (`crates/usermode/.cargo/config.toml`) and `loader-gui.exe` (`tools/hyperv-rs-loader/loader-gui/.cargo/config.toml`) link the MSVC CRT statically (`+crt-static`). `secure-chain/host` EXEs (`ib-install.exe`, `ib-tcg-dump.exe`) still dynamically link `vcruntime140.dll` unless built with `+crt-static`.
 
 ---
 
@@ -26,7 +26,7 @@ cargo check-uefi --features ib-payload,bs-startimage-hook
 cargo check -p dxe-loader --target x86_64-unknown-uefi
 
 # Release builds
-cargo build-usermode                                                        # target/release/hyper-v-rs.exe
+cargo build-usermode                                                        # target/release/palepale-v-rs.exe (+crt-static)
 cargo build-uefi --features standalone-boot                                 # stage as uefi-boot-standalone.efi
 cargo build-uefi --features ib-payload                                      # stage as uefi-boot-ib-payload.efi (add ,bs-startimage-hook for dxe-loader)
 cargo build --release -p dxe-loader --target x86_64-unknown-uefi            # target/x86_64-unknown-uefi/release/jonas_dxe_rust.efi
@@ -34,7 +34,7 @@ cargo build-hva-intel                                                       # ta
 cargo build-hva-amd                                                         # target/hva-release/hyperv_attachment.dll -> stage as hyperv-attachment.amd.dll
 ```
 
-> **Filename note:** Cargo outputs `hyperv_attachment.dll` (underscore). UEFI loaders read hyphenated names (`\EFI\hyper-reV\hyperv-attachment.dll` for `standalone-boot`, `\ib-hva.dll` for `ib-payload`, `\efi\microsoft\boot\hyperv-attachment.dll` for default mode).
+> **Filename & dependency note:** Cargo outputs `hyperv_attachment.dll` (underscore). UEFI loaders read hyphenated names (`\EFI\hyper-reV\hyperv-attachment.dll` for `standalone-boot`, `\ib-hva.dll` for `ib-payload`, `\efi\microsoft\boot\hyperv-attachment.dll` for default mode). The session/lifecycle modules (`nt/{launch,sync,process,thread,remote_alloc}`, `sys/{process,session,lifecycle}`, `cmd/{session,lifecycle}`) require the extra `windows-sys 0.101` features in `crates/usermode/Cargo.toml` (`ToolHelp`, `Debug`, `Kernel`, `JobObjects`). When rebuilding `hyperv-attachment*.dll` or `palepale-v-rs.exe`, stage updated copies into `dist/` **before** rebuilding `loader-gui.exe` so `loader-gui/build.rs` embeds and SHA-256-pins the matching payloads.
 
 ### Host Loader & GUI (`tools/hyperv-rs-loader/`)
 
@@ -44,7 +44,7 @@ cargo build --release -p loader-cli --manifest-path tools/hyperv-rs-loader/Cargo
 
 # loader-gui (standalone workspace; set external CARGO_TARGET_DIR/TMP/TEMP if workspace is Low-IL)
 # Optional build.rs overrides: $env:HVRS_DXE_DRIVER_PATH, $env:HVRS_FPT_DIR
-cargo build --release --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml
+cargo build --release --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml --config tools/hyperv-rs-loader/loader-gui/.cargo/config.toml
 
 # Build + copy-only bundling scripts (no ESP, BCD, NVRAM, or flash mutation)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-all-high.ps1
@@ -74,9 +74,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-securechain-hi
 
 ### Tiers 1 & 2 — ABI Layout & Host Unit Suites
 
-If `%TEMP%` is denied inside a sandbox, redirect `$env:TMP` and `$env:TEMP` to a writable workspace directory (e.g. `target/test-tmp`).
+Usermode tests (`tests/util_file.rs`, `sys::lifecycle`, `cmd::`) create temporary files. Inside a Low-integrity workspace/sandbox where Medium-IL `%TEMP%` is denied, create a Low-integrity temp directory under `target\user-test-tmp` and point `$env:TMP`/`$env:TEMP` to it before running `cargo test`:
 
 ```powershell
+# One-time Low-integrity temp dir setup for usermode tests
+New-Item -ItemType Directory -Force target\user-test-tmp | Out-Null
+icacls target\user-test-tmp /setintegritylevel "(OI)(CI)L"
+$env:TMP = (Resolve-Path target\user-test-tmp).Path
+$env:TEMP = $env:TMP
+
+# Full workspace & crate suites
 cargo test-host
 cargo test-hva-intel
 cargo test-hva-amd
@@ -87,6 +94,13 @@ cargo test -p dxe-loader --lib
 cargo test --manifest-path tools/hyperv-rs-loader/Cargo.toml
 cargo test --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml
 cargo test --manifest-path secure-chain/host/Cargo.toml
+
+# Targeted runs for the memory hypercalls, SLAT/MBEC fixes, session, and lifecycle modules
+cargo test -p shared
+cargo test -p hyperv-attachment --lib --no-default-features --features intel -- mem::guest:: vmexit::hypercall:: slat::violation:: arch::
+cargo test -p hyperv-attachment --lib --no-default-features --features amd -- mem::guest:: vmexit::hypercall:: slat::violation:: arch::
+cargo test -p usermode --lib -- hypercall:: nt::launch:: nt::sync:: nt::process:: nt::thread:: nt::remote_alloc:: sys::process:: sys::session:: sys::lifecycle:: cmd::
+cargo test -p usermode --bin palepale-v-rs
 ```
 
 ### Tier 3 — Miri Undefined-Behavior Audit
@@ -109,8 +123,24 @@ Verify after release builds:
 1. **`hyperv_attachment.dll` (Intel & AMD):** PE32+ (`0x020B`, `0x8664`), executable `AddressOfEntryPoint`, zero imports, zero `.CRT$XCU`/`.init_array`/TLS callbacks, zero `__chkstk`/`_fltused`, zero disallowed reloc types (empty `BaseReloc` is accepted on RIP-relative builds). Intel `nmi_entry`/`nmi_standalone_entry` save 15 GPR + 16 XMM (`movdqu`), execute `cld`, align stack (`sub rsp, 0x198`), and end in `jmp [rip+...]` / `iretq`.
 2. **`uefi-boot*.efi`:** PE32+ `0x8664`, EFI application subsystem `10`, valid `Absolute`/`Dir64` relocations, zero imports/CRT/TLS.
 3. **`jonas_dxe_rust.efi`:** PE32+ `0x8664`, EFI boot-service driver subsystem `11`, non-empty `Dir64` relocation (`SELF_RELOC_ANCHOR`), zero imports.
-4. **`hyper-v-rs.exe`:** Embedded single `requireAdministrator` manifest; `--help` exits `64`; `--check` cleanly reports absence without `#UD` or clobbering `rbx` when no attachment is loaded.
-5. **`dist/` bundle & `loader-gui.exe`:** Run `.\dist\loader-gui.exe self-check` and verify every file hash against `dist\SHA256SUMS.txt`. Preview plans read-only before any mutating step (`.\dist\loader-gui.exe detect`, `plan-install`, `plan-setup-all`, or `.\dist\load-hyper-v-rs-bcd.ps1 ... -DryRun`).
+4. **`palepale-v-rs.exe`:** Static MSVC CRT (`+crt-static`); embedded single `requireAdministrator` manifest; `--help` exits `64`; `--check` cleanly reports absence without `#UD` or clobbering `rbx` when no attachment is loaded.
+5. **`dist/` bundle (`v0.1.0`) & `loader-gui.exe` self-check:** Verify every staged file hash against `dist\SHA256SUMS.txt` and run the embedded bundle self-check (expecting `Summary: 9/9 embedded artifacts verified`, exit `0`; redirect stdout when invoking GUI-subsystem `loader-gui.exe` non-interactively):
+
+```powershell
+# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes from dist\SHA256SUMS.txt):
+#   hyperv-attachment.dll      27,136 B   76aa794765e8...
+#   hyperv-attachment.amd.dll  27,648 B   c8ffe996fc57...
+#   palepale-v-rs.exe       1,811,456 B   b6ba17e4e0d7...
+#   loader-gui.exe         17,569,792 B   d8edca0ea6be... (v0.1.0; embeds all 9 companions)
+# Release archive: palepale-v-rs-v0.1.0-windows-x64.zip (6,523,394 B, 083182decfc7...)
+
+.\dist\loader-gui.exe self-check          # add --json for structured output
+# Non-interactive / piped capture (GUI subsystem):
+Start-Process -FilePath .\dist\loader-gui.exe -ArgumentList 'self-check' -NoNewWindow -Wait -RedirectStandardOutput target\user-test-tmp\self-check.txt
+Get-Content target\user-test-tmp\self-check.txt
+```
+
+Preview plans read-only before any mutating step (`.\dist\loader-gui.exe detect`, `plan-install`, `plan-setup-all`, or `.\dist\load-hyper-v-rs-bcd.ps1 ... -DryRun`).
 
 ### Tier 5 — Isolated VM & End-to-End Verification
 

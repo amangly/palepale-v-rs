@@ -155,6 +155,31 @@ pub fn alloc_page_aligned(size: usize) -> PhysAddr {
     alloc_pages(page_count)
 }
 
+/// Fallible counterpart to [`alloc_page_aligned`]: validates heap
+/// initialization, byte-size overflow, and remaining capacity before bumping,
+/// returning `Err(EfiStatus::OUT_OF_RESOURCES)` without panicking on failure.
+pub fn try_alloc_page_aligned(size: usize) -> Result<PhysAddr, EfiStatus> {
+    let base = base();
+    if base == 0 {
+        return Err(EfiStatus::OUT_OF_RESOURCES);
+    }
+
+    let page_count = size.div_ceil(PAGE_SIZE);
+    let bytes = page_count
+        .checked_mul(PAGE_SIZE)
+        .ok_or(EfiStatus::OUT_OF_RESOURCES)? as u64;
+    let end = base
+        .checked_add(HEAP_SIZE as u64)
+        .ok_or(EfiStatus::OUT_OF_RESOURCES)?;
+    let curr = curr();
+    let next = curr.checked_add(bytes).ok_or(EfiStatus::OUT_OF_RESOURCES)?;
+    if curr < base || next > end {
+        return Err(EfiStatus::OUT_OF_RESOURCES);
+    }
+
+    Ok(alloc_page_aligned(size))
+}
+
 /// Returns the physical base address of the runtime heap (`mem::heap::base`).
 #[must_use]
 #[inline]

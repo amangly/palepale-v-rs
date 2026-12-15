@@ -391,6 +391,8 @@ impl LaunchHvOps for HardwareLaunchHvOps {
                 usable_heap_base: crate::mem::heap::curr() as usize,
                 curr_cpu_id_gs_off: 0,
                 cpu_count: crate::efi::boot::cpu_count(),
+                ram_map_phys: crate::mem::ram_map::phys_addr() as usize,
+                ram_map_count: crate::mem::ram_map::count(),
             };
             // SAFETY: `hyperv_cr3` is active with identity maps in PML4[0] and
             // PML4[255], and `bi` is a live, initialized `BootInfo` populated

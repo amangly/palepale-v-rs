@@ -26,7 +26,7 @@
 //!   capacity reservation before any PTE write; [`hide_heap`] hides the separately recorded stable
 //!   declared heap range (`heap_gpa`, `heap_pages`) without duplicating entries into `hidden_pages`.
 
-use super::{HOOKS, HookState};
+use super::{HOOKS, HookState, HooksLock};
 use crate::arch::{
     SlatPte,
     defs::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PhysAddr},
@@ -36,7 +36,7 @@ use crate::mem::{
     alloc::{page, slab},
 };
 use crate::slat::cr3;
-use crate::sync::{RwSpinLock, SlabVec};
+use crate::sync::SlabVec;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -447,7 +447,7 @@ where
 /// Caller must not already hold `hooks` or any lock at level `>= 3`, must not execute in NMI
 /// context, and must uphold all [`hide_in_state`] preconditions.
 unsafe fn hide_with<FHyperv, FShadow>(
-    hooks: &RwSpinLock<HookState>,
+    hooks: &HooksLock,
     read_hyperv: FHyperv,
     read_shadow: FShadow,
     gpa: PhysAddr,
@@ -473,7 +473,7 @@ where
 /// range stable while hidden. In all cases, caller must not already hold `hooks` or any lock at
 /// level `>= 3` and must not execute in NMI context.
 unsafe fn hide_heap_with<FHyperv, FShadow>(
-    hooks: &RwSpinLock<HookState>,
+    hooks: &HooksLock,
     read_hyperv: FHyperv,
     read_shadow: FShadow,
 ) -> bool
@@ -654,6 +654,10 @@ mod tests {
         assert_eq!(state.heap_pages, 0);
         assert!(state.hidden_pages.is_empty());
         assert_eq!(state.hidden_pages.capacity(), 0);
+        assert!(state.split_exec_grants.is_empty());
+        assert_eq!(state.split_exec_grants.capacity(), 0);
+        drop(state);
+        assert_eq!(HOOKS.active_hook_count(), 0);
     }
 
     fn assert_hooks_unlocked() {

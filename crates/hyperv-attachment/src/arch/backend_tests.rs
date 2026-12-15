@@ -6,7 +6,9 @@
 //! require live Ring -1 VT-x / SVM hardware and are not executed on host/Miri.
 
 use super::amd::{
-    Amd, VMCB_GADGET_DEREF_CHECK_OFFSET, VMCB_GADGET_DEREF_MARKER, VMCB_GADGET_DEREF_RET,
+    Amd, CPUID_EXT_FEATURES_ECX_SVM, CPUID_EXT_FEATURES_LEAF, CPUID_EXT_MAX_LEAF,
+    CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID, CPUID_SVM_FEATURES_LEAF, CpuidRegs,
+    VMCB_GADGET_DEREF_CHECK_OFFSET, VMCB_GADGET_DEREF_MARKER, VMCB_GADGET_DEREF_RET,
     VMCB_GADGET_PLAIN_RET, VMCB_GADGET_PREFIX_LEN, VMCB_GADGET_SIZE, VMCB_GADGET_SRC_LEN,
     test_support as amd_test_support,
 };
@@ -16,12 +18,17 @@ use super::amd_def::{
 };
 use super::defs::{PagePerm, SlatViolation};
 use super::exit_reason::ExitReason;
-use super::intel::{Intel, VmcsFieldValue};
+use super::intel::{
+    CPUID_01_ECX_VMX, IA32_VMX_EPT_VPID_CAP, IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT,
+    IA32_VMX_PROCBASED_CTLS, IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS, IA32_VMX_PROCBASED_CTLS2,
+    IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT, IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID, Intel, InveptPlan,
+    VmcsFieldValue, test_support as intel_test_support,
+};
 use super::{
     Arch, ArchBackend, SlatEntry, SlatLargeEntry, SlatPde, SlatPde2Mb, SlatPdpte, SlatPdpte1Gb,
-    SlatPml4e, SlatPte, current, init as arch_init, slat_init_merge_pde, slat_init_split_pde,
-    slat_init_split_pte, slat_is_large, slat_is_present, slat_perm, slat_set_perm,
-    slat_set_table_pde, slat_set_table_pdpte,
+    SlatPml4e, SlatPte, current, flush_slat_cache as arch_flush_slat_cache, init as arch_init,
+    slat_init_merge_pde, slat_init_split_pde, slat_init_split_pte, slat_is_large, slat_is_present,
+    slat_perm, slat_set_perm, slat_set_table_pde, slat_set_table_pdpte,
 };
 use core::any::TypeId;
 use core::cell::UnsafeCell;
@@ -31,42 +38,75 @@ use ia32::cr::Cr3;
 use ia32::ept::{EptPde, EptPde2Mb, EptPdpte, EptPdpte1Gb, EptPml4e, EptPte};
 use ia32::paging::{Pde2Mb64, Pde64, Pdpte1Gb64, Pdpte64, Pml4e64, Pte64};
 use ia32::vmx::{
-    InterruptionType, VMX_EXIT_REASON_EPT_VIOLATION, VMX_EXIT_REASON_EXCEPTION_OR_NMI,
-    VMX_EXIT_REASON_EXECUTE_CPUID, VmexitInterruptInformation, VmxExitQualificationEptViolation,
+    InterruptionType, InveptDescriptor, InveptType, VMX_EXIT_REASON_EPT_VIOLATION,
+    VMX_EXIT_REASON_EXCEPTION_OR_NMI, VMX_EXIT_REASON_EXECUTE_CPUID, VmexitInterruptInformation,
+    VmxExitQualificationEptViolation,
 };
 use shared::boot_info::BootInfo;
 use shared::guest_regs::GuestRegs;
 use std::sync::{Mutex, MutexGuard};
+use std::vec::Vec;
 
-static VMCB_GADGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+static AMD_GLOBALS_TEST_LOCK: Mutex<()> = Mutex::new(());
+static INTEL_GLOBALS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-struct VmcbGadgetGuard {
+struct AmdGlobalsGuard {
     _lock: MutexGuard<'static, ()>,
 }
 
-impl VmcbGadgetGuard {
+impl AmdGlobalsGuard {
     fn acquire() -> Self {
-        let lock = VMCB_GADGET_TEST_LOCK
+        let lock = AMD_GLOBALS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // Assert clean zero-initialized entry state BEFORE installing the teardown guard so
         // leaked global state is never silently masked before failing.
-        // SAFETY: `lock` serializes all host-test access to `VMCB_GADGET`.
+        // SAFETY: `lock` serializes all host-test access to `VMCB_GADGET` and `FLUSH_BY_ASID`.
         assert_eq!(
             unsafe { amd_test_support::read_gadget() },
             [0u8; VMCB_GADGET_SIZE],
             "VMCB_GADGET must be clean/zeroed on fixture entry"
         );
+        assert!(
+            !amd_test_support::read_flush_by_asid(),
+            "FLUSH_BY_ASID must be false on fixture entry"
+        );
         Self { _lock: lock }
     }
 }
 
-impl Drop for VmcbGadgetGuard {
+impl Drop for AmdGlobalsGuard {
     fn drop(&mut self) {
         // SAFETY: Rust runs `Drop::drop` strictly before dropping struct fields, so `self._lock`
         // remains held across this teardown write (including during unwind) and is released only
-        // after `VMCB_GADGET` is restored to `[0u8; VMCB_GADGET_SIZE]`.
+        // after `VMCB_GADGET` and `FLUSH_BY_ASID` are restored to their clean defaults.
         unsafe { amd_test_support::reset_gadget() };
+        amd_test_support::reset_flush_by_asid();
+    }
+}
+
+struct IntelGlobalsGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl IntelGlobalsGuard {
+    fn acquire() -> Self {
+        let lock = INTEL_GLOBALS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !intel_test_support::read_single_context_invept(),
+            "SINGLE_CONTEXT_INVEPT must be false on fixture entry"
+        );
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for IntelGlobalsGuard {
+    fn drop(&mut self) {
+        // `Drop::drop` runs before `_lock` drops, keeping `SINGLE_CONTEXT_INVEPT` serialized
+        // across normal exit and panic unwind.
+        intel_test_support::reset_single_context_invept();
     }
 }
 
@@ -180,6 +220,8 @@ where
     E: Copy + Eq + core::fmt::Debug + From<u64> + Into<u64> + SlatEntry<Intel>,
 {
     const PERM_MASK: u64 = 0x7;
+    const MBEC_UME_BIT: u64 = 1u64 << 10;
+    const SET_PERM_MASK: u64 = PERM_MASK | MBEC_UME_BIT;
     const SEEDS: [u64; 5] = [
         0,
         u64::MAX,
@@ -205,7 +247,12 @@ where
             let perm = PagePerm(target_bits);
             let mut entry = E::from(seed);
             Intel::slat_set_perm(&mut entry, perm);
-            let expected = (seed & !PERM_MASK) | u64::from(target_bits);
+            let ume = if (target_bits & 4) != 0 {
+                MBEC_UME_BIT
+            } else {
+                0
+            };
+            let expected = (seed & !SET_PERM_MASK) | u64::from(target_bits) | ume;
             assert_eq!(Into::<u64>::into(entry), expected);
             assert_eq!(Intel::slat_perm(entry), perm);
             assert_eq!(Intel::slat_is_present(entry), target_bits != 0);
@@ -219,6 +266,69 @@ where
             Intel::slat_set_perm(&mut noisy, PagePerm(0xF8 | target_bits));
             assert_eq!(Into::<u64>::into(noisy), expected);
             assert_eq!(Intel::slat_perm(noisy), perm);
+        }
+    }
+}
+
+fn check_intel_mbec_user_mode_execute_consistency<E>()
+where
+    E: Copy + Eq + core::fmt::Debug + From<u64> + Into<u64> + SlatEntry<Intel>,
+{
+    const BIT_X: u64 = 1u64 << 2;
+    const BIT_UME: u64 = 1u64 << 10;
+    const SET_PERM_MASK: u64 = 0x7 | BIT_UME;
+    // Arbitrary non-permission metadata bits (PFN, memory type, A/D, suppress #VE, etc.).
+    const PRESERVED_META: u64 = 0x9600_0001_2345_6378;
+    const _: () = assert!((PRESERVED_META & SET_PERM_MASK) == 0);
+
+    // Exercise all four initial (execute_access, user_mode_execute) combinations, including the
+    // asymmetric MBEC states (X=0, UME=1) for user-only code and (X=1, UME=0) for kernel-only code.
+    for init_x in [false, true] {
+        for init_ume in [false, true] {
+            let init_raw = PRESERVED_META
+                | 0x3
+                | if init_x { BIT_X } else { 0 }
+                | if init_ume { BIT_UME } else { 0 };
+
+            // Clearing execute must clear BOTH bit 2 and bit 10 (even from X=0, UME=1).
+            for no_exec in [
+                PagePerm::NONE,
+                PagePerm::READ,
+                PagePerm::WRITE,
+                PagePerm::RW,
+            ] {
+                let mut e = E::from(init_raw);
+                Intel::slat_set_perm(&mut e, no_exec);
+                let raw: u64 = e.into();
+                assert_eq!(raw & BIT_X, 0, "execute bit must be 0 for {no_exec:?}");
+                assert_eq!(
+                    raw & BIT_UME,
+                    0,
+                    "MBEC user_mode_execute bit must be 0 when execute is cleared"
+                );
+                assert_eq!(raw & !SET_PERM_MASK, PRESERVED_META);
+                assert_eq!(Intel::slat_perm(e), no_exec);
+            }
+
+            // Enabling execute must set BOTH bit 2 and bit 10 (even from X=1, UME=0 or X=0, UME=0).
+            for with_exec in [
+                PagePerm::EXECUTE,
+                PagePerm::RX,
+                PagePerm::WRITE | PagePerm::EXECUTE,
+                PagePerm::RWX,
+            ] {
+                let mut e = E::from(init_raw);
+                Intel::slat_set_perm(&mut e, with_exec);
+                let raw: u64 = e.into();
+                assert_eq!(raw & BIT_X, BIT_X, "execute bit must be 1 for {with_exec:?}");
+                assert_eq!(
+                    raw & BIT_UME,
+                    BIT_UME,
+                    "MBEC user_mode_execute bit must be 1 when execute is enabled"
+                );
+                assert_eq!(raw & !SET_PERM_MASK, PRESERVED_META);
+                assert_eq!(Intel::slat_perm(e), with_exec);
+            }
         }
     }
 }
@@ -246,6 +356,16 @@ fn intel_slat_present_perm_and_large_all_levels() {
     check_intel_slat_large::<EptPde2Mb>();
     check_intel_slat_large::<EptPdpte>();
     check_intel_slat_large::<EptPdpte1Gb>();
+}
+
+#[test]
+fn intel_slat_set_perm_keeps_mbec_user_mode_execute_consistent() {
+    check_intel_mbec_user_mode_execute_consistency::<EptPte>();
+    check_intel_mbec_user_mode_execute_consistency::<EptPde>();
+    check_intel_mbec_user_mode_execute_consistency::<EptPde2Mb>();
+    check_intel_mbec_user_mode_execute_consistency::<EptPdpte>();
+    check_intel_mbec_user_mode_execute_consistency::<EptPdpte1Gb>();
+    check_intel_mbec_user_mode_execute_consistency::<EptPml4e>();
 }
 
 #[test]
@@ -1327,40 +1447,57 @@ fn amd_vmcb_gadget_builder_and_write_semantics() {
 
 #[test]
 fn amd_decoders_and_raw_volatile_vmcb_operations() {
-    // NPF exit-info decoder: exhaustive 8-state matrix + unrelated bits ignored.
-    const UNRELATED_NPF_NOISE: u64 = !((1u64 << 0) | (1u64 << 1) | (1u64 << 4));
+    let _amd_guard = AmdGlobalsGuard::acquire();
+
+    // NPF exit-info decoder: exhaustive 64-state matrix over all 6 inspected bits
+    // (present[0], write[1], npte_reserved_set[3], execute[4], final_gpa[32], gpt[33])
+    // plus unrelated noise bits ignored.
+    const UNRELATED_NPF_NOISE: u64 =
+        !((1u64 << 0) | (1u64 << 1) | (1u64 << 3) | (1u64 << 4) | (1u64 << 32) | (1u64 << 33));
     for present in [false, true] {
         for write in [false, true] {
             for exec in [false, true] {
-                let mut info = NpfExitInfo(0);
-                info.set_present(present);
-                info.set_write_access(write);
-                info.set_execute_access(exec);
+                for npte_reserved in [false, true] {
+                    for final_gpa in [false, true] {
+                        for gpt in [false, true] {
+                            let mut info = NpfExitInfo(0);
+                            info.set_present(present);
+                            info.set_write_access(write);
+                            info.set_npte_reserved_set(npte_reserved);
+                            info.set_execute_access(exec);
+                            info.set_final_gpa_translation(final_gpa);
+                            info.set_gpt_translation(gpt);
 
-                let mut expected_perm = PagePerm::NONE;
-                if present {
-                    expected_perm |= PagePerm::READ;
-                }
-                if write {
-                    expected_perm |= PagePerm::WRITE;
-                }
-                if exec {
-                    expected_perm |= PagePerm::EXECUTE;
-                }
+                            let mut expected_perm = PagePerm::NONE;
+                            if present {
+                                expected_perm |= PagePerm::READ;
+                            }
+                            if write {
+                                expected_perm |= PagePerm::WRITE;
+                            }
+                            if exec {
+                                expected_perm |= PagePerm::EXECUTE;
+                            }
+                            let expected_caused = present && final_gpa && !gpt && !npte_reserved;
 
-                let gpa = 0x0000_0007_6543_2000u64;
-                let clean = Amd::decode_slat_violation(gpa, info);
-                assert_eq!(
-                    clean,
-                    SlatViolation {
-                        gpa,
-                        access: expected_perm,
-                        caused_by_translation: present,
+                            let gpa = 0x0000_0007_6543_2000u64;
+                            let clean = Amd::decode_slat_violation(gpa, info);
+                            assert_eq!(
+                                clean,
+                                SlatViolation {
+                                    gpa,
+                                    access: expected_perm,
+                                    caused_by_translation: expected_caused,
+                                }
+                            );
+                            let noisy = Amd::decode_slat_violation(
+                                gpa,
+                                NpfExitInfo(info.0 | UNRELATED_NPF_NOISE),
+                            );
+                            assert_eq!(noisy, clean);
+                        }
                     }
-                );
-                let noisy =
-                    Amd::decode_slat_violation(gpa, NpfExitInfo(info.0 | UNRELATED_NPF_NOISE));
-                assert_eq!(noisy, clean);
+                }
             }
         }
     }
@@ -1444,6 +1581,28 @@ fn amd_decoders_and_raw_volatile_vmcb_operations() {
             }
         );
 
+        // Verify VMCB NPF rejection cases (missing bit 32, bit 33 gpt_translation,
+        // bit 3 npte_reserved_set, bit 0 present clear), then restore valid EXITINFO1.
+        for (raw_info, expected_access) in [
+            (0x0000_0000_0000_0011u64, PagePerm::RX), // missing final_gpa_translation (bit 32)
+            (0x0000_0002_0000_0011u64, PagePerm::RX), // gpt_translation (bit 33) only
+            (0x0000_0003_0000_0011u64, PagePerm::RX), // bit 32 + bit 33 both set
+            (0x0000_0001_0000_0019u64, PagePerm::RX), // npte_reserved_set (bit 3) set
+            (0x0000_0001_0000_0010u64, PagePerm::EXECUTE), // present (bit 0) clear
+        ] {
+            addr_of_mut!((*vmcb_ptr).control.first_exit_info).write_volatile(raw_info);
+            assert_eq!(
+                Amd::slat_violation_from_vmcb(vmcb_ptr.cast_const()),
+                SlatViolation {
+                    gpa: 0x0000_0000_CAFE_B000,
+                    access: expected_access,
+                    caused_by_translation: false,
+                }
+            );
+        }
+        addr_of_mut!((*vmcb_ptr).control.first_exit_info)
+            .write_volatile((1u64 << 0) | (1u64 << 4) | (1u64 << 32));
+
         // `advance_rip_in_vmcb` copies `control.next_rip` -> `save_state.rip`.
         Amd::advance_rip_in_vmcb(vmcb_ptr);
         assert_eq!(
@@ -1512,12 +1671,32 @@ fn amd_decoders_and_raw_volatile_vmcb_operations() {
             );
         }
 
-        // `flush_slat_cache_in_vmcb` writes `FLUSH_ENTIRE_TLB` without disturbing adjacent pads.
+        // `flush_slat_cache_in_vmcb` defaults to `FLUSH_ENTIRE_TLB` (0x01) before init without
+        // disturbing adjacent pads, and `flush_slat_cache_in_vmcb_with` selects 0x03 or 0x01
+        // without downgrading an already-pending `FLUSH_ENTIRE_TLB`.
         Amd::flush_slat_cache_in_vmcb(vmcb_ptr);
         assert_eq!(
             addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
             TlbControl::FLUSH_ENTIRE_TLB
         );
+        // Existing FLUSH_ENTIRE_TLB (0x01) must NOT be downgraded to FLUSH_GUEST_TLB_ENTRIES (0x03).
+        Amd::flush_slat_cache_in_vmcb_with(vmcb_ptr, TlbControl::FLUSH_GUEST_TLB_ENTRIES);
+        assert_eq!(
+            addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+            TlbControl::FLUSH_ENTIRE_TLB
+        );
+        // From DO_NOT_FLUSH (0x00) or non-global (0x07), writes FLUSH_GUEST_TLB_ENTRIES (0x03).
+        for start in [
+            TlbControl::DO_NOT_FLUSH,
+            TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES,
+        ] {
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(start);
+            Amd::flush_slat_cache_in_vmcb_with(vmcb_ptr, TlbControl::FLUSH_GUEST_TLB_ENTRIES);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_GUEST_TLB_ENTRIES
+            );
+        }
         assert_eq!(
             addr_of!((*vmcb_ptr).control.pad_two).read_volatile(),
             [0xAA; 0x4C]
@@ -1688,8 +1867,8 @@ fn verify_generic_backend_slat_lifecycle<B: ArchBackend>(
 
 #[test]
 fn generic_arch_backend_trait_and_module_forwarders() {
-    const INTEL_RWX: u64 = 0x7;
-    const INTEL_RX: u64 = 0x5;
+    const INTEL_RWX: u64 = 0x407;
+    const INTEL_RX: u64 = 0x405;
     const INTEL_TABLE: u64 = 0x407;
 
     const AMD_RWX: u64 = 0x3;
@@ -1820,27 +1999,619 @@ fn generic_arch_backend_trait_and_module_forwarders() {
 }
 
 #[test]
-fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
-    // Serialize access to the global `VMCB_GADGET` static, asserting clean zeroed entry state
-    // before installing the unwind-safe teardown guard (whose `Drop` restores zeros strictly
-    // before releasing the mutex). No gadget execution (`Amd::vmcb`) or VMX instruction is ever
-    // invoked on host.
-    let _gadget_guard = VmcbGadgetGuard::acquire();
+fn amd_npf_decode_golden_bitfields() {
+    const GPA: u64 = 0x0000_0004_1234_5000;
 
-    // 1. Intel::init and `<Intel as ArchBackend>::init` are no-ops even with default BootInfo.
-    let default_bi = BootInfo::default();
-    // SAFETY: Intel::init is a documented no-op with no hardware or pointer accesses.
-    unsafe {
-        Intel::init(&default_bi);
-        <Intel as ArchBackend>::init(&default_bi);
+    // Golden compile-time & runtime witnesses for exact EXITINFO1 bitmasks:
+    // bit 0 = present, bit 1 = write_access, bit 2 = user_access, bit 3 = npte_reserved_set,
+    // bit 4 = execute_access, bit 32 = final_gpa_translation, bit 33 = gpt_translation.
+    const VALID_EXEC_FINAL: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0001_0000_0011));
+    const VALID_USER_EXEC_FINAL: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0001_0000_0015));
+    const VALID_RWX_FINAL: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0001_0000_0013));
+    const REJECT_MISSING_FINAL_GPA: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0000_0000_0011));
+    const REJECT_PRESENT_ONLY: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0000_0000_0001));
+    const REJECT_GPT_ONLY: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0002_0000_0011));
+    const REJECT_FINAL_AND_GPT: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0003_0000_0011));
+    const REJECT_NPTE_RESERVED: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0001_0000_0019));
+    const REJECT_GPT_AND_RESERVED: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0003_0000_0019));
+    const REJECT_NOT_PRESENT_FINAL: SlatViolation =
+        Amd::decode_slat_violation(GPA, NpfExitInfo(0x0000_0001_0000_0010));
+
+    const _: () = {
+        assert!(VALID_EXEC_FINAL.gpa == GPA);
+        assert!(VALID_EXEC_FINAL.access.0 == PagePerm::RX.0);
+        assert!(VALID_EXEC_FINAL.caused_by_translation);
+
+        assert!(VALID_USER_EXEC_FINAL.access.0 == PagePerm::RX.0);
+        assert!(VALID_USER_EXEC_FINAL.caused_by_translation);
+
+        assert!(VALID_RWX_FINAL.access.0 == PagePerm::RWX.0);
+        assert!(VALID_RWX_FINAL.caused_by_translation);
+
+        assert!(REJECT_MISSING_FINAL_GPA.access.0 == PagePerm::RX.0);
+        assert!(!REJECT_MISSING_FINAL_GPA.caused_by_translation);
+
+        assert!(REJECT_PRESENT_ONLY.access.0 == PagePerm::READ.0);
+        assert!(!REJECT_PRESENT_ONLY.caused_by_translation);
+
+        assert!(REJECT_GPT_ONLY.access.0 == PagePerm::RX.0);
+        assert!(!REJECT_GPT_ONLY.caused_by_translation);
+
+        assert!(REJECT_FINAL_AND_GPT.access.0 == PagePerm::RX.0);
+        assert!(!REJECT_FINAL_AND_GPT.caused_by_translation);
+
+        assert!(REJECT_NPTE_RESERVED.access.0 == PagePerm::RX.0);
+        assert!(!REJECT_NPTE_RESERVED.caused_by_translation);
+
+        assert!(REJECT_GPT_AND_RESERVED.access.0 == PagePerm::RX.0);
+        assert!(!REJECT_GPT_AND_RESERVED.caused_by_translation);
+
+        assert!(REJECT_NOT_PRESENT_FINAL.access.0 == PagePerm::EXECUTE.0);
+        assert!(!REJECT_NOT_PRESENT_FINAL.caused_by_translation);
+    };
+
+    assert_eq!(
+        VALID_EXEC_FINAL,
+        SlatViolation {
+            gpa: GPA,
+            access: PagePerm::RX,
+            caused_by_translation: true,
+        }
+    );
+    assert_eq!(VALID_USER_EXEC_FINAL, VALID_EXEC_FINAL);
+    assert_eq!(
+        VALID_RWX_FINAL,
+        SlatViolation {
+            gpa: GPA,
+            access: PagePerm::RWX,
+            caused_by_translation: true,
+        }
+    );
+    assert!(!REJECT_MISSING_FINAL_GPA.caused_by_translation);
+    assert!(!REJECT_PRESENT_ONLY.caused_by_translation);
+    assert!(!REJECT_GPT_ONLY.caused_by_translation);
+    assert!(!REJECT_FINAL_AND_GPT.caused_by_translation);
+    assert!(!REJECT_NPTE_RESERVED.caused_by_translation);
+    assert!(!REJECT_GPT_AND_RESERVED.caused_by_translation);
+    assert!(!REJECT_NOT_PRESENT_FINAL.caused_by_translation);
+    assert_eq!(REJECT_NOT_PRESENT_FINAL.access, PagePerm::EXECUTE);
+}
+
+#[test]
+fn amd_tlb_flush_cpuid_probe_and_selection() {
+    // 1. Const & runtime bit decoding and TlbControl selection (0x03 vs 0x01; never 0x07).
+    const DECODE_ZERO: bool = Amd::decode_flush_by_asid(0);
+    const DECODE_BIT6: bool = Amd::decode_flush_by_asid(1u32 << 6);
+    const DECODE_ALL_EXCEPT_BIT6: bool = Amd::decode_flush_by_asid(!(1u32 << 6));
+    const DECODE_ALL: bool = Amd::decode_flush_by_asid(u32::MAX);
+    const CTRL_SUPPORTED: TlbControl = Amd::select_tlb_control(true);
+    const CTRL_FALLBACK: TlbControl = Amd::select_tlb_control(false);
+    const _: () = {
+        assert!(!DECODE_ZERO);
+        assert!(DECODE_BIT6);
+        assert!(!DECODE_ALL_EXCEPT_BIT6);
+        assert!(DECODE_ALL);
+        assert!(CTRL_SUPPORTED.0 == TlbControl::FLUSH_GUEST_TLB_ENTRIES.0);
+        assert!(CTRL_SUPPORTED.0 == 0x03);
+        assert!(CTRL_FALLBACK.0 == TlbControl::FLUSH_ENTIRE_TLB.0);
+        assert!(CTRL_FALLBACK.0 == 0x01);
+        assert!(CTRL_SUPPORTED.0 != TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES.0);
+        assert!(CTRL_FALLBACK.0 != TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES.0);
+    };
+    assert!(!DECODE_ZERO);
+    assert!(DECODE_BIT6);
+    assert!(!DECODE_ALL_EXCEPT_BIT6);
+    assert!(DECODE_ALL);
+    assert_eq!(CTRL_SUPPORTED, TlbControl::FLUSH_GUEST_TLB_ENTRIES);
+    assert_eq!(CTRL_FALLBACK, TlbControl::FLUSH_ENTIRE_TLB);
+
+    // 2. CPUID leaf-order & short-circuit probe checks.
+    for max_ext in [0u32, 0x8000_0000, 0x8000_0008, 0x8000_0009] {
+        let mut leaves = Vec::new();
+        let supported = Amd::probe_flush_by_asid_with(|leaf| {
+            leaves.push(leaf);
+            match leaf {
+                CPUID_EXT_MAX_LEAF => CpuidRegs {
+                    eax: max_ext,
+                    ..CpuidRegs::default()
+                },
+                _ => panic!("must not query leaf {leaf:#x} when max_ext={max_ext:#x}"),
+            }
+        });
+        assert!(!supported);
+        assert_eq!(leaves, [CPUID_EXT_MAX_LEAF]);
     }
-    // SAFETY: Serialized under `VMCB_GADGET_TEST_LOCK`.
+
+    // Max extended leaf >= 0x8000_000A, but SVM bit (Fn8000_0001 ECX[2]) clear -> stop before 0x8000_000A.
+    for max_ext in [CPUID_SVM_FEATURES_LEAF, 0x8000_0021] {
+        let mut leaves = Vec::new();
+        let supported = Amd::probe_flush_by_asid_with(|leaf| {
+            leaves.push(leaf);
+            match leaf {
+                CPUID_EXT_MAX_LEAF => CpuidRegs {
+                    eax: max_ext,
+                    ..CpuidRegs::default()
+                },
+                CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                    ecx: !CPUID_EXT_FEATURES_ECX_SVM,
+                    ..CpuidRegs::default()
+                },
+                _ => panic!("must not query Fn8000_000A when SVM ECX[2] is 0"),
+            }
+        });
+        assert!(!supported);
+        assert_eq!(leaves, [CPUID_EXT_MAX_LEAF, CPUID_EXT_FEATURES_LEAF]);
+    }
+
+    // SVM present, Fn8000_000A EDX[6] clear vs set.
+    for (edx, expected) in [
+        (0u32, false),
+        (!CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID, false),
+        (CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID, true),
+        (0x000F_A47F, true), // typical AMD Zen SVM features EDX (NP | LbrVirt | FlushByAsid | ...)
+        (u32::MAX, true),
+    ] {
+        let mut leaves = Vec::new();
+        let supported = Amd::probe_flush_by_asid_with(|leaf| {
+            leaves.push(leaf);
+            match leaf {
+                CPUID_EXT_MAX_LEAF => CpuidRegs {
+                    eax: 0x8000_0021,
+                    ..CpuidRegs::default()
+                },
+                CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                    ecx: CPUID_EXT_FEATURES_ECX_SVM,
+                    ..CpuidRegs::default()
+                },
+                CPUID_SVM_FEATURES_LEAF => CpuidRegs {
+                    edx,
+                    ..CpuidRegs::default()
+                },
+                _ => panic!("unexpected CPUID leaf {leaf:#x}"),
+            }
+        });
+        assert_eq!(supported, expected);
+        assert_eq!(
+            leaves,
+            [
+                CPUID_EXT_MAX_LEAF,
+                CPUID_EXT_FEATURES_LEAF,
+                CPUID_SVM_FEATURES_LEAF,
+            ]
+        );
+    }
+
+    // 3. Cached init_with -> flush_slat_cache_in_vmcb end-to-end VMCB selection.
+    let _amd_guard = AmdGlobalsGuard::acquire();
+    assert!(!Amd::flush_by_asid_supported());
+    assert_eq!(Amd::tlb_flush_control(), TlbControl::FLUSH_ENTIRE_TLB);
+
+    let mut gadget_src = [0x90u8; VMCB_GADGET_SRC_LEN];
+    gadget_src[VMCB_GADGET_DEREF_CHECK_OFFSET] = VMCB_GADGET_DEREF_MARKER;
+    let bi = BootInfo {
+        vmcb_gadget: gadget_src.as_mut_ptr(),
+        ..BootInfo::default()
+    };
+
+    let mut init_vmcb = zeroed_vmcb();
+    init_vmcb.control.pad_two.fill(0xAA);
+    init_vmcb.control.pad_three.fill(0x55);
+    let vmcb_cell = UnsafeCell::new(init_vmcb);
+    let vmcb_ptr: *mut Vmcb = vmcb_cell.get();
+
+    // FlushByAsid supported -> selects FLUSH_GUEST_TLB_ENTRIES (0x03).
+    // SAFETY: `gadget_src` is 26 initialized bytes; serialized under `AmdGlobalsGuard`.
+    unsafe {
+        Amd::init_with(&bi, |leaf| match leaf {
+            CPUID_EXT_MAX_LEAF => CpuidRegs {
+                eax: CPUID_SVM_FEATURES_LEAF,
+                ..CpuidRegs::default()
+            },
+            CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                ecx: CPUID_EXT_FEATURES_ECX_SVM,
+                ..CpuidRegs::default()
+            },
+            CPUID_SVM_FEATURES_LEAF => CpuidRegs {
+                edx: CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID,
+                ..CpuidRegs::default()
+            },
+            _ => CpuidRegs::default(),
+        });
+    }
+    assert!(Amd::flush_by_asid_supported());
+    assert_eq!(
+        Amd::tlb_flush_control(),
+        TlbControl::FLUSH_GUEST_TLB_ENTRIES
+    );
+
+    // SAFETY: `vmcb_ptr` points to our exclusive live local `UnsafeCell<Vmcb>`.
+    unsafe {
+        for initial in [
+            TlbControl::DO_NOT_FLUSH,
+            TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES,
+            TlbControl::FLUSH_GUEST_TLB_ENTRIES,
+        ] {
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_cache_in_vmcb(vmcb_ptr);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_GUEST_TLB_ENTRIES
+            );
+        }
+
+        // Already-pending FLUSH_ENTIRE_TLB (0x01) must be preserved, never downgraded to 0x03.
+        addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(TlbControl::FLUSH_ENTIRE_TLB);
+        Amd::flush_slat_cache_in_vmcb(vmcb_ptr);
+        assert_eq!(
+            addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+            TlbControl::FLUSH_ENTIRE_TLB
+        );
+    }
+
+    // FlushByAsid unsupported -> falls back to FLUSH_ENTIRE_TLB (0x01).
+    // SAFETY: `gadget_src` is 26 initialized bytes; serialized under `AmdGlobalsGuard`.
+    unsafe {
+        Amd::init_with(&bi, |leaf| match leaf {
+            CPUID_EXT_MAX_LEAF => CpuidRegs {
+                eax: CPUID_SVM_FEATURES_LEAF,
+                ..CpuidRegs::default()
+            },
+            CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                ecx: CPUID_EXT_FEATURES_ECX_SVM,
+                ..CpuidRegs::default()
+            },
+            CPUID_SVM_FEATURES_LEAF => CpuidRegs {
+                edx: !CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID,
+                ..CpuidRegs::default()
+            },
+            _ => CpuidRegs::default(),
+        });
+    }
+    assert!(!Amd::flush_by_asid_supported());
+    assert_eq!(Amd::tlb_flush_control(), TlbControl::FLUSH_ENTIRE_TLB);
+
+    // SAFETY: `vmcb_ptr` points to our exclusive live local `UnsafeCell<Vmcb>`.
+    unsafe {
+        for initial in [
+            TlbControl::DO_NOT_FLUSH,
+            TlbControl::FLUSH_GUEST_TLB_ENTRIES,
+            TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES,
+        ] {
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_cache_in_vmcb(vmcb_ptr);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_ENTIRE_TLB
+            );
+        }
+        assert_eq!(
+            addr_of!((*vmcb_ptr).control.pad_two).read_volatile(),
+            [0xAA; 0x4C]
+        );
+        assert_eq!(
+            addr_of!((*vmcb_ptr).control.pad_three).read_volatile(),
+            [0x55; 0x13]
+        );
+    }
+}
+
+#[test]
+fn intel_invept_cap_probe_descriptor_and_flush_plan() {
+    const HV_EPTP: Cr3 = Cr3::from_raw(0x0000_0001_2345_601E); // WB (6) | 4-level walk (3 << 3)
+    const SH_EPTP: Cr3 = Cr3::from_raw(0x0000_0009_8765_401E);
+    const ZERO_CR3: Cr3 = Cr3::from_raw(0);
+
+    // 1. Const & runtime bit-25 decode, InveptType selection, descriptor build, and flush plan.
+    const CAP_ZERO: bool = Intel::decode_single_context_invept(0);
+    const CAP_BIT25: bool =
+        Intel::decode_single_context_invept(IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT);
+    const CAP_ALL_EXCEPT_BIT25: bool =
+        Intel::decode_single_context_invept(!IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT);
+    const CAP_REALISTIC_INVEPT: bool =
+        Intel::decode_single_context_invept((1u64 << 20) | (1u64 << 25) | (1u64 << 26));
+    const CAP_ALL: bool = Intel::decode_single_context_invept(u64::MAX);
+
+    const TYPE_SINGLE: InveptType = Intel::select_invept_type(true);
+    const TYPE_ALL: InveptType = Intel::select_invept_type(false);
+    const DESC_SINGLE: InveptDescriptor =
+        Intel::build_invept_descriptor(InveptType::SingleContext, HV_EPTP);
+    const DESC_ALL: InveptDescriptor =
+        Intel::build_invept_descriptor(InveptType::AllContext, HV_EPTP);
+
+    const PLAN_FALLBACK: InveptPlan = Intel::plan_slat_flush(false, HV_EPTP, SH_EPTP);
+    const PLAN_UNINIT_HV: InveptPlan = Intel::plan_slat_flush(true, ZERO_CR3, ZERO_CR3);
+    const PLAN_UNINIT_HV_WITH_SH: InveptPlan = Intel::plan_slat_flush(true, ZERO_CR3, SH_EPTP);
+    const PLAN_HV_ONLY: InveptPlan = Intel::plan_slat_flush(true, HV_EPTP, ZERO_CR3);
+    const PLAN_DEDUP: InveptPlan = Intel::plan_slat_flush(true, HV_EPTP, HV_EPTP);
+    const PLAN_BOTH: InveptPlan = Intel::plan_slat_flush(true, HV_EPTP, SH_EPTP);
+
+    const _: () = {
+        assert!(!CAP_ZERO);
+        assert!(CAP_BIT25);
+        assert!(!CAP_ALL_EXCEPT_BIT25);
+        assert!(CAP_REALISTIC_INVEPT);
+        assert!(CAP_ALL);
+
+        assert!(TYPE_SINGLE as u32 == 1);
+        assert!(TYPE_ALL as u32 == 2);
+        assert!(DESC_SINGLE.ept_pointer == 0x0000_0001_2345_601E);
+        assert!(DESC_SINGLE.reserved == 0);
+        assert!(DESC_ALL.ept_pointer == 0);
+        assert!(DESC_ALL.reserved == 0);
+
+        assert!(matches!(
+            PLAN_FALLBACK,
+            InveptPlan::AllContext(InveptDescriptor {
+                ept_pointer: 0,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_UNINIT_HV,
+            InveptPlan::AllContext(InveptDescriptor {
+                ept_pointer: 0,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_UNINIT_HV_WITH_SH,
+            InveptPlan::AllContext(InveptDescriptor {
+                ept_pointer: 0,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_HV_ONLY,
+            InveptPlan::Single(InveptDescriptor {
+                ept_pointer: 0x0000_0001_2345_601E,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_DEDUP,
+            InveptPlan::Single(InveptDescriptor {
+                ept_pointer: 0x0000_0001_2345_601E,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_BOTH,
+            InveptPlan::Both(
+                InveptDescriptor {
+                    ept_pointer: 0x0000_0001_2345_601E,
+                    reserved: 0
+                },
+                InveptDescriptor {
+                    ept_pointer: 0x0000_0009_8765_401E,
+                    reserved: 0
+                }
+            )
+        ));
+    };
+
+    assert!(!CAP_ZERO);
+    assert!(CAP_BIT25);
+    assert!(!CAP_ALL_EXCEPT_BIT25);
+    assert!(CAP_REALISTIC_INVEPT);
+    assert!(CAP_ALL);
+    assert_eq!(TYPE_SINGLE, InveptType::SingleContext);
+    assert_eq!(TYPE_ALL, InveptType::AllContext);
+    assert_eq!(DESC_SINGLE, InveptDescriptor::new(HV_EPTP.raw()));
+    assert_eq!(DESC_ALL, InveptDescriptor::default());
+
+    // 2. MSR existence precondition checks in `probe_ept_vpid_cap_with`.
+    // 2a. CPUID.01H:ECX[5] (VMX) clear -> zero MSR reads, returns 0.
+    let mut msrs_read = Vec::new();
+    let cap = Intel::probe_ept_vpid_cap_with(
+        || !CPUID_01_ECX_VMX,
+        |msr| {
+            msrs_read.push(msr);
+            u64::MAX
+        },
+    );
+    assert_eq!(cap, 0);
+    assert!(msrs_read.is_empty());
+
+    // 2b. IA32_VMX_PROCBASED_CTLS[63] clear -> reads only 0x482, returns 0.
+    msrs_read.clear();
+    let cap = Intel::probe_ept_vpid_cap_with(
+        || CPUID_01_ECX_VMX,
+        |msr| {
+            msrs_read.push(msr);
+            match msr {
+                IA32_VMX_PROCBASED_CTLS => !IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+                _ => panic!("must not read MSR {msr:#x} when secondary controls unsupported"),
+            }
+        },
+    );
+    assert_eq!(cap, 0);
+    assert_eq!(msrs_read, [IA32_VMX_PROCBASED_CTLS]);
+
+    // 2c. IA32_VMX_PROCBASED_CTLS2 EPT (bit 33) and VPID (bit 37) both clear -> stops at 0x48B.
+    msrs_read.clear();
+    let cap = Intel::probe_ept_vpid_cap_with(
+        || CPUID_01_ECX_VMX,
+        |msr| {
+            msrs_read.push(msr);
+            match msr {
+                IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+                IA32_VMX_PROCBASED_CTLS2 => {
+                    !(IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT | IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID)
+                }
+                _ => panic!("must not read MSR 0x48C when neither EPT nor VPID is advertised"),
+            }
+        },
+    );
+    assert_eq!(cap, 0);
+    assert_eq!(
+        msrs_read,
+        [IA32_VMX_PROCBASED_CTLS, IA32_VMX_PROCBASED_CTLS2]
+    );
+
+    // 2d. EPT-only, VPID-only, and both set -> reads [0x482, 0x48B, 0x48C] and returns 0x48C value.
+    for ctls2_bits in [
+        IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+        IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID,
+        IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT | IA32_VMX_PROCBASED_CTLS2_ENABLE_VPID,
+    ] {
+        msrs_read.clear();
+        let expected_cap = 0x0000_0F01_0611_4141u64; // realistic Intel EPT/VPID cap (includes bit 25)
+        let cap = Intel::probe_ept_vpid_cap_with(
+            || CPUID_01_ECX_VMX,
+            |msr| {
+                msrs_read.push(msr);
+                match msr {
+                    IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+                    IA32_VMX_PROCBASED_CTLS2 => ctls2_bits,
+                    IA32_VMX_EPT_VPID_CAP => expected_cap,
+                    _ => panic!("unexpected MSR {msr:#x}"),
+                }
+            },
+        );
+        assert_eq!(cap, expected_cap);
+        assert_eq!(
+            msrs_read,
+            [
+                IA32_VMX_PROCBASED_CTLS,
+                IA32_VMX_PROCBASED_CTLS2,
+                IA32_VMX_EPT_VPID_CAP,
+            ]
+        );
+    }
+
+    // 3. Cached `Intel::init_with` -> `Intel::flush_slat_cache_with` end-to-end dispatch.
+    let _intel_guard = IntelGlobalsGuard::acquire();
+    assert!(!Intel::single_context_invept_supported());
+
+    let record_flush = |hv: Cr3, sh: Cr3| -> Vec<(InveptType, InveptDescriptor)> {
+        let mut calls = Vec::new();
+        Intel::flush_slat_cache_with(hv, sh, |ty, desc| calls.push((ty, *desc)));
+        calls
+    };
+
+    // Before init: conservative fallback to AllContext with zero descriptor.
+    assert_eq!(
+        record_flush(HV_EPTP, SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+
+    let default_bi = BootInfo::default();
+
+    // Init with single-context INVEPT supported (bit 25 = 1).
+    Intel::init_with(
+        &default_bi,
+        || CPUID_01_ECX_VMX,
+        |msr| match msr {
+            IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+            IA32_VMX_PROCBASED_CTLS2 => IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+            IA32_VMX_EPT_VPID_CAP => IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT,
+            _ => 0,
+        },
+    );
+    assert!(Intel::single_context_invept_supported());
+
+    // HYPERV only (SHADOW unpublished = 0) -> single SingleContext call with HYPERV EPTP.
+    assert_eq!(
+        record_flush(HV_EPTP, ZERO_CR3),
+        [(
+            InveptType::SingleContext,
+            InveptDescriptor::new(HV_EPTP.raw())
+        )]
+    );
+    // Distinct HYPERV and SHADOW -> two SingleContext calls in order (HYPERV then SHADOW).
+    assert_eq!(
+        record_flush(HV_EPTP, SH_EPTP),
+        [
+            (
+                InveptType::SingleContext,
+                InveptDescriptor::new(HV_EPTP.raw())
+            ),
+            (
+                InveptType::SingleContext,
+                InveptDescriptor::new(SH_EPTP.raw())
+            ),
+        ]
+    );
+    // Equal HYPERV and SHADOW -> deduplicated to one SingleContext call.
+    assert_eq!(
+        record_flush(HV_EPTP, HV_EPTP),
+        [(
+            InveptType::SingleContext,
+            InveptDescriptor::new(HV_EPTP.raw())
+        )]
+    );
+    // Unpublished HYPERV (0) -> fails safe to AllContext even when bit 25 is set.
+    assert_eq!(
+        record_flush(ZERO_CR3, ZERO_CR3),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+    assert_eq!(
+        record_flush(ZERO_CR3, SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+
+    // Init with bit 25 clear (even with bit 20 INVEPT + bit 26 AllContext set) -> fallback AllContext.
+    Intel::init_with(
+        &default_bi,
+        || CPUID_01_ECX_VMX,
+        |msr| match msr {
+            IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+            IA32_VMX_PROCBASED_CTLS2 => IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+            IA32_VMX_EPT_VPID_CAP => (1u64 << 20) | (1u64 << 26),
+            _ => 0,
+        },
+    );
+    assert!(!Intel::single_context_invept_supported());
+    assert_eq!(
+        record_flush(HV_EPTP, SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+    assert_eq!(
+        record_flush(HV_EPTP, ZERO_CR3),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+}
+
+#[test]
+fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
+    // Serialize access to process-global AMD (`VMCB_GADGET`, `FLUSH_BY_ASID`) and Intel
+    // (`SINGLE_CONTEXT_INVEPT`) statics, asserting clean defaults strictly before arming
+    // unwind-safe teardown guards. No privileged Ring 0 MSR (`rdmsr`), Ring -1 VMX/INVEPT, or
+    // AMD gadget execution (`Amd::vmcb`) is invoked on host/Miri.
+    let _amd_guard = AmdGlobalsGuard::acquire();
+    let _intel_guard = IntelGlobalsGuard::acquire();
+
+    // 1. Intel::init_with updates ONLY `SINGLE_CONTEXT_INVEPT` and leaves `VMCB_GADGET` untouched.
+    let default_bi = BootInfo::default();
+    Intel::init_with(
+        &default_bi,
+        || CPUID_01_ECX_VMX,
+        |msr| match msr {
+            IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+            IA32_VMX_PROCBASED_CTLS2 => IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+            IA32_VMX_EPT_VPID_CAP => IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT,
+            _ => 0,
+        },
+    );
+    assert!(Intel::single_context_invept_supported());
+    // SAFETY: Serialized under `AMD_GLOBALS_TEST_LOCK`.
     assert_eq!(
         unsafe { amd_test_support::read_gadget() },
         [0u8; VMCB_GADGET_SIZE]
     );
+    assert!(!Amd::flush_by_asid_supported());
 
-    // 2. Amd::init with synthetic bytes (marker == 0x08, bytes 23..25 deliberately uninitialized).
+    // 2. Amd::init_with with synthetic bytes (marker == 0x08, bytes 23..25 deliberately
+    //    uninitialized for Miri) + FlushByAsid enabled.
     let mut partial_deref = [MaybeUninit::<u8>::uninit(); VMCB_GADGET_SRC_LEN];
     for (i, slot) in partial_deref
         .iter_mut()
@@ -1857,9 +2628,25 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
     };
     // SAFETY: `partial_deref` has bytes 0..23 and [25] initialized; serialized under lock;
     // gadget is never executed on host.
-    unsafe { Amd::init(&bi_deref) };
+    unsafe {
+        Amd::init_with(&bi_deref, |leaf| match leaf {
+            CPUID_EXT_MAX_LEAF => CpuidRegs {
+                eax: CPUID_SVM_FEATURES_LEAF,
+                ..CpuidRegs::default()
+            },
+            CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                ecx: CPUID_EXT_FEATURES_ECX_SVM,
+                ..CpuidRegs::default()
+            },
+            CPUID_SVM_FEATURES_LEAF => CpuidRegs {
+                edx: CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID,
+                ..CpuidRegs::default()
+            },
+            _ => CpuidRegs::default(),
+        });
+    }
 
-    // SAFETY: Serialized under `VMCB_GADGET_TEST_LOCK`.
+    // SAFETY: Serialized under `AMD_GLOBALS_TEST_LOCK`.
     let after_deref = unsafe { amd_test_support::read_gadget() };
     for (i, &byte) in after_deref[..VMCB_GADGET_PREFIX_LEN].iter().enumerate() {
         assert_eq!(byte, (0x20 + i) as u8);
@@ -1868,8 +2655,14 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
         &after_deref[VMCB_GADGET_PREFIX_LEN..],
         &VMCB_GADGET_DEREF_RET
     );
+    assert!(Amd::flush_by_asid_supported());
+    assert_eq!(
+        Amd::tlb_flush_control(),
+        TlbControl::FLUSH_GUEST_TLB_ENTRIES
+    );
 
-    // 3. `<Amd as ArchBackend>::init` with plain-ret marker overwrites prefix & clears stale tail.
+    // 3. Second Amd::init_with with plain-ret marker and FlushByAsid disabled overwrites prefix,
+    //    clears stale tail bytes, and flips cached FlushByAsid back to fallback (0x01).
     let mut synthetic_plain = [0xCCu8; VMCB_GADGET_SRC_LEN];
     for (i, slot) in synthetic_plain
         .iter_mut()
@@ -1886,9 +2679,11 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
     };
     // SAFETY: `synthetic_plain` is a live 26-byte initialized array; serialized under lock;
     // gadget is never executed on host.
-    unsafe { <Amd as ArchBackend>::init(&bi_plain) };
+    unsafe {
+        Amd::init_with(&bi_plain, |_| CpuidRegs::default());
+    }
 
-    // SAFETY: Serialized under `VMCB_GADGET_TEST_LOCK`.
+    // SAFETY: Serialized under `AMD_GLOBALS_TEST_LOCK`.
     let after_plain = unsafe { amd_test_support::read_gadget() };
     for (i, &byte) in after_plain[..VMCB_GADGET_PREFIX_LEN].iter().enumerate() {
         assert_eq!(byte, (0x60 + i) as u8);
@@ -1897,38 +2692,36 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
         &after_plain[VMCB_GADGET_PREFIX_LEN..],
         &[VMCB_GADGET_PLAIN_RET, 0, 0, 0]
     );
+    assert!(!Amd::flush_by_asid_supported());
+    assert_eq!(Amd::tlb_flush_control(), TlbControl::FLUSH_ENTIRE_TLB);
 
-    // 4. Module-level `arch::init` forwards to active `Arch::init`.
-    let mut synthetic_active = [0x99u8; VMCB_GADGET_SRC_LEN];
-    for (i, slot) in synthetic_active
-        .iter_mut()
-        .enumerate()
-        .take(VMCB_GADGET_PREFIX_LEN)
+    // 4. Bounded native-only non-invoked function-pointer retention block pinning the real
+    //    hardware `init` / `flush_slat_cache` / `cpuid` entrypoints without invoking Ring 0
+    //    `rdmsr`, Ring -1 `invept`, or `VMCB_GADGET` on host.
+    #[cfg(not(miri))]
     {
-        *slot = (0xA0 + i) as u8;
-    }
-    synthetic_active[VMCB_GADGET_DEREF_CHECK_OFFSET] = VMCB_GADGET_DEREF_MARKER;
+        let intel_init_fn: unsafe fn(&BootInfo) = Intel::init;
+        let intel_trait_init_fn: unsafe fn(&BootInfo) = <Intel as ArchBackend>::init;
+        let amd_init_fn: unsafe fn(&BootInfo) = Amd::init;
+        let amd_trait_init_fn: unsafe fn(&BootInfo) = <Amd as ArchBackend>::init;
+        let active_init_fn: unsafe fn(&BootInfo) = arch_init;
+        let intel_flush_fn: unsafe fn() = Intel::flush_slat_cache;
+        let amd_flush_fn: unsafe fn() = Amd::flush_slat_cache;
+        let active_flush_fn: unsafe fn() = arch_flush_slat_cache;
+        let amd_cpuid_fn: fn(u32) -> CpuidRegs = Amd::cpuid;
 
-    let bi_active = BootInfo {
-        vmcb_gadget: synthetic_active.as_mut_ptr(),
-        ..BootInfo::default()
-    };
-    // SAFETY: `synthetic_active` is a live 26-byte initialized array; serialized under lock;
-    // gadget is never executed on host.
-    unsafe { arch_init(&bi_active) };
-
-    // SAFETY: Serialized under `VMCB_GADGET_TEST_LOCK`.
-    let after_active = unsafe { amd_test_support::read_gadget() };
-    #[cfg(feature = "intel")]
-    assert_eq!(after_active, after_plain);
-    #[cfg(feature = "amd")]
-    {
-        for (i, &byte) in after_active[..VMCB_GADGET_PREFIX_LEN].iter().enumerate() {
-            assert_eq!(byte, (0xA0 + i) as u8);
+        for ptr in [
+            core::hint::black_box(intel_init_fn as *const ()),
+            core::hint::black_box(intel_trait_init_fn as *const ()),
+            core::hint::black_box(amd_init_fn as *const ()),
+            core::hint::black_box(amd_trait_init_fn as *const ()),
+            core::hint::black_box(active_init_fn as *const ()),
+            core::hint::black_box(intel_flush_fn as *const ()),
+            core::hint::black_box(amd_flush_fn as *const ()),
+            core::hint::black_box(active_flush_fn as *const ()),
+            core::hint::black_box(amd_cpuid_fn as *const ()),
+        ] {
+            assert!(!ptr.is_null());
         }
-        assert_eq!(
-            &after_active[VMCB_GADGET_PREFIX_LEN..],
-            &VMCB_GADGET_DEREF_RET
-        );
     }
 }

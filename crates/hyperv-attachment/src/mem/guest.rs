@@ -8,8 +8,26 @@
 //! presence semantics (`docs/PORTING.md` §5 #12).
 
 use crate::arch::defs::{PAGE_MASK, PAGE_SIZE, PhysAddr};
-use crate::mem::{copy_virt_with, map_phys, translate_slat, translate_va_with};
+use crate::mem::{
+    copy_virt_with, map_phys, translate_slat, translate_slat_with, translate_va_with,
+};
+use crate::sync::SyncCell;
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use ia32::cr::Cr3;
+use shared::boot_info::{BootInfo, MAX_RAM_RANGES, PhysRange};
+use shared::hypercall::{
+    HcMemStatus, MAX_MEM_OP_LEN, MEM_OP_FLAG_MASK, MEM_OP_FLAG_PHYSICAL, MemOpRequest,
+    MemOpResponse,
+};
+
+/// Upper exclusive bound of the attachment's `PML4[255]` physical identity map (512 GiB).
+pub const IDENTITY_MAP_LIMIT: u64 = 1u64 << 39;
+
+/// Upper exclusive bound of 48-bit physical addresses walked by 4-level SLAT paging.
+const PHYS_48_LIMIT: u64 = 1u64 << 48;
+
+/// Bit 47 (sign bit for 48-bit x86-64 canonical virtual addresses).
+const CANONICAL_SIGN_BIT: u64 = 1u64 << 47;
 
 /// Translate a guest physical address through `slat_cr3` and return its host
 /// identity-mapped pointer, or null when unmapped (or when the resolved host
@@ -486,11 +504,1031 @@ pub unsafe fn write_virt(
     }
 }
 
+/// Returns `true` iff `va` is a canonical 48-bit x86-64 virtual address
+/// (bits `[63:48]` are sign-extended copies of bit 47).
+#[must_use]
+#[inline]
+pub const fn is_canonical_va(va: u64) -> bool {
+    (((va as i64) << 16) >> 16) as u64 == va
+}
+
+/// Returns `true` iff `[start, start + len)` (with `len >= 1`) lies entirely within a single
+/// canonical 48-bit virtual half without `u64` overflow or crossing the non-canonical hole.
+#[must_use]
+#[inline]
+pub const fn is_valid_va_range(start: u64, len: u64) -> bool {
+    if len == 0 || !is_canonical_va(start) {
+        return false;
+    }
+    let Some(last) = start.checked_add(len - 1) else {
+        return false;
+    };
+    is_canonical_va(last) && ((start ^ last) & CANONICAL_SIGN_BIT) == 0
+}
+
+/// Returns `true` iff `[start, start + len)` (with `len >= 1`) does not overflow `u64` and stays
+/// strictly below the 512 GiB physical identity-map ceiling ([`IDENTITY_MAP_LIMIT`]).
+#[must_use]
+#[inline]
+pub const fn is_valid_gpa_range(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    match start.checked_add(len) {
+        Some(end) => end <= IDENTITY_MAP_LIMIT,
+        None => false,
+    }
+}
+
+/// Validates a [`MemOpRequest`] before any guest or SLAT page-table walk or backend call.
+///
+/// Validation order:
+/// 1. `flags`: rejects any unknown bits outside [`MEM_OP_FLAG_MASK`] with
+///    [`HcMemStatus::InvalidFlags`].
+/// 2. `len`: requires `1..=MAX_MEM_OP_LEN` (`1..=65536`), otherwise
+///    [`HcMemStatus::InvalidLength`].
+/// 3. `buf_va`: `[buf_va, buf_va + len)` must be a non-wrapping canonical 48-bit virtual range
+///    without crossing the non-canonical hole, otherwise [`HcMemStatus::InvalidAddress`].
+/// 4. `target_addr`:
+///    - When [`MEM_OP_FLAG_PHYSICAL`] is set: `[target_addr, target_addr + len)` must be a
+///      non-wrapping GPA range strictly `< 512 GiB` ([`IDENTITY_MAP_LIMIT`]).
+///    - Otherwise (virtual mode): `[target_addr, target_addr + len)` must be a non-wrapping
+///      canonical 48-bit virtual range without crossing the non-canonical hole.
+#[inline]
+pub const fn validate_mem_op_request(req: MemOpRequest) -> Result<(), HcMemStatus> {
+    if (req.flags & !MEM_OP_FLAG_MASK) != 0 {
+        return Err(HcMemStatus::InvalidFlags);
+    }
+    if req.len == 0 || req.len > MAX_MEM_OP_LEN {
+        return Err(HcMemStatus::InvalidLength);
+    }
+    if !is_valid_va_range(req.buf_va, req.len) {
+        return Err(HcMemStatus::InvalidAddress);
+    }
+    let target_ok = if (req.flags & MEM_OP_FLAG_PHYSICAL) != 0 {
+        is_valid_gpa_range(req.target_addr, req.len)
+    } else {
+        is_valid_va_range(req.target_addr, req.len)
+    };
+    if !target_ok {
+        return Err(HcMemStatus::InvalidAddress);
+    }
+    Ok(())
+}
+
+/// Maps a 4 KiB-aligned host physical page-table address strictly within `(0, IDENTITY_MAP_LIMIT)`,
+/// returning null (stopping the walk before dereference) for physical address `0`, unaligned
+/// addresses, or any 4 KiB page reaching or exceeding 512 GiB.
+#[inline]
+fn map_hpa_table_bounded(pa: usize) -> *const u64 {
+    let pa_u64 = pa as u64;
+    if pa_u64 == 0
+        || !pa_u64.is_multiple_of(PAGE_SIZE as u64)
+        || pa_u64
+            .checked_add(PAGE_SIZE as u64)
+            .is_none_or(|end| end > IDENTITY_MAP_LIMIT)
+    {
+        return core::ptr::null();
+    }
+    map_phys::<u64>(pa).cast_const()
+}
+
+/// Walks the platform SLAT (`slat_cr3`) for `gpa` while ensuring every intermediate SLAT table
+/// HPA (`[pa, pa + PAGE_SIZE)`) and the resulting leaf HPA lie strictly below
+/// [`IDENTITY_MAP_LIMIT`] (512 GiB) before any dereference.
+///
+/// Uses volatile page-table reads via [`translate_slat_with`] and returns `0` on unmapped entry,
+/// physical-zero sentinel, out-of-range 48-bit GPA, or any intermediate/leaf HPA `>= 512 GiB`.
+///
+/// # Safety
+/// - `slat_cr3` must reference a live SLAT hierarchy matching the compiled architecture feature
+///   (`intel` EPT or `amd` NPT) whose reachable tables within `(0, IDENTITY_MAP_LIMIT)` are mapped
+///   through the attachment's identity map, 4 KiB-aligned, initialized (512 `u64` entries), and
+///   free of data races and conflicting Rust borrows.
+#[must_use]
+#[inline]
+pub unsafe fn translate_slat_bounded(slat_cr3: Cr3, gpa: u64) -> PhysAddr {
+    if gpa >= PHYS_48_LIMIT {
+        return 0;
+    }
+    // SAFETY: `map_hpa_table_bounded` enforces `0 < pa` and `pa + PAGE_SIZE <= IDENTITY_MAP_LIMIT`
+    // before any volatile read inside `translate_slat_with`; caller guarantees live, aligned,
+    // race-free SLAT tables within the identity map.
+    let hpa = unsafe { translate_slat_with(slat_cr3, gpa as usize, map_hpa_table_bounded) };
+    if hpa == 0 || hpa >= IDENTITY_MAP_LIMIT {
+        0
+    } else {
+        hpa
+    }
+}
+
+/// Translates a 4 KiB guest page-table GPA through `slat_cr3`, enforcing `< 512 GiB` on every
+/// intermediate SLAT table HPA and on the resulting 4 KiB guest table HPA before returning a
+/// non-null identity-mapped pointer.
+///
+/// # Safety
+/// Same SLAT preconditions as [`translate_slat_bounded`].
+#[inline]
+unsafe fn map_gpa_table_with_slat_bounded(slat_cr3: Cr3, table_gpa: usize) -> *const u64 {
+    // SAFETY: Caller guarantees live SLAT tables within the identity map.
+    let hpa = unsafe { translate_slat_bounded(slat_cr3, table_gpa as u64) };
+    if hpa == 0
+        || !hpa.is_multiple_of(PAGE_SIZE as u64)
+        || hpa
+            .checked_add(PAGE_SIZE as u64)
+            .is_none_or(|end| end > IDENTITY_MAP_LIMIT)
+    {
+        return core::ptr::null();
+    }
+    map_phys::<u64>(hpa as usize).cast_const()
+}
+
+/// Translates a canonical 48-bit guest virtual address through `guest_cr3` (ordinary x86-64
+/// paging) and `slat_cr3` (platform SLAT), enforcing `< 512 GiB` ([`IDENTITY_MAP_LIMIT`]) on
+/// every intermediate SLAT table HPA and every guest page-table HPA before dereferencing.
+///
+/// Uses volatile page-table reads via [`translate_va_with`] and returns `0` on non-canonical VA,
+/// unmapped entry, physical-zero sentinel, or out-of-bounds intermediate HPA.
+///
+/// # Safety
+/// - `slat_cr3` must satisfy [`translate_slat_bounded`].
+/// - Every mapped guest page table whose resolved HPA lies within `(0, IDENTITY_MAP_LIMIT)` must
+///   reference 512 initialized, 8-byte-aligned `u64` entries, remain alive and race-free for each
+///   volatile read, and carry no conflicting Rust `&mut` borrows.
+#[must_use]
+#[inline]
+pub unsafe fn translate_va_with_slat_bounded(guest_cr3: Cr3, slat_cr3: Cr3, va: u64) -> PhysAddr {
+    if !is_canonical_va(va) {
+        return 0;
+    }
+    // SAFETY: Every guest table GPA is translated through `map_gpa_table_with_slat_bounded`, which
+    // bounds all intermediate SLAT and guest table HPAs to `(0, IDENTITY_MAP_LIMIT)` before any
+    // volatile read inside `translate_va_with`.
+    unsafe {
+        translate_va_with(guest_cr3, va as usize, |table_gpa| {
+            // SAFETY: Forwarded SLAT table invariants from caller.
+            map_gpa_table_with_slat_bounded(slat_cr3, table_gpa)
+        })
+    }
+}
+
+/// Half-open host physical address interval `[start, end)` (`start < end` when non-empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysGuardRange {
+    pub start: PhysAddr,
+    pub end: PhysAddr,
+}
+
+impl PhysGuardRange {
+    /// Empty physical range (`[0, 0)`), matching no addresses.
+    pub const EMPTY: Self = Self { start: 0, end: 0 };
+
+    /// Constructs a half-open range `[start, end)`, collapsing inverted/empty spans to [`Self::EMPTY`].
+    #[must_use]
+    #[inline]
+    pub const fn from_start_end(start: PhysAddr, end: PhysAddr) -> Self {
+        if start < end {
+            Self { start, end }
+        } else {
+            Self::EMPTY
+        }
+    }
+
+    /// Converts a `BootInfo` [`PhysRange`] (`base`, `size`) into a half-open [`PhysGuardRange`].
+    ///
+    /// Zero-size ranges map to [`Self::EMPTY`]. If `base + size` overflows `u64`, `end` saturates
+    /// to `u64::MAX` (fail-closed) so an overflowing descriptor never silently disables protection.
+    #[must_use]
+    #[inline]
+    pub const fn from_phys_range(range: PhysRange) -> Self {
+        if range.size == 0 {
+            return Self::EMPTY;
+        }
+        let start = range.base as u64;
+        let end = match start.checked_add(range.size as u64) {
+            Some(end) => end,
+            None => u64::MAX,
+        };
+        Self { start, end }
+    }
+
+    /// Returns `true` when this range covers zero bytes.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    /// Returns `true` iff non-empty `[addr, addr + len)` overlaps `self`, or if `addr + len`
+    /// overflows `u64` (fail-closed).
+    #[must_use]
+    #[inline]
+    pub const fn overlaps(self, addr: u64, len: u64) -> bool {
+        if len == 0 || self.is_empty() {
+            return false;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return true;
+        };
+        addr < self.end && self.start < end
+    }
+}
+
+/// Returns `true` iff `ram_ranges` contains at least one non-empty range.
+#[must_use]
+#[inline]
+const fn has_any_nonempty_range(ram_ranges: &[PhysGuardRange]) -> bool {
+    let mut i = 0usize;
+    while i < ram_ranges.len() {
+        if !ram_ranges[i].is_empty() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` iff every byte of non-empty `[addr, addr + len)` is covered by the union of
+/// `ram_ranges` (handling unsorted, overlapping, and adjacent contiguous descriptors with zero
+/// allocation).
+#[must_use]
+#[inline]
+pub const fn is_covered_by_ram(ram_ranges: &[PhysGuardRange], addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let Some(target_end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cursor = addr;
+    let mut steps = 0usize;
+    while cursor < target_end && steps <= ram_ranges.len() {
+        let mut best_end = cursor;
+        let mut i = 0usize;
+        while i < ram_ranges.len() {
+            let r = ram_ranges[i];
+            if !r.is_empty() && r.start <= cursor && r.end > best_end {
+                best_end = r.end;
+                if best_end >= target_end {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        if best_end == cursor {
+            return false;
+        }
+        cursor = best_end;
+        steps += 1;
+    }
+    cursor >= target_end
+}
+
+/// Physical-memory access policy enforced by [`mem_read`] and [`mem_write`].
+///
+/// Rejects any physical range overlapping:
+/// - `heap_range`: the attachment's own `BootInfo::heap_range` (DLL image + page/slab/SLAT arena),
+/// - `boot_img`: the `BootInfo::boot_img` firmware boot loader physical range.
+///
+/// When `ram_ranges` is `Some(map)` (platform memory map available), additionally requires
+/// every byte of the resolved physical range to lie within usable RAM in `map` (rejecting
+/// non-RAM/MMIO ranges).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhysMemGuard<'a> {
+    pub heap_range: PhysGuardRange,
+    pub boot_img: PhysGuardRange,
+    pub ram_ranges: Option<&'a [PhysGuardRange]>,
+}
+
+impl<'a> PhysMemGuard<'a> {
+    /// Guard with no configured protected ranges and no platform RAM map.
+    pub const UNRESTRICTED: Self = Self {
+        heap_range: PhysGuardRange::EMPTY,
+        boot_img: PhysGuardRange::EMPTY,
+        ram_ranges: None,
+    };
+
+    /// Constructs a guard from `BootInfo` protected ranges (`heap_range` and `boot_img`) and an
+    /// optional platform RAM map.
+    #[must_use]
+    #[inline]
+    pub const fn from_boot_info(bi: &BootInfo, ram_ranges: Option<&'a [PhysGuardRange]>) -> Self {
+        Self {
+            heap_range: PhysGuardRange::from_phys_range(bi.heap_range),
+            boot_img: PhysGuardRange::from_phys_range(bi.boot_img),
+            ram_ranges,
+        }
+    }
+
+    /// Returns `true` iff `[pa, pa + len)` overlaps either the attachment heap or `BootInfo`
+    /// firmware boot image.
+    #[must_use]
+    #[inline]
+    pub const fn overlaps_protected(&self, pa: u64, len: u64) -> bool {
+        self.heap_range.overlaps(pa, len) || self.boot_img.overlaps(pa, len)
+    }
+
+    /// Cheap upfront range validation executed before entering the chunk loop.
+    ///
+    /// - When a platform RAM map is present (`Some(ram)`) but contains no usable RAM, rejects
+    ///   fail-closed immediately.
+    /// - In physical mode ([`MEM_OP_FLAG_PHYSICAL`]), rejects any request whose target physical
+    ///   range directly overlaps `heap_range` or `boot_img` before walking any page tables.
+    #[must_use]
+    #[inline]
+    pub const fn precheck_request(&self, req: MemOpRequest) -> bool {
+        if let Some(ram) = self.ram_ranges
+            && !has_any_nonempty_range(ram)
+        {
+            return false;
+        }
+        !((req.flags & MEM_OP_FLAG_PHYSICAL) != 0
+            && self.overlaps_protected(req.target_addr, req.len))
+    }
+
+    /// Per-chunk validation for a resolved host physical range `[pa, pa + len)`.
+    ///
+    /// Returns `true` iff `[pa, pa + len)` is non-empty, non-overflowing, strictly within
+    /// [`IDENTITY_MAP_LIMIT`], does not overlap `heap_range` or `boot_img`, and (when
+    /// `ram_ranges` is `Some(map)`) is completely covered by usable RAM in `map`.
+    #[must_use]
+    #[inline]
+    pub const fn is_phys_range_allowed(&self, pa: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = pa.checked_add(len) else {
+            return false;
+        };
+        if end > IDENTITY_MAP_LIMIT || self.overlaps_protected(pa, len) {
+            return false;
+        }
+        match self.ram_ranges {
+            Some(ram) => is_covered_by_ram(ram, pa, len),
+            None => true,
+        }
+    }
+}
+
+/// Write-once published physical range of the attachment's own heap (`BootInfo::heap_range`).
+/// Published with `Ordering::Release` during `entry_point`; read lock-free with `Ordering::Acquire`.
+static PROTECTED_HEAP_START: AtomicU64 = AtomicU64::new(0);
+static PROTECTED_HEAP_END: AtomicU64 = AtomicU64::new(0);
+
+/// Write-once published physical range of the UEFI boot loader image (`BootInfo::boot_img`).
+static PROTECTED_BOOT_IMG_START: AtomicU64 = AtomicU64::new(0);
+static PROTECTED_BOOT_IMG_END: AtomicU64 = AtomicU64::new(0);
+
+/// No platform RAM map has been configured (`active_phys_mem_guard().ram_ranges == None`).
+const RAM_MAP_STATE_UNSET: u8 = 0;
+
+/// Platform RAM map is active (`active_phys_mem_guard().ram_ranges == Some(&PLATFORM_RAM_RANGES[..count])`).
+/// A `count` of `0` in this state represents a fail-closed empty/malformed map.
+const RAM_MAP_STATE_ACTIVE: u8 = 1;
+
+/// Write-once publication state of [`PLATFORM_RAM_RANGES`].
+static RAM_MAP_STATE: AtomicU8 = AtomicU8::new(RAM_MAP_STATE_UNSET);
+
+/// Number of initialized [`PhysGuardRange`] entries in [`PLATFORM_RAM_RANGES`] (`0..=MAX_RAM_RANGES`).
+static RAM_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Write-once platform usable-RAM allow-list copied from `BootInfo::ram_map_phys` during
+/// single-threaded `entry_point`, read lock-free by [`active_phys_mem_guard`] on every VMEXIT.
+static PLATFORM_RAM_RANGES: SyncCell<[PhysGuardRange; MAX_RAM_RANGES]> =
+    SyncCell::new([PhysGuardRange::EMPTY; MAX_RAM_RANGES]);
+
+#[cfg(test)]
+pub(crate) mod test_guard_sync {
+    use super::*;
+    use core::cell::Cell;
+    use std::sync::{RwLock, RwLockReadGuard};
+
+    static GUARD_LOCK: RwLock<()> = RwLock::new(());
+
+    std::thread_local! {
+        static HOLDS_EXCLUSIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn read_guard() -> Option<RwLockReadGuard<'static, ()>> {
+        if HOLDS_EXCLUSIVE.with(Cell::get) {
+            None
+        } else {
+            Some(GUARD_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    /// Resets all global `PhysMemGuard` statics to their clean uninitialized defaults.
+    ///
+    /// # Safety
+    /// Caller must hold `GUARD_LOCK` exclusively with no concurrent readers or writers.
+    unsafe fn reset_globals() {
+        RAM_MAP_STATE.store(RAM_MAP_STATE_UNSET, Ordering::Release);
+        RAM_MAP_COUNT.store(0, Ordering::Release);
+        PROTECTED_HEAP_START.store(0, Ordering::Release);
+        PROTECTED_HEAP_END.store(0, Ordering::Release);
+        PROTECTED_BOOT_IMG_START.store(0, Ordering::Release);
+        PROTECTED_BOOT_IMG_END.store(0, Ordering::Release);
+    }
+
+    /// Runs `f` with exclusive ownership of the global `PhysMemGuard` statics, resetting them
+    /// cleanly both on entry and on drop (including panic unwind).
+    pub(crate) fn with_exclusive_phys_mem_guard<R>(f: impl FnOnce() -> R) -> R {
+        assert!(
+            !HOLDS_EXCLUSIVE.with(Cell::get),
+            "nested with_exclusive_phys_mem_guard is not supported"
+        );
+        let _write = GUARD_LOCK.write().unwrap_or_else(|e| e.into_inner());
+        HOLDS_EXCLUSIVE.with(|flag| flag.set(true));
+
+        struct ResetOnDrop;
+        impl Drop for ResetOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: `_write` remains held until after `ResetOnDrop::drop` finishes.
+                unsafe { reset_globals() };
+                HOLDS_EXCLUSIVE.with(|flag| flag.set(false));
+            }
+        }
+        let _reset = ResetOnDrop;
+
+        // SAFETY: `_write` is held exclusively.
+        unsafe { reset_globals() };
+        f()
+    }
+}
+
+/// Validates `(ram_map_phys, ram_map_count)` bounds strictly before any dereference and copies
+/// normalized `< IDENTITY_MAP_LIMIT` usable-RAM [`PhysGuardRange`] descriptors into `dst`.
+///
+/// Return semantics:
+/// - `None`: no platform RAM map was supplied (`ram_map_phys == 0 && ram_map_count == 0`).
+/// - `Some(0)`: fail-closed empty or malformed RAM map (null/misaligned base, count `0` with
+///   non-zero base, count `> MAX_RAM_RANGES`, table reaching `> IDENTITY_MAP_LIMIT`, overflowing
+///   entry, or no reachable `< 512 GiB` usable RAM).
+/// - `Some(n)` (`1..=MAX_RAM_RANGES`): `n` valid normalized usable-RAM entries written into
+///   `dst[..n]`.
+///
+/// # Safety
+/// - `dst` must point to `MAX_RAM_RANGES` aligned, exclusively writable [`PhysGuardRange`] slots
+///   with no concurrent readers or writers.
+/// - Whenever `ram_map_phys != 0`, `1 <= ram_map_count <= MAX_RAM_RANGES`, `ram_map_phys` is
+///   aligned to `align_of::<PhysRange>()`, and `ram_map_phys + ram_map_count * 16 <=
+///   IDENTITY_MAP_LIMIT`, any non-null aligned pointer returned by `map_table(ram_map_phys)` must
+///   point to `ram_map_count` live, initialized, readable [`PhysRange`] entries with no concurrent
+///   writers.
+unsafe fn load_ram_map_into<FMap>(
+    ram_map_phys: usize,
+    ram_map_count: usize,
+    dst: *mut PhysGuardRange,
+    map_table: FMap,
+) -> Option<usize>
+where
+    FMap: FnOnce(usize) -> *const PhysRange,
+{
+    if ram_map_phys == 0 && ram_map_count == 0 {
+        return None;
+    }
+
+    if ram_map_phys == 0
+        || ram_map_count == 0
+        || ram_map_count > MAX_RAM_RANGES
+        || !ram_map_phys.is_multiple_of(core::mem::align_of::<PhysRange>())
+    {
+        return Some(0);
+    }
+
+    let Some(byte_len) = ram_map_count.checked_mul(core::mem::size_of::<PhysRange>()) else {
+        return Some(0);
+    };
+    let Some(table_end) = (ram_map_phys as u64).checked_add(byte_len as u64) else {
+        return Some(0);
+    };
+    if table_end > IDENTITY_MAP_LIMIT {
+        return Some(0);
+    }
+
+    let src = map_table(ram_map_phys);
+    if src.is_null() || !src.addr().is_multiple_of(core::mem::align_of::<PhysRange>()) {
+        return Some(0);
+    }
+
+    let mut written = 0usize;
+    let mut i = 0usize;
+    while i < ram_map_count {
+        // SAFETY: Caller guarantees `src` points to `ram_map_count` initialized, aligned,
+        // readable `PhysRange` descriptors with no concurrent writers.
+        let raw = unsafe { core::ptr::read_volatile(src.add(i)) };
+        if raw.size != 0 {
+            let start = raw.base as u64;
+            let Some(end) = start.checked_add(raw.size as u64) else {
+                // Overflowing allow-list descriptor: fail closed instead of saturating open.
+                return Some(0);
+            };
+            if start < IDENTITY_MAP_LIMIT {
+                let clamped_end = if end > IDENTITY_MAP_LIMIT {
+                    IDENTITY_MAP_LIMIT
+                } else {
+                    end
+                };
+                if start < clamped_end {
+                    // SAFETY: `written <= i < ram_map_count <= MAX_RAM_RANGES`, and caller
+                    // guarantees `dst` has exclusive write access to `MAX_RAM_RANGES` slots.
+                    unsafe {
+                        dst.add(written).write(PhysGuardRange {
+                            start,
+                            end: clamped_end,
+                        });
+                    }
+                    written += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Some(written)
+}
+
+/// Publishes the attachment heap (`bi.heap_range`), firmware boot image (`bi.boot_img`), and
+/// optional platform usable-RAM map (`bi.ram_map_phys`, `bi.ram_map_count`) for lock-free
+/// enforcement in [`mem_read`] and [`mem_write`].
+///
+/// When both `bi.ram_map_phys == 0` and `bi.ram_map_count == 0`, leaves `ram_ranges` unconfigured
+/// (`None`) while still enforcing `heap_range` and `boot_img`. When a RAM map is supplied,
+/// validates bounds strictly before dereferencing through [`map_phys`], copies the descriptors
+/// into internal static storage, and publishes `Some(ranges)` (failing closed to `Some(&[])` if
+/// the supplied descriptor table is malformed or out of bounds).
+///
+/// # Safety
+/// - Write-once single-threaded initialization during `entry_point` strictly before any VMEXIT or
+///   hypercall reads [`active_phys_mem_guard`] (no concurrent readers or writers).
+/// - Whenever `bi.ram_map_phys != 0` and `1 <= bi.ram_map_count <= MAX_RAM_RANGES` passes bounds
+///   and alignment validation (`< IDENTITY_MAP_LIMIT`), `map_phys::<PhysRange>(bi.ram_map_phys)`
+///   must reference `bi.ram_map_count` live, initialized, readable [`PhysRange`] entries with no
+///   concurrent writers.
+#[inline]
+pub unsafe fn init_phys_mem_guard(bi: &BootInfo) {
+    let heap = PhysGuardRange::from_phys_range(bi.heap_range);
+    let boot_img = PhysGuardRange::from_phys_range(bi.boot_img);
+    PROTECTED_HEAP_START.store(heap.start, Ordering::Release);
+    PROTECTED_HEAP_END.store(heap.end, Ordering::Release);
+    PROTECTED_BOOT_IMG_START.store(boot_img.start, Ordering::Release);
+    PROTECTED_BOOT_IMG_END.store(boot_img.end, Ordering::Release);
+
+    // Clear active RAM-map state before populating `PLATFORM_RAM_RANGES`.
+    RAM_MAP_STATE.store(RAM_MAP_STATE_UNSET, Ordering::Release);
+    RAM_MAP_COUNT.store(0, Ordering::Release);
+
+    let dst = PLATFORM_RAM_RANGES.get().cast::<PhysGuardRange>();
+    // SAFETY: Caller guarantees single-threaded exclusive initialization strictly before any
+    // concurrent VMEXIT reads `PLATFORM_RAM_RANGES`, and guarantees that any valid non-empty
+    // `(bi.ram_map_phys, bi.ram_map_count)` maps live initialized `PhysRange` entries via
+    // `map_phys`.
+    let loaded = unsafe {
+        load_ram_map_into(bi.ram_map_phys, bi.ram_map_count, dst, |pa| {
+            map_phys::<PhysRange>(pa).cast_const()
+        })
+    };
+
+    if let Some(count) = loaded {
+        RAM_MAP_COUNT.store(count, Ordering::Release);
+        RAM_MAP_STATE.store(RAM_MAP_STATE_ACTIVE, Ordering::Release);
+    }
+}
+
+/// Loads the active lock-free [`PhysMemGuard`] published from [`BootInfo`].
+///
+/// Enforces `heap_range` and `boot_img` protection and, whenever `BootInfo` supplied a platform
+/// RAM map during [`init_phys_mem_guard`], returns `ram_ranges: Some(...)` backed by the
+/// attachment's immutable post-init static descriptor array.
+#[must_use]
+#[inline]
+pub fn active_phys_mem_guard() -> PhysMemGuard<'static> {
+    let ram_ranges = if RAM_MAP_STATE.load(Ordering::Acquire) == RAM_MAP_STATE_ACTIVE {
+        let count = RAM_MAP_COUNT.load(Ordering::Acquire).min(MAX_RAM_RANGES);
+        let ptr = PLATFORM_RAM_RANGES
+            .get()
+            .cast::<PhysGuardRange>()
+            .cast_const();
+        // SAFETY: `init_phys_mem_guard` wrote `count <= MAX_RAM_RANGES` initialized
+        // `PhysGuardRange` entries before Release-storing `RAM_MAP_STATE_ACTIVE`, and
+        // `PLATFORM_RAM_RANGES` is strictly immutable once VMEXITs begin.
+        Some(unsafe { core::slice::from_raw_parts(ptr, count) })
+    } else {
+        None
+    };
+
+    PhysMemGuard {
+        heap_range: PhysGuardRange {
+            start: PROTECTED_HEAP_START.load(Ordering::Acquire),
+            end: PROTECTED_HEAP_END.load(Ordering::Acquire),
+        },
+        boot_img: PhysGuardRange {
+            start: PROTECTED_BOOT_IMG_START.load(Ordering::Acquire),
+            end: PROTECTED_BOOT_IMG_END.load(Ordering::Acquire),
+        },
+        ram_ranges,
+    }
+}
+
+/// Translates a leaf GPA through `slat_cr3` and verifies that `[hpa, hpa + chunk)` lies strictly
+/// within `(0, IDENTITY_MAP_LIMIT)`, returning `0` on unmapped entry, physical-zero sentinel, or
+/// out-of-bounds HPA.
+///
+/// # Safety
+/// Same SLAT preconditions as [`translate_slat_bounded`].
+#[inline]
+unsafe fn resolve_gpa_hpa_chunk_bounded(slat_cr3: Cr3, gpa: u64, chunk: usize) -> PhysAddr {
+    // SAFETY: Caller guarantees live SLAT tables within the identity map.
+    let hpa = unsafe { translate_slat_bounded(slat_cr3, gpa) };
+    if hpa == 0
+        || hpa
+            .checked_add(chunk as u64)
+            .is_none_or(|end| end > IDENTITY_MAP_LIMIT)
+    {
+        return 0;
+    }
+    hpa
+}
+
+/// Transfer direction for bounded memory hypercall operations
+/// (`HcType::MemRead` and `HcType::MemWrite`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemOpDirection {
+    /// Copy from target memory (virtual via `req.target_cr3` or physical GPA) into the caller
+    /// buffer (`caller_cr3`, `req.buf_va`).
+    Read,
+    /// Copy from the caller buffer (`caller_cr3`, `req.buf_va`) into target memory (virtual via
+    /// `req.target_cr3` or physical GPA).
+    Write,
+}
+
+/// Bounds-checked and physical-range-guarded transfer core for `HcType::MemRead` and
+/// `HcType::MemWrite` using explicit `caller_cr3`, `slat_cr3`, and [`PhysMemGuard`].
+///
+/// Validates `req` upfront (flags, `1..=MAX_MEM_OP_LEN`, canonical 48-bit virtual ranges without
+/// wrapping or crossing the non-canonical hole, physical GPA `< 512 GiB` when
+/// [`MEM_OP_FLAG_PHYSICAL`] is set, and [`PhysMemGuard::precheck_request`]) before walking any
+/// page table. Copies in ascending 4 KiB-bounded chunks
+/// (`min(remaining, target_page_left, buf_page_left)`) using overlap-permitting
+/// [`core::ptr::copy`] per chunk (`docs/PORTING.md` §5 #33), translating through guest page tables
+/// (when virtual) and SLAT while enforcing `< 512 GiB` ([`IDENTITY_MAP_LIMIT`]) on every
+/// intermediate and leaf HPA and [`PhysMemGuard::is_phys_range_allowed`] on every resolved target
+/// and caller-buffer physical chunk before dereferencing.
+///
+/// On each chunk, target translation and guard validation run before caller-buffer translation and
+/// guard validation, and neither pointer is dereferenced until both endpoints resolve to valid,
+/// allowed `< 512 GiB` HPAs. Mid-transfer failures return [`HcMemStatus::TargetTranslationFailed`],
+/// [`HcMemStatus::BufferTranslationFailed`], or [`HcMemStatus::InvalidAddress`] (when a resolved
+/// physical range overlaps `heap_range`, `boot_img`, or non-RAM/MMIO outside `ram_ranges`) paired
+/// with the exact byte count already copied.
+///
+/// Lock-free, allocation-free, and panic-free.
+///
+/// # Safety
+/// - **Invalid-request exemption:** If [`validate_mem_op_request`] or
+///   [`PhysMemGuard::precheck_request`] fails (`InvalidFlags`, `InvalidLength`, or
+///   `InvalidAddress`), no page tables, mappings, or buffers are accessed; `caller_cr3` and
+///   `slat_cr3` may be arbitrary.
+/// - For valid requests:
+///   - `slat_cr3`, `caller_cr3`, and (in virtual mode) `Cr3::from_raw(req.target_cr3)` must
+///     satisfy [`translate_slat_bounded`] and [`translate_va_with_slat_bounded`] for every table
+///     whose HPA lies within `(0, IDENTITY_MAP_LIMIT)`, and tables must remain stable across the
+///     transfer (writes must not corrupt live page tables required by later chunks).
+///   - For every chunk where both endpoints resolve to allowed `< 512 GiB` HPAs, the source must
+///     be valid for reading `chunk` initialized bytes, the destination must be valid for writing
+///     `chunk` bytes, and both ranges must carry valid compatible raw provenance, be free of data
+///     races, and uphold host/guest memory integrity.
+#[must_use]
+#[inline]
+pub unsafe fn mem_op_with_slat_and_guard(
+    direction: MemOpDirection,
+    caller_cr3: Cr3,
+    slat_cr3: Cr3,
+    req: MemOpRequest,
+    guard: PhysMemGuard<'_>,
+) -> MemOpResponse {
+    if let Err(status) = validate_mem_op_request(req) {
+        return MemOpResponse::new(status, 0);
+    }
+    if !guard.precheck_request(req) {
+        return MemOpResponse::new(HcMemStatus::InvalidAddress, 0);
+    }
+
+    let is_physical = (req.flags & MEM_OP_FLAG_PHYSICAL) != 0;
+    let target_cr3 = Cr3::from_raw(req.target_cr3);
+    let mut curr_target = req.target_addr;
+    let mut curr_buf = req.buf_va;
+    let mut remaining = req.len as usize;
+    let mut copied: u32 = 0;
+
+    while remaining > 0 {
+        let target_page_left = PAGE_SIZE - ((curr_target as usize) & PAGE_MASK);
+        let buf_page_left = PAGE_SIZE - ((curr_buf as usize) & PAGE_MASK);
+        let chunk = remaining.min(target_page_left.min(buf_page_left));
+
+        // Resolve target endpoint (GPA directly in physical mode; 2D guest->SLAT in virtual mode).
+        let target_gpa = if is_physical {
+            curr_target
+        } else {
+            // SAFETY: Caller guarantees live SLAT and target guest tables within `(0, 512 GiB)`.
+            let gpa = unsafe { translate_va_with_slat_bounded(target_cr3, slat_cr3, curr_target) };
+            if gpa == 0 {
+                return MemOpResponse::new(HcMemStatus::TargetTranslationFailed, copied);
+            }
+            gpa
+        };
+
+        // SAFETY: Caller guarantees live SLAT tables within `(0, 512 GiB)`.
+        let target_hpa = unsafe { resolve_gpa_hpa_chunk_bounded(slat_cr3, target_gpa, chunk) };
+        if target_hpa == 0 {
+            return MemOpResponse::new(HcMemStatus::TargetTranslationFailed, copied);
+        }
+        if !guard.is_phys_range_allowed(target_hpa, chunk as u64) {
+            return MemOpResponse::new(HcMemStatus::InvalidAddress, copied);
+        }
+
+        // Resolve caller buffer endpoint (always virtual in `caller_cr3`).
+        // SAFETY: Caller guarantees live SLAT and caller guest tables within `(0, 512 GiB)`.
+        let buf_gpa = unsafe { translate_va_with_slat_bounded(caller_cr3, slat_cr3, curr_buf) };
+        if buf_gpa == 0 {
+            return MemOpResponse::new(HcMemStatus::BufferTranslationFailed, copied);
+        }
+
+        // SAFETY: Caller guarantees live SLAT tables within `(0, 512 GiB)`.
+        let buf_hpa = unsafe { resolve_gpa_hpa_chunk_bounded(slat_cr3, buf_gpa, chunk) };
+        if buf_hpa == 0 {
+            return MemOpResponse::new(HcMemStatus::BufferTranslationFailed, copied);
+        }
+        if !guard.is_phys_range_allowed(buf_hpa, chunk as u64) {
+            return MemOpResponse::new(HcMemStatus::InvalidAddress, copied);
+        }
+
+        let target_ptr = map_phys::<u8>(target_hpa as usize);
+        let buf_ptr = map_phys::<u8>(buf_hpa as usize);
+
+        match direction {
+            MemOpDirection::Read => {
+                // SAFETY: Both pointers passed `< 512 GiB` and `PhysMemGuard` checks; caller
+                // guarantees readable target and writable caller buffer for `chunk` bytes with
+                // compatible provenance (`core::ptr::copy` permits intra-chunk overlap, §5 #33).
+                unsafe { core::ptr::copy(target_ptr.cast_const(), buf_ptr, chunk) };
+            }
+            MemOpDirection::Write => {
+                // SAFETY: Both pointers passed `< 512 GiB` and `PhysMemGuard` checks; caller
+                // guarantees readable caller buffer and writable target for `chunk` bytes with
+                // compatible provenance (`core::ptr::copy` permits intra-chunk overlap, §5 #33).
+                unsafe { core::ptr::copy(buf_ptr.cast_const(), target_ptr, chunk) };
+            }
+        }
+
+        let Some(next_copied) = copied.checked_add(chunk as u32) else {
+            return MemOpResponse::new(HcMemStatus::InvalidLength, copied);
+        };
+        copied = next_copied;
+        remaining -= chunk;
+        if remaining == 0 {
+            break;
+        }
+
+        let Some(next_target) = curr_target.checked_add(chunk as u64) else {
+            return MemOpResponse::new(HcMemStatus::InvalidAddress, copied);
+        };
+        let Some(next_buf) = curr_buf.checked_add(chunk as u64) else {
+            return MemOpResponse::new(HcMemStatus::InvalidAddress, copied);
+        };
+        curr_target = next_target;
+        curr_buf = next_buf;
+    }
+
+    MemOpResponse::new(HcMemStatus::Ok, copied)
+}
+
+/// Bounds-checked `HcType::MemRead` transfer using explicit `caller_cr3`, `slat_cr3`, and
+/// [`PhysMemGuard`].
+///
+/// # Safety
+/// Same preconditions as [`mem_op_with_slat_and_guard`] with [`MemOpDirection::Read`].
+#[must_use]
+#[inline]
+pub unsafe fn mem_read_with_slat_and_guard(
+    caller_cr3: Cr3,
+    slat_cr3: Cr3,
+    req: MemOpRequest,
+    guard: PhysMemGuard<'_>,
+) -> MemOpResponse {
+    // SAFETY: Caller upholds `mem_op_with_slat_and_guard` preconditions for `MemOpDirection::Read`.
+    unsafe { mem_op_with_slat_and_guard(MemOpDirection::Read, caller_cr3, slat_cr3, req, guard) }
+}
+
+/// Bounds-checked `HcType::MemWrite` transfer using explicit `caller_cr3`, `slat_cr3`, and
+/// [`PhysMemGuard`].
+///
+/// # Safety
+/// Same preconditions as [`mem_op_with_slat_and_guard`] with [`MemOpDirection::Write`].
+#[must_use]
+#[inline]
+pub unsafe fn mem_write_with_slat_and_guard(
+    caller_cr3: Cr3,
+    slat_cr3: Cr3,
+    req: MemOpRequest,
+    guard: PhysMemGuard<'_>,
+) -> MemOpResponse {
+    // SAFETY: Caller upholds `mem_op_with_slat_and_guard` preconditions for `MemOpDirection::Write`.
+    unsafe { mem_op_with_slat_and_guard(MemOpDirection::Write, caller_cr3, slat_cr3, req, guard) }
+}
+
+/// Bounds-checked transfer core for `HcType::MemRead` and `HcType::MemWrite` using an explicit
+/// `caller_cr3` and `slat_cr3` together with the currently active [`active_phys_mem_guard`].
+///
+/// # Safety
+/// Same preconditions as [`mem_op_with_slat_and_guard`].
+#[must_use]
+#[inline]
+pub unsafe fn mem_op_with_slat(
+    direction: MemOpDirection,
+    caller_cr3: Cr3,
+    slat_cr3: Cr3,
+    req: MemOpRequest,
+) -> MemOpResponse {
+    #[cfg(test)]
+    let _guard_read = test_guard_sync::read_guard();
+    // SAFETY: Caller upholds `mem_op_with_slat_and_guard` preconditions under active guard.
+    unsafe {
+        mem_op_with_slat_and_guard(
+            direction,
+            caller_cr3,
+            slat_cr3,
+            req,
+            active_phys_mem_guard(),
+        )
+    }
+}
+
+/// Bounds-checked `HcType::MemRead` transfer using explicit `caller_cr3` and `slat_cr3`.
+///
+/// # Safety
+/// Same preconditions as [`mem_op_with_slat`] with [`MemOpDirection::Read`].
+#[must_use]
+#[inline]
+pub unsafe fn mem_read_with_slat(
+    caller_cr3: Cr3,
+    slat_cr3: Cr3,
+    req: MemOpRequest,
+) -> MemOpResponse {
+    // SAFETY: Caller upholds `mem_op_with_slat` preconditions for `MemOpDirection::Read`.
+    unsafe { mem_op_with_slat(MemOpDirection::Read, caller_cr3, slat_cr3, req) }
+}
+
+/// Bounds-checked `HcType::MemWrite` transfer using explicit `caller_cr3` and `slat_cr3`.
+///
+/// # Safety
+/// Same preconditions as [`mem_op_with_slat`] with [`MemOpDirection::Write`].
+#[must_use]
+#[inline]
+pub unsafe fn mem_write_with_slat(
+    caller_cr3: Cr3,
+    slat_cr3: Cr3,
+    req: MemOpRequest,
+) -> MemOpResponse {
+    // SAFETY: Caller upholds `mem_op_with_slat` preconditions for `MemOpDirection::Write`.
+    unsafe { mem_op_with_slat(MemOpDirection::Write, caller_cr3, slat_cr3, req) }
+}
+
+/// Bounds-checked `HcType::MemRead` transfer using the current vCPU's guest CR3
+/// ([`crate::arch::guest_cr3`]) and active SLAT ([`crate::arch::slat_cr3`]), enforcing the
+/// published [`active_phys_mem_guard`] ranges.
+///
+/// Validates `req` and runs [`PhysMemGuard::precheck_request`] before reading any architectural
+/// control register or walking any page table.
+///
+/// # Safety
+/// - **Invalid-request exemption:** If [`validate_mem_op_request`] or
+///   [`PhysMemGuard::precheck_request`] fails, returns the error response immediately without
+///   calling `arch::guest_cr3`, `arch::slat_cr3`, or touching memory.
+/// - For valid requests, caller must execute on x86-64 hardware (unavailable under Miri) in
+///   Ring -1 VMX root / SVM host VMEXIT context strictly after [`crate::arch::init`] and uphold
+///   all [`mem_op_with_slat_and_guard`] preconditions for the active `guest_cr3` and `slat_cr3`.
+#[must_use]
+#[inline]
+pub unsafe fn mem_read(req: MemOpRequest) -> MemOpResponse {
+    if let Err(status) = validate_mem_op_request(req) {
+        return MemOpResponse::new(status, 0);
+    }
+    #[cfg(test)]
+    let _guard_read = test_guard_sync::read_guard();
+    let guard = active_phys_mem_guard();
+    if !guard.precheck_request(req) {
+        return MemOpResponse::new(HcMemStatus::InvalidAddress, 0);
+    }
+    // SAFETY: Caller guarantees Ring -1 VMEXIT context after `arch::init`.
+    let caller_cr3 = unsafe { crate::arch::guest_cr3() };
+    // SAFETY: Caller guarantees Ring -1 VMEXIT context after `arch::init`.
+    let slat_cr3 = unsafe { crate::arch::slat_cr3() };
+    // SAFETY: Caller guarantees active SLAT, guest tables, and buffers satisfy
+    // `mem_op_with_slat_and_guard`.
+    unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, req, guard) }
+}
+
+/// Bounds-checked `HcType::MemWrite` transfer using the current vCPU's guest CR3
+/// ([`crate::arch::guest_cr3`]) and active SLAT ([`crate::arch::slat_cr3`]), enforcing the
+/// published [`active_phys_mem_guard`] ranges.
+///
+/// Validates `req` and runs [`PhysMemGuard::precheck_request`] before reading any architectural
+/// control register or walking any page table.
+///
+/// # Safety
+/// - **Invalid-request exemption:** If [`validate_mem_op_request`] or
+///   [`PhysMemGuard::precheck_request`] fails, returns the error response immediately without
+///   calling `arch::guest_cr3`, `arch::slat_cr3`, or touching memory.
+/// - For valid requests, caller must execute on x86-64 hardware (unavailable under Miri) in
+///   Ring -1 VMX root / SVM host VMEXIT context strictly after [`crate::arch::init`] and uphold
+///   all [`mem_op_with_slat_and_guard`] preconditions for the active `guest_cr3` and `slat_cr3`.
+#[must_use]
+#[inline]
+pub unsafe fn mem_write(req: MemOpRequest) -> MemOpResponse {
+    if let Err(status) = validate_mem_op_request(req) {
+        return MemOpResponse::new(status, 0);
+    }
+    #[cfg(test)]
+    let _guard_read = test_guard_sync::read_guard();
+    let guard = active_phys_mem_guard();
+    if !guard.precheck_request(req) {
+        return MemOpResponse::new(HcMemStatus::InvalidAddress, 0);
+    }
+    // SAFETY: Caller guarantees Ring -1 VMEXIT context after `arch::init`.
+    let caller_cr3 = unsafe { crate::arch::guest_cr3() };
+    // SAFETY: Caller guarantees Ring -1 VMEXIT context after `arch::init`.
+    let slat_cr3 = unsafe { crate::arch::slat_cr3() };
+    // SAFETY: Caller guarantees active SLAT, guest tables, and buffers satisfy
+    // `mem_op_with_slat_and_guard`.
+    unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, req, guard) }
+}
+
 const _: () = {
     assert!(core::mem::size_of::<usize>() == 8);
     assert!(core::mem::size_of::<PhysAddr>() == 8);
+    assert!(core::mem::size_of::<BootInfo>() == 88);
+    assert!(core::mem::align_of::<BootInfo>() == 8);
+    assert!(core::mem::size_of::<PhysRange>() == 16);
+    assert!(core::mem::align_of::<PhysRange>() == 8);
+    assert!(core::mem::size_of::<PhysGuardRange>() == 16);
+    assert!(core::mem::align_of::<PhysGuardRange>() == 8);
+    assert!(MAX_RAM_RANGES == 256);
     assert!(PAGE_SIZE == 0x1000);
     assert!(PAGE_MASK == 0x0fff);
+    assert!(IDENTITY_MAP_LIMIT == (1u64 << 39));
+    assert!(IDENTITY_MAP_LIMIT == 512 * 1024 * 1024 * 1024);
+    assert!(IDENTITY_MAP_LIMIT.is_multiple_of(PAGE_SIZE as u64));
+    assert!(PHYS_48_LIMIT == (1u64 << 48));
+    assert!(CANONICAL_SIGN_BIT == (1u64 << 47));
+    assert!(MAX_MEM_OP_LEN == 64 * 1024);
+    assert!(MAX_MEM_OP_LEN <= u32::MAX as u64);
+    assert!(MEM_OP_FLAG_PHYSICAL == 1);
+    assert!(MEM_OP_FLAG_MASK == MEM_OP_FLAG_PHYSICAL);
+
+    assert!(is_canonical_va(0));
+    assert!(is_canonical_va(0x0000_7FFF_FFFF_FFFF));
+    assert!(!is_canonical_va(0x0000_8000_0000_0000));
+    assert!(!is_canonical_va(0xFFFF_7FFF_FFFF_FFFF));
+    assert!(is_canonical_va(0xFFFF_8000_0000_0000));
+    assert!(is_canonical_va(u64::MAX));
+
+    assert!(is_valid_va_range(0x0000_7FFF_FFFF_F000, 0x1000));
+    assert!(!is_valid_va_range(0x0000_7FFF_FFFF_F000, 0x1001));
+    assert!(!is_valid_va_range(0x0000_7FFF_FFFF_FFFF, 2));
+    assert!(is_valid_va_range(0xFFFF_FFFF_FFFF_F000, 0x1000));
+    assert!(!is_valid_va_range(0xFFFF_FFFF_FFFF_F000, 0x1001));
+    assert!(!is_valid_va_range(u64::MAX, 2));
+
+    assert!(is_valid_gpa_range(0, 1));
+    assert!(is_valid_gpa_range(IDENTITY_MAP_LIMIT - 0x1000, 0x1000));
+    assert!(!is_valid_gpa_range(IDENTITY_MAP_LIMIT - 0x1000, 0x1001));
+    assert!(!is_valid_gpa_range(IDENTITY_MAP_LIMIT, 1));
+    assert!(!is_valid_gpa_range(u64::MAX, 1));
+
+    // Pin `PhysGuardRange` overlap boundaries and `is_covered_by_ram` coverage logic.
+    let protected = PhysGuardRange::from_start_end(0x10_0000, 0x12_0000);
+    assert!(!protected.is_empty());
+    assert!(!protected.overlaps(0x0F_F000, 0x1000));
+    assert!(protected.overlaps(0x0F_FFFF, 2));
+    assert!(protected.overlaps(0x10_0000, 1));
+    assert!(protected.overlaps(0x11_FFFF, 1));
+    assert!(protected.overlaps(0x11_FFFF, 2));
+    assert!(!protected.overlaps(0x12_0000, 0x1000));
+    assert!(protected.overlaps(0x00_0000, 0x20_0000));
+    assert!(protected.overlaps(u64::MAX, 2));
+    assert!(!PhysGuardRange::EMPTY.overlaps(0x10_0000, 0x1000));
+
+    let ram_map = [
+        PhysGuardRange::from_start_end(0x20_0000, 0x30_0000),
+        PhysGuardRange::from_start_end(0x10_0000, 0x20_0000),
+        PhysGuardRange::from_start_end(0x50_0000, 0x60_0000),
+    ];
+    assert!(is_covered_by_ram(&ram_map, 0x10_0000, 0x10_0000));
+    assert!(is_covered_by_ram(&ram_map, 0x1F_F000, 0x2000)); // spans adjacent unsorted descriptors
+    assert!(!is_covered_by_ram(&ram_map, 0x2F_F000, 0x2000)); // enters [0x30_0000, 0x50_0000) hole
+    assert!(!is_covered_by_ram(&ram_map, 0x30_0000, 0x1000)); // inside MMIO hole
+    assert!(!is_covered_by_ram(&[], 0x10_0000, 0x1000));
 };
 
 #[cfg(test)]
@@ -4224,5 +5262,2342 @@ mod tests {
             }
         });
         assert!(test_override::base().is_none());
+    }
+
+    #[test]
+    fn mem_op_with_slat_rejects_invalid_requests_before_any_walk() {
+        let base_virt = MemOpRequest {
+            target_cr3: 0x0000_0000_0010_0000,
+            target_addr: 0xFFFF_F800_0000_1000,
+            buf_va: 0x0000_7FF6_0000_2000,
+            len: 64,
+            flags: 0,
+        };
+        let base_phys = MemOpRequest {
+            target_cr3: 0,
+            target_addr: 0x0000_0000_0020_0000,
+            buf_va: 0x0000_7FF6_0000_2000,
+            len: 64,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+
+        let cases: &[(MemOpRequest, HcMemStatus)] = &[
+            // Invalid flags (and flags precedence over length/address).
+            (
+                MemOpRequest {
+                    flags: 1 << 1,
+                    len: 0,
+                    target_addr: 0x0000_8000_0000_0000,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            (
+                MemOpRequest {
+                    flags: MEM_OP_FLAG_PHYSICAL | (1 << 2),
+                    ..base_phys
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            (
+                MemOpRequest {
+                    flags: 1 << 63,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            (
+                MemOpRequest {
+                    flags: u64::MAX,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            // Invalid length (zero, > MAX_MEM_OP_LEN, u64::MAX; precedes address checks).
+            (
+                MemOpRequest {
+                    len: 0,
+                    target_addr: 0x0000_8000_0000_0000,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: 0,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: MAX_MEM_OP_LEN + 1,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: MAX_MEM_OP_LEN + 1,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: u64::MAX,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            // Non-canonical target_addr (virtual) and buf_va (virtual & physical).
+            (
+                MemOpRequest {
+                    target_addr: 0x0000_8000_0000_0000,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0xFFFF_7FFF_FFFF_FFFF,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0x0000_8000_0000_0000,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0xFFFF_7FFF_FFFF_FFFF,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            // Canonical hole crossing on target_addr and buf_va.
+            (
+                MemOpRequest {
+                    target_addr: 0x0000_7FFF_FFFF_FFFF,
+                    len: 2,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0x0000_7FFF_FFFF_F800,
+                    len: 0x1000,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0x0000_7FFF_FFFF_FFFF,
+                    len: 2,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            // u64 wrapping overflow on target_addr and buf_va.
+            (
+                MemOpRequest {
+                    target_addr: u64::MAX,
+                    len: 2,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0xFFFF_FFFF_FFFF_F000,
+                    len: 0x1001,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0xFFFF_FFFF_FFFF_F800,
+                    len: 0x1000,
+                    ..base_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            // Physical GPA >= 512 GiB, boundary crossing, and u64 overflow.
+            (
+                MemOpRequest {
+                    target_addr: IDENTITY_MAP_LIMIT,
+                    len: 1,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: IDENTITY_MAP_LIMIT - 1,
+                    len: 2,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: IDENTITY_MAP_LIMIT - 0x800,
+                    len: 0x1000,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0xFFFF_8000_0000_0000,
+                    len: 16,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: u64::MAX,
+                    len: 1,
+                    ..base_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+        ];
+
+        // No identity-map override is active and CR3 values are bogus, proving zero walks or
+        // architectural register reads occur on invalid requests.
+        for &(req, expected_status) in cases {
+            assert_eq!(validate_mem_op_request(req), Err(expected_status));
+            let expected = MemOpResponse::new(expected_status, 0);
+            for bogus_cr3 in [Cr3(0), Cr3(u64::MAX)] {
+                // SAFETY: Invalid-request exemption guarantees zero memory or register accesses.
+                unsafe {
+                    assert_eq!(mem_read_with_slat(bogus_cr3, bogus_cr3, req), expected);
+                    assert_eq!(mem_write_with_slat(bogus_cr3, bogus_cr3, req), expected);
+                }
+            }
+            // SAFETY: Invalid-request exemption returns before calling `arch::{guest,slat}_cr3`.
+            unsafe {
+                assert_eq!(mem_read(req), expected);
+                assert_eq!(mem_write(req), expected);
+            }
+        }
+
+        // Valid boundary edge cases pass validation.
+        assert_eq!(validate_mem_op_request(base_virt), Ok(()));
+        assert_eq!(validate_mem_op_request(base_phys), Ok(()));
+        assert_eq!(
+            validate_mem_op_request(MemOpRequest {
+                target_addr: 0x0000_7FFF_FFFF_F000,
+                buf_va: 0xFFFF_FFFF_FFFF_F000,
+                len: 0x1000,
+                ..base_virt
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mem_op_request(MemOpRequest {
+                target_addr: IDENTITY_MAP_LIMIT - MAX_MEM_OP_LEN,
+                buf_va: 0x0000_0000_0001_0000,
+                len: MAX_MEM_OP_LEN,
+                ..base_phys
+            }),
+            Ok(())
+        );
+
+        #[cfg(not(miri))]
+        {
+            let read_fn: unsafe fn(MemOpRequest) -> MemOpResponse = mem_read;
+            let write_fn: unsafe fn(MemOpRequest) -> MemOpResponse = mem_write;
+            assert!(!core::hint::black_box(read_fn as *const ()).is_null());
+            assert!(!core::hint::black_box(write_fn as *const ()).is_null());
+        }
+    }
+
+    #[test]
+    fn mem_op_with_slat_2d_paging_virtual_read_and_write_across_page_boundaries() {
+        let mut world = TestWorld::new(192);
+        let slat_root = world.new_slat_root();
+        let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+
+        let (target_root_gpa, _) = world.new_guest_root(slat_root);
+        let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+        let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+        let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+        // Allocate 16 discontiguous target and caller pages (64 KiB = MAX_MEM_OP_LEN), plus
+        // poisoned pages at low numeric GPA indices so GPA-as-HPA bugs would corrupt verification.
+        let mut target_hpas = Vec::new();
+        let mut caller_hpas = Vec::new();
+        let mut target_poison_pages = Vec::new();
+        let mut caller_poison_pages = Vec::new();
+
+        let target_va_base = make_va(0x140, 0x22, 0x33, 0x10, 0) as u64;
+        let caller_va_base = make_va(0x012, 0x04, 0x05, 0x20, 0) as u64;
+
+        for i in 0..16usize {
+            let t_poison = world.alloc_page();
+            let c_poison = world.alloc_page();
+            let t_hpa = world.alloc_page();
+            let c_hpa = world.alloc_page();
+            world.ram.fill_page(t_poison, 0xee);
+            world.ram.fill_page(c_poison, 0xdd);
+            world.ram.fill_page(t_hpa, 0xaa);
+            world.ram.fill_page(c_hpa, 0xbb);
+
+            let t_gpa = t_poison * PAGE_SIZE;
+            let c_gpa = c_poison * PAGE_SIZE;
+            world.map_slat_4k(slat_root, t_gpa, (t_hpa * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, c_gpa, (c_hpa * PAGE_SIZE) as u64, 0x7);
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                (target_va_base as usize) + i * PAGE_SIZE,
+                t_gpa as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                (caller_va_base as usize) + i * PAGE_SIZE,
+                c_gpa as u64,
+                0x3,
+            );
+
+            target_hpas.push(t_hpa);
+            caller_hpas.push(c_hpa);
+            target_poison_pages.push(t_poison);
+            caller_poison_pages.push(c_poison);
+        }
+
+        // Helper to write/read contiguous bytes across our mapped page list.
+        let write_pages = |ram: &AlignedRam, pages: &[usize], start_off: usize, data: &[u8]| {
+            let mut pos = 0usize;
+            let mut off = start_off;
+            while pos < data.len() {
+                let page_idx = off / PAGE_SIZE;
+                let in_page = off % PAGE_SIZE;
+                let n = (data.len() - pos).min(PAGE_SIZE - in_page);
+                ram.write_bytes(pages[page_idx] * PAGE_SIZE + in_page, &data[pos..pos + n]);
+                pos += n;
+                off += n;
+            }
+        };
+        let read_pages = |ram: &AlignedRam, pages: &[usize], start_off: usize, len: usize| {
+            let mut out = Vec::with_capacity(len);
+            let mut off = start_off;
+            while out.len() < len {
+                let page_idx = off / PAGE_SIZE;
+                let in_page = off % PAGE_SIZE;
+                let n = (len - out.len()).min(PAGE_SIZE - in_page);
+                out.extend_from_slice(&ram.read_vec(pages[page_idx] * PAGE_SIZE + in_page, n));
+                off += n;
+            }
+            out
+        };
+
+        // 1. Unaligned mid-page-boundary read across 4 target pages & 4 caller pages.
+        let read_target_off = 0xE13usize;
+        let read_buf_off = 0x7A9usize;
+        let read_len = 3 * PAGE_SIZE + 0x456;
+        let expected_read = pattern_bytes(read_len, 17);
+        write_pages(&world.ram, &target_hpas, read_target_off, &expected_read);
+
+        let read_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va_base + read_target_off as u64,
+            buf_va: caller_va_base + read_buf_off as u64,
+            len: read_len as u64,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: All guest/SLAT tables and data pages live inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, read_req) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, read_len as u32));
+        assert_eq!(
+            read_pages(&world.ram, &caller_hpas, read_buf_off, read_len),
+            expected_read
+        );
+        // Untouched bytes immediately before and after the caller buffer must keep sentinel 0xbb.
+        assert_eq!(
+            read_pages(&world.ram, &caller_hpas, read_buf_off - 1, 1),
+            vec![0xbb]
+        );
+        assert_eq!(
+            read_pages(&world.ram, &caller_hpas, read_buf_off + read_len, 1),
+            vec![0xbb]
+        );
+
+        // 2. Unaligned mid-page-boundary write across distinct page boundaries.
+        let write_target_off = 0x555usize;
+        let write_buf_off = 0xF01usize;
+        let write_len = 2 * PAGE_SIZE + 0x9AB;
+        let expected_write = pattern_bytes(write_len, 113);
+        write_pages(&world.ram, &caller_hpas, write_buf_off, &expected_write);
+
+        let write_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va_base + write_target_off as u64,
+            buf_va: caller_va_base + write_buf_off as u64,
+            len: write_len as u64,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: All guest/SLAT tables and data pages live inside `world.ram`.
+            unsafe { mem_write_with_slat(caller_cr3, slat_cr3, write_req) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, write_len as u32));
+        assert_eq!(
+            read_pages(&world.ram, &target_hpas, write_target_off, write_len),
+            expected_write
+        );
+        assert_eq!(
+            read_pages(&world.ram, &target_hpas, write_target_off - 1, 1),
+            vec![0xaa]
+        );
+
+        // 3. Full MAX_MEM_OP_LEN (64 KiB) read and write.
+        let full_read_data = pattern_bytes(MAX_MEM_OP_LEN as usize, 211);
+        write_pages(&world.ram, &target_hpas, 0, &full_read_data);
+        let full_read_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va_base,
+            buf_va: caller_va_base,
+            len: MAX_MEM_OP_LEN,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: All 16 target and 16 caller pages live inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, full_read_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32)
+        );
+        assert_eq!(
+            read_pages(&world.ram, &caller_hpas, 0, MAX_MEM_OP_LEN as usize),
+            full_read_data
+        );
+
+        let full_write_data = pattern_bytes(MAX_MEM_OP_LEN as usize, 73);
+        write_pages(&world.ram, &caller_hpas, 0, &full_write_data);
+        let resp = world.with_mapped(|| {
+            // SAFETY: All 16 target and 16 caller pages live inside `world.ram`.
+            unsafe { mem_write_with_slat(caller_cr3, slat_cr3, full_read_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32)
+        );
+        assert_eq!(
+            read_pages(&world.ram, &target_hpas, 0, MAX_MEM_OP_LEN as usize),
+            full_write_data
+        );
+
+        // 4. Exact canonical top-of-high-half (`0xFFFF_FFFF_FFFF_F800..=u64::MAX`) and
+        //    top-of-low-half (`0x0000_7FFF_FFFF_F800..=0x0000_7FFF_FFFF_FFFF`) copy with no wrap.
+        let top_high_va = 0xFFFF_FFFF_FFFF_F800u64;
+        let top_low_va = 0x0000_7FFF_FFFF_F800u64;
+        let top_t_hpa = world.alloc_page();
+        let top_c_hpa = world.alloc_page();
+        let top_t_gpa = 0x0200_0000usize;
+        let top_c_gpa = 0x0200_1000usize;
+        world.map_slat_4k(slat_root, top_t_gpa, (top_t_hpa * PAGE_SIZE) as u64, 0x7);
+        world.map_slat_4k(slat_root, top_c_gpa, (top_c_hpa * PAGE_SIZE) as u64, 0x7);
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            top_high_va as usize,
+            top_t_gpa as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            top_low_va as usize,
+            top_c_gpa as u64,
+            0x3,
+        );
+        let edge_payload = pattern_bytes(0x800, 99);
+        world
+            .ram
+            .write_bytes(top_t_hpa * PAGE_SIZE + 0x800, &edge_payload);
+        let edge_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: top_high_va,
+            buf_va: top_low_va,
+            len: 0x800,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Both edge pages are mapped inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, edge_req) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 0x800));
+        assert_eq!(
+            world.ram.read_vec(top_c_hpa * PAGE_SIZE + 0x800, 0x800),
+            edge_payload
+        );
+
+        // 5. Intra-page overlap (`target_cr3 == caller_cr3`, overlapping range) uses `ptr::copy`.
+        let overlap_init = pattern_bytes(48, 5);
+        world.ram.write_bytes(top_c_hpa * PAGE_SIZE, &overlap_init);
+        let overlap_req = MemOpRequest {
+            target_cr3: caller_cr3.raw(),
+            target_addr: top_low_va - 0x800,
+            buf_va: top_low_va - 0x800 + 3,
+            len: 32,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Single mapped page inside `world.ram`; `core::ptr::copy` permits overlap.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, overlap_req) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 32));
+        assert_eq!(
+            world.ram.read_vec(top_c_hpa * PAGE_SIZE + 3, 32),
+            overlap_init[..32]
+        );
+
+        // 6. Execute-only SLAT leaf (`0x4`) succeeds on Intel EPT and fails on AMD NPT.
+        let xo_path = world.map_slat_4k(slat_root, top_t_gpa, (top_t_hpa * PAGE_SIZE) as u64, 0x4);
+        let xo_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: top_high_va,
+            buf_va: top_low_va,
+            len: 16,
+            flags: 0,
+        };
+        let xo_resp = world.with_mapped(|| {
+            // SAFETY: Tables and pages live inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, xo_req) }
+        });
+        if cfg!(feature = "intel") {
+            assert_eq!(xo_resp, MemOpResponse::new(HcMemStatus::Ok, 16));
+        } else {
+            assert_eq!(
+                xo_resp,
+                MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0)
+            );
+        }
+        world.ram.set_entry(
+            xo_path[3].0,
+            xo_path[3].1,
+            (top_t_hpa * PAGE_SIZE) as u64 | 0x7,
+        );
+
+        // 7. 2 MiB guest large page backed by discontiguous 4 KiB SLAT leaves: cross-4 KiB read
+        //    succeeds and removing sub-page 1 from SLAT returns the exact 0x100 prefix.
+        let va_2m = make_va(0x145, 0x01, 0x02, 0x00, 0) as u64;
+        let gpa_2m = 0x0220_0000usize;
+        let hpa_2m_0 = world.alloc_page();
+        let hpa_2m_1 = world.alloc_page();
+        world.map_guest_2m(
+            slat_root,
+            target_root_gpa,
+            va_2m as usize,
+            gpa_2m as u64,
+            0x3,
+        );
+        world.map_slat_4k(slat_root, gpa_2m, (hpa_2m_0 * PAGE_SIZE) as u64, 0x7);
+        let slat_2m_1 = world.map_slat_4k(
+            slat_root,
+            gpa_2m + PAGE_SIZE,
+            (hpa_2m_1 * PAGE_SIZE) as u64,
+            0x7,
+        );
+        let payload_2m = pattern_bytes(0x200, 61);
+        world
+            .ram
+            .write_bytes(hpa_2m_0 * PAGE_SIZE + 0xF00, &payload_2m[..0x100]);
+        world
+            .ram
+            .write_bytes(hpa_2m_1 * PAGE_SIZE, &payload_2m[0x100..]);
+        let req_2m = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: va_2m + 0xF00,
+            buf_va: caller_va_base,
+            len: 0x200,
+            flags: 0,
+        };
+        let resp_2m = world.with_mapped(|| {
+            // SAFETY: Guest 2 MiB PDE and both 4 KiB SLAT sub-pages live inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, req_2m) }
+        });
+        assert_eq!(resp_2m, MemOpResponse::new(HcMemStatus::Ok, 0x200));
+        assert_eq!(
+            world.ram.read_vec(caller_hpas[0] * PAGE_SIZE, 0x200),
+            payload_2m
+        );
+
+        world.ram.set_entry(slat_2m_1[3].0, slat_2m_1[3].1, 0);
+        world.ram.fill_page(caller_hpas[0], 0x44);
+        let resp_2m_partial = world.with_mapped(|| {
+            // SAFETY: Sub-page 0 is mapped; sub-page 1 is unmapped in SLAT.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, req_2m) }
+        });
+        assert_eq!(
+            resp_2m_partial,
+            MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0x100)
+        );
+        assert_eq!(
+            world.ram.read_vec(caller_hpas[0] * PAGE_SIZE, 0x100),
+            payload_2m[..0x100]
+        );
+        assert_eq!(
+            world
+                .ram
+                .read_vec(caller_hpas[0] * PAGE_SIZE + 0x100, 0x100),
+            vec![0x44; 0x100]
+        );
+
+        // All poisoned GPA-numbered HPA pages must remain completely untouched.
+        for &p in &target_poison_pages {
+            assert!(
+                world
+                    .ram
+                    .read_vec(p * PAGE_SIZE, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xee)
+            );
+        }
+        for &p in &caller_poison_pages {
+            assert!(
+                world
+                    .ram
+                    .read_vec(p * PAGE_SIZE, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xdd)
+            );
+        }
+    }
+
+    #[test]
+    fn mem_op_with_slat_physical_mode_read_and_write_across_page_boundaries() {
+        let mut world = TestWorld::new(64);
+        let slat_root = world.new_slat_root();
+        let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+        let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+        let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x018);
+
+        let target_gpa_base = 0x0040_0000usize;
+        let caller_va_base = make_va(0x007, 0x11, 0x22, 0x30, 0) as u64;
+
+        let mut target_hpas = Vec::new();
+        let mut caller_hpas = Vec::new();
+        for i in 0..4usize {
+            let t_hpa = world.alloc_page();
+            let c_hpa = world.alloc_page();
+            world.ram.fill_page(t_hpa, 0x22);
+            world.ram.fill_page(c_hpa, 0x33);
+
+            world.map_slat_4k(
+                slat_root,
+                target_gpa_base + i * PAGE_SIZE,
+                (t_hpa * PAGE_SIZE) as u64,
+                0x7,
+            );
+            let c_gpa = 0x0080_0000 + i * PAGE_SIZE;
+            world.map_slat_4k(slat_root, c_gpa, (c_hpa * PAGE_SIZE) as u64, 0x7);
+            world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                (caller_va_base as usize) + i * PAGE_SIZE,
+                c_gpa as u64,
+                0x3,
+            );
+
+            target_hpas.push(t_hpa);
+            caller_hpas.push(c_hpa);
+        }
+
+        // Write pattern across target physical pages 0..3 starting at offset 0xE50.
+        let payload = pattern_bytes(2 * PAGE_SIZE + 0x333, 41);
+        {
+            let mut pos = 0usize;
+            let mut off = 0xE50usize;
+            while pos < payload.len() {
+                let p = off / PAGE_SIZE;
+                let in_p = off % PAGE_SIZE;
+                let n = (payload.len() - pos).min(PAGE_SIZE - in_p);
+                world
+                    .ram
+                    .write_bytes(target_hpas[p] * PAGE_SIZE + in_p, &payload[pos..pos + n]);
+                pos += n;
+                off += n;
+            }
+        }
+
+        // Physical read with bogus target_cr3 (must be ignored in physical mode).
+        let phys_read_req = MemOpRequest {
+            target_cr3: 0xDEAD_BEEF_CAFE_0000,
+            target_addr: (target_gpa_base + 0xE50) as u64,
+            buf_va: caller_va_base + 0x610,
+            len: payload.len() as u64,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: SLAT, caller guest tables, and data pages live inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, phys_read_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::Ok, payload.len() as u32)
+        );
+        let mut read_back = Vec::new();
+        {
+            let mut off = 0x610usize;
+            while read_back.len() < payload.len() {
+                let p = off / PAGE_SIZE;
+                let in_p = off % PAGE_SIZE;
+                let n = (payload.len() - read_back.len()).min(PAGE_SIZE - in_p);
+                read_back
+                    .extend_from_slice(&world.ram.read_vec(caller_hpas[p] * PAGE_SIZE + in_p, n));
+                off += n;
+            }
+        }
+        assert_eq!(read_back, payload);
+
+        // Physical write back to a different GPA offset (0x120) with `target_cr3 = 0`.
+        let write_payload = pattern_bytes(PAGE_SIZE + 0x444, 157);
+        {
+            let mut pos = 0usize;
+            let mut off = 0xD00usize;
+            while pos < write_payload.len() {
+                let p = off / PAGE_SIZE;
+                let in_p = off % PAGE_SIZE;
+                let n = (write_payload.len() - pos).min(PAGE_SIZE - in_p);
+                world.ram.write_bytes(
+                    caller_hpas[p] * PAGE_SIZE + in_p,
+                    &write_payload[pos..pos + n],
+                );
+                pos += n;
+                off += n;
+            }
+        }
+        let phys_write_req = MemOpRequest {
+            target_cr3: 0,
+            target_addr: (target_gpa_base + 0x120) as u64,
+            buf_va: caller_va_base + 0xD00,
+            len: write_payload.len() as u64,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: SLAT, caller guest tables, and data pages live inside `world.ram`.
+            unsafe { mem_write_with_slat(caller_cr3, slat_cr3, phys_write_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::Ok, write_payload.len() as u32)
+        );
+        let mut written = Vec::new();
+        {
+            let mut off = 0x120usize;
+            while written.len() < write_payload.len() {
+                let p = off / PAGE_SIZE;
+                let in_p = off % PAGE_SIZE;
+                let n = (write_payload.len() - written.len()).min(PAGE_SIZE - in_p);
+                written
+                    .extend_from_slice(&world.ram.read_vec(target_hpas[p] * PAGE_SIZE + in_p, n));
+                off += n;
+            }
+        }
+        assert_eq!(written, write_payload);
+
+        // GPA 0 mapped to a non-zero HPA succeeds; GPA mapped to HPA 0 sentinel fails cleanly.
+        let gpa0_hpa = world.alloc_page();
+        world
+            .ram
+            .write_bytes(gpa0_hpa * PAGE_SIZE, &[0x10, 0x20, 0x30, 0x40]);
+        world.map_slat_4k(slat_root, 0, (gpa0_hpa * PAGE_SIZE) as u64, 0x7);
+        let gpa0_req = MemOpRequest {
+            target_cr3: 0,
+            target_addr: 0,
+            buf_va: caller_va_base,
+            len: 4,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: GPA 0 maps to live `gpa0_hpa` inside `world.ram`.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, gpa0_req) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 4));
+        assert_eq!(
+            world.ram.read_vec(caller_hpas[0] * PAGE_SIZE, 4),
+            vec![0x10, 0x20, 0x30, 0x40]
+        );
+
+        let hpa0_gpa = 0x0050_0000usize;
+        world.map_slat_4k(slat_root, hpa0_gpa, 0, 0x7);
+        let hpa0_req = MemOpRequest {
+            target_cr3: 0,
+            target_addr: hpa0_gpa as u64,
+            buf_va: caller_va_base,
+            len: 4,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: HPA 0 sentinel aborts before dereference.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, hpa0_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0)
+        );
+    }
+
+    #[test]
+    fn mem_op_with_slat_mid_transfer_missing_page_returns_exact_prefix_count() {
+        let mut world = TestWorld::new(96);
+        let slat_root = world.new_slat_root();
+        let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+        let (target_root_gpa, _) = world.new_guest_root(slat_root);
+        let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+        let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+        let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+        let target_va_base = make_va(0x105, 0x10, 0x20, 0x00, 0) as u64;
+        let caller_va_base = make_va(0x005, 0x10, 0x20, 0x00, 0) as u64;
+
+        let mut target_hpas = Vec::new();
+        let mut caller_hpas = Vec::new();
+        let mut target_guest_ptes = Vec::new();
+        let mut target_slat_ptes = Vec::new();
+        let mut caller_guest_ptes = Vec::new();
+        let mut caller_slat_ptes = Vec::new();
+
+        for i in 0..3usize {
+            let t_hpa = world.alloc_page();
+            let c_hpa = world.alloc_page();
+            let t_gpa = 0x0100_0000 + i * PAGE_SIZE;
+            let c_gpa = 0x0110_0000 + i * PAGE_SIZE;
+
+            let t_slat = world.map_slat_4k(slat_root, t_gpa, (t_hpa * PAGE_SIZE) as u64, 0x7);
+            let c_slat = world.map_slat_4k(slat_root, c_gpa, (c_hpa * PAGE_SIZE) as u64, 0x7);
+            let t_guest = world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                (target_va_base as usize) + i * PAGE_SIZE,
+                t_gpa as u64,
+                0x3,
+            );
+            let c_guest = world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                (caller_va_base as usize) + i * PAGE_SIZE,
+                c_gpa as u64,
+                0x3,
+            );
+
+            target_hpas.push(t_hpa);
+            caller_hpas.push(c_hpa);
+            target_guest_ptes.push(t_guest[3]);
+            target_slat_ptes.push(t_slat[3]);
+            caller_guest_ptes.push(c_guest[3]);
+            caller_slat_ptes.push(c_slat[3]);
+        }
+
+        // Case A & B: Target page 2 missing (first in guest PT, then in SLAT).
+        // Start at target_va + 0xC30 (0x3D0 bytes in page 0 + 0x1000 bytes in page 1 = 0x13D0).
+        let expected_target_prefix = 0x13D0usize;
+        let total_len = 0x2000usize;
+        let req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va_base + 0xC30,
+            buf_va: caller_va_base + 0x500,
+            len: total_len as u64,
+            flags: 0,
+        };
+
+        for fault_slot in [target_guest_ptes[2], target_slat_ptes[2]] {
+            let saved = world.ram.get_entry(fault_slot.0, fault_slot.1);
+            world.ram.set_entry(fault_slot.0, fault_slot.1, 0);
+
+            // Virtual Read: exact prefix copied into caller pages, remainder stays 0xCC.
+            let src_data = pattern_bytes(expected_target_prefix, 31);
+            world
+                .ram
+                .write_bytes(target_hpas[0] * PAGE_SIZE + 0xC30, &src_data[..0x3D0]);
+            world
+                .ram
+                .write_bytes(target_hpas[1] * PAGE_SIZE, &src_data[0x3D0..]);
+            for &p in &caller_hpas {
+                world.ram.fill_page(p, 0xCC);
+            }
+
+            let resp_r = world.with_mapped(|| {
+                // SAFETY: Remaining tables and mapped pages live inside `world.ram`.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, req) }
+            });
+            assert_eq!(
+                resp_r,
+                MemOpResponse::new(
+                    HcMemStatus::TargetTranslationFailed,
+                    expected_target_prefix as u32
+                )
+            );
+            let mut got = Vec::new();
+            got.extend_from_slice(
+                &world
+                    .ram
+                    .read_vec(caller_hpas[0] * PAGE_SIZE + 0x500, 0xB00),
+            );
+            got.extend_from_slice(&world.ram.read_vec(caller_hpas[1] * PAGE_SIZE, 0x8D0));
+            assert_eq!(got, src_data);
+            // Trailing byte in caller page 1 immediately after copied prefix must remain 0xCC.
+            assert_eq!(
+                world.ram.read_vec(caller_hpas[1] * PAGE_SIZE + 0x8D0, 16),
+                vec![0xCC; 16]
+            );
+
+            // Virtual Write: exact prefix written into target pages 0..1, page 2 untouched (0xAA).
+            let write_data = pattern_bytes(expected_target_prefix, 89);
+            world
+                .ram
+                .write_bytes(caller_hpas[0] * PAGE_SIZE + 0x500, &write_data[..0xB00]);
+            world
+                .ram
+                .write_bytes(caller_hpas[1] * PAGE_SIZE, &write_data[0xB00..]);
+            for &p in &target_hpas {
+                world.ram.fill_page(p, 0xAA);
+            }
+
+            let resp_w = world.with_mapped(|| {
+                // SAFETY: Remaining tables and mapped pages live inside `world.ram`.
+                unsafe { mem_write_with_slat(caller_cr3, slat_cr3, req) }
+            });
+            assert_eq!(
+                resp_w,
+                MemOpResponse::new(
+                    HcMemStatus::TargetTranslationFailed,
+                    expected_target_prefix as u32
+                )
+            );
+            let mut written = Vec::new();
+            written.extend_from_slice(
+                &world
+                    .ram
+                    .read_vec(target_hpas[0] * PAGE_SIZE + 0xC30, 0x3D0),
+            );
+            written.extend_from_slice(&world.ram.read_vec(target_hpas[1] * PAGE_SIZE, 0x1000));
+            assert_eq!(written, write_data);
+            assert!(
+                world
+                    .ram
+                    .read_vec(target_hpas[2] * PAGE_SIZE, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xAA)
+            );
+
+            world.ram.set_entry(fault_slot.0, fault_slot.1, saved);
+        }
+
+        // Case C: Physical mode missing page 1 in SLAT -> exact prefix `0x3D0`.
+        {
+            let saved = world
+                .ram
+                .get_entry(target_slat_ptes[1].0, target_slat_ptes[1].1);
+            world
+                .ram
+                .set_entry(target_slat_ptes[1].0, target_slat_ptes[1].1, 0);
+
+            let phys_prefix = 0x3D0usize;
+            let phys_src = pattern_bytes(phys_prefix, 53);
+            world
+                .ram
+                .write_bytes(target_hpas[0] * PAGE_SIZE + 0xC30, &phys_src);
+            for &p in &caller_hpas {
+                world.ram.fill_page(p, 0x77);
+            }
+
+            let phys_req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: 0x0100_0000 + 0xC30,
+                buf_va: caller_va_base + 0x500,
+                len: 0x1000,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            let resp = world.with_mapped(|| {
+                // SAFETY: Remaining SLAT and caller tables live inside `world.ram`.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, phys_req) }
+            });
+            assert_eq!(
+                resp,
+                MemOpResponse::new(HcMemStatus::TargetTranslationFailed, phys_prefix as u32)
+            );
+            assert_eq!(
+                world
+                    .ram
+                    .read_vec(caller_hpas[0] * PAGE_SIZE + 0x500, phys_prefix),
+                phys_src
+            );
+            assert_eq!(
+                world
+                    .ram
+                    .read_vec(caller_hpas[0] * PAGE_SIZE + 0x500 + phys_prefix, 16),
+                vec![0x77; 16]
+            );
+
+            world
+                .ram
+                .set_entry(target_slat_ptes[1].0, target_slat_ptes[1].1, saved);
+        }
+
+        // Case D: Caller buffer missing page 1 (first in guest PT, then in SLAT).
+        // Buffer starts at caller_va + 0x500 -> page 0 has exactly 0xB00 bytes (crossing target's
+        // page 0->1 seam at 0x3D0 and copying 0x730 into target page 1 before hitting caller page 1).
+        let expected_buf_prefix = 0xB00usize;
+        for fault_slot in [caller_guest_ptes[1], caller_slat_ptes[1]] {
+            let saved = world.ram.get_entry(fault_slot.0, fault_slot.1);
+            world.ram.set_entry(fault_slot.0, fault_slot.1, 0);
+
+            let src_data = pattern_bytes(expected_buf_prefix, 149);
+            world
+                .ram
+                .write_bytes(target_hpas[0] * PAGE_SIZE + 0xC30, &src_data[..0x3D0]);
+            world
+                .ram
+                .write_bytes(target_hpas[1] * PAGE_SIZE, &src_data[0x3D0..]);
+            for &p in &caller_hpas {
+                world.ram.fill_page(p, 0xEE);
+            }
+
+            let resp_r = world.with_mapped(|| {
+                // SAFETY: Remaining tables and mapped pages live inside `world.ram`.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, req) }
+            });
+            assert_eq!(
+                resp_r,
+                MemOpResponse::new(
+                    HcMemStatus::BufferTranslationFailed,
+                    expected_buf_prefix as u32
+                )
+            );
+            assert_eq!(
+                world
+                    .ram
+                    .read_vec(caller_hpas[0] * PAGE_SIZE + 0x500, expected_buf_prefix),
+                src_data
+            );
+            assert!(
+                world
+                    .ram
+                    .read_vec(caller_hpas[1] * PAGE_SIZE, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xEE)
+            );
+
+            let write_data = pattern_bytes(expected_buf_prefix, 193);
+            world
+                .ram
+                .write_bytes(caller_hpas[0] * PAGE_SIZE + 0x500, &write_data);
+            for &p in &target_hpas {
+                world.ram.fill_page(p, 0x99);
+            }
+
+            let resp_w = world.with_mapped(|| {
+                // SAFETY: Remaining tables and mapped pages live inside `world.ram`.
+                unsafe { mem_write_with_slat(caller_cr3, slat_cr3, req) }
+            });
+            assert_eq!(
+                resp_w,
+                MemOpResponse::new(
+                    HcMemStatus::BufferTranslationFailed,
+                    expected_buf_prefix as u32
+                )
+            );
+            let mut written = Vec::new();
+            written.extend_from_slice(
+                &world
+                    .ram
+                    .read_vec(target_hpas[0] * PAGE_SIZE + 0xC30, 0x3D0),
+            );
+            written.extend_from_slice(&world.ram.read_vec(target_hpas[1] * PAGE_SIZE, 0x730));
+            assert_eq!(written, write_data);
+            assert_eq!(
+                world.ram.read_vec(target_hpas[1] * PAGE_SIZE + 0x730, 16),
+                vec![0x99; 16]
+            );
+
+            world.ram.set_entry(fault_slot.0, fault_slot.1, saved);
+        }
+    }
+
+    #[test]
+    fn mem_op_with_slat_rejects_intermediate_and_leaf_hpa_at_or_above_512_gib() {
+        let mut world = TestWorld::new(96);
+        let slat_root = world.new_slat_root();
+        let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+        let (target_root_gpa, _) = world.new_guest_root(slat_root);
+        let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+        let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+        let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+        let target_va = make_va(0x110, 0x12, 0x34, 0x00, 0) as u64;
+        let caller_va = make_va(0x010, 0x12, 0x34, 0x00, 0) as u64;
+
+        let t_hpa0 = world.alloc_page();
+        let t_hpa1 = world.alloc_page();
+        let c_hpa0 = world.alloc_page();
+        let c_hpa1 = world.alloc_page();
+        let t_gpa0 = 0x0300_0000usize;
+        let t_gpa1 = 0x0300_1000usize;
+        let c_gpa0 = 0x0310_0000usize;
+        let c_gpa1 = 0x0310_1000usize;
+
+        let t_slat0 = world.map_slat_4k(slat_root, t_gpa0, (t_hpa0 * PAGE_SIZE) as u64, 0x7);
+        let t_slat1 = world.map_slat_4k(slat_root, t_gpa1, (t_hpa1 * PAGE_SIZE) as u64, 0x7);
+        let c_slat0 = world.map_slat_4k(slat_root, c_gpa0, (c_hpa0 * PAGE_SIZE) as u64, 0x7);
+        let c_slat1 = world.map_slat_4k(slat_root, c_gpa1, (c_hpa1 * PAGE_SIZE) as u64, 0x7);
+
+        let t_guest0 = world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            target_va as usize,
+            t_gpa0 as u64,
+            0x3,
+        );
+        let _t_guest1 = world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            (target_va as usize) + PAGE_SIZE,
+            t_gpa1 as u64,
+            0x3,
+        );
+        let c_guest0 = world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            caller_va as usize,
+            c_gpa0 as u64,
+            0x3,
+        );
+        let _c_guest1 = world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            (caller_va as usize) + PAGE_SIZE,
+            c_gpa1 as u64,
+            0x3,
+        );
+
+        // Place valid-looking entries in reserved HPA page 0 to prove `map_hpa_table_bounded`
+        // rejects HPA 0 before dereferencing rather than silently reading page 0.
+        for idx in 0..512 {
+            world
+                .ram
+                .set_entry(0, idx, ((t_hpa0 * PAGE_SIZE) as u64) | 0x7);
+        }
+
+        let single_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va,
+            buf_va: caller_va,
+            len: 32,
+            flags: 0,
+        };
+
+        // 1. Out-of-bounds `slat_cr3` (>= 512 GiB or 0) must fail without dereferencing.
+        for bad_slat in [
+            Cr3(0),
+            Cr3(IDENTITY_MAP_LIMIT),
+            Cr3(IDENTITY_MAP_LIMIT + PAGE_SIZE as u64),
+            Cr3(0x0000_FFFF_FFFF_F000),
+        ] {
+            let resp = world.with_mapped(|| {
+                // SAFETY: Bounded SLAT walk rejects out-of-range root HPA before dereference.
+                unsafe { mem_read_with_slat(caller_cr3, bad_slat, single_req) }
+            });
+            assert_eq!(
+                resp,
+                MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0)
+            );
+        }
+
+        // 2. Intermediate SLAT tables (PML4E, PDPTE, PDE) and leaf SLAT PTE pointing to
+        //    `IDENTITY_MAP_LIMIT` (512 GiB), above 512 GiB, or PFN 0 must fail cleanly.
+        for bad_hpa in [0u64, IDENTITY_MAP_LIMIT, IDENTITY_MAP_LIMIT + 0x1000] {
+            for &(table_page, idx) in &t_slat0 {
+                let saved = world.ram.get_entry(table_page, idx);
+                world.ram.set_entry(table_page, idx, bad_hpa | 0x7);
+                let resp = world.with_mapped(|| {
+                    // SAFETY: Bounded walk rejects `bad_hpa` before dereference.
+                    unsafe { mem_read_with_slat(caller_cr3, slat_cr3, single_req) }
+                });
+                assert_eq!(
+                    resp,
+                    MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0)
+                );
+                world.ram.set_entry(table_page, idx, saved);
+            }
+
+            // Same on caller buffer leaf SLAT entry (target succeeds, buffer rejects).
+            let saved = world.ram.get_entry(c_slat0[3].0, c_slat0[3].1);
+            world
+                .ram
+                .set_entry(c_slat0[3].0, c_slat0[3].1, bad_hpa | 0x7);
+            let resp = world.with_mapped(|| {
+                // SAFETY: Bounded walk rejects `bad_hpa` before dereference.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, single_req) }
+            });
+            assert_eq!(
+                resp,
+                MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0)
+            );
+            world.ram.set_entry(c_slat0[3].0, c_slat0[3].1, saved);
+        }
+
+        // 3. Guest intermediate table GPA mapped by SLAT to HPA >= 512 GiB must fail cleanly.
+        let guest_table_gpas = [
+            target_root_gpa,
+            (world.ram.get_entry(t_guest0[0].0, t_guest0[0].1) & MASK_4K_FRAME) as usize,
+            (world.ram.get_entry(t_guest0[1].0, t_guest0[1].1) & MASK_4K_FRAME) as usize,
+            (world.ram.get_entry(t_guest0[2].0, t_guest0[2].1) & MASK_4K_FRAME) as usize,
+        ];
+        for table_gpa in guest_table_gpas {
+            let va = VirtAddr(table_gpa as u64);
+            let pdpt =
+                (world.ram.get_entry(slat_root, va.pml4e()) & MASK_4K_FRAME) as usize / PAGE_SIZE;
+            let pd = (world.ram.get_entry(pdpt, va.pdpte()) & MASK_4K_FRAME) as usize / PAGE_SIZE;
+            let pt = (world.ram.get_entry(pd, va.pde()) & MASK_4K_FRAME) as usize / PAGE_SIZE;
+            let saved = world.ram.get_entry(pt, va.pte());
+            world.ram.set_entry(pt, va.pte(), IDENTITY_MAP_LIMIT | 0x7);
+            let resp = world.with_mapped(|| {
+                // SAFETY: Bounded walk rejects guest table HPA >= 512 GiB before dereference.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, single_req) }
+            });
+            assert_eq!(
+                resp,
+                MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0)
+            );
+            world.ram.set_entry(pt, va.pte(), saved);
+        }
+
+        // Same for a caller guest intermediate table GPA mapped by SLAT to >= 512 GiB.
+        {
+            let c_pt_gpa =
+                (world.ram.get_entry(c_guest0[2].0, c_guest0[2].1) & MASK_4K_FRAME) as usize;
+            let va = VirtAddr(c_pt_gpa as u64);
+            let pdpt =
+                (world.ram.get_entry(slat_root, va.pml4e()) & MASK_4K_FRAME) as usize / PAGE_SIZE;
+            let pd = (world.ram.get_entry(pdpt, va.pdpte()) & MASK_4K_FRAME) as usize / PAGE_SIZE;
+            let pt = (world.ram.get_entry(pd, va.pde()) & MASK_4K_FRAME) as usize / PAGE_SIZE;
+            let saved = world.ram.get_entry(pt, va.pte());
+            world.ram.set_entry(pt, va.pte(), IDENTITY_MAP_LIMIT | 0x7);
+            let resp = world.with_mapped(|| {
+                // SAFETY: Bounded walk rejects caller table HPA >= 512 GiB before dereference.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, single_req) }
+            });
+            assert_eq!(
+                resp,
+                MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0)
+            );
+            world.ram.set_entry(pt, va.pte(), saved);
+        }
+
+        // 4. 2 MiB and 1 GiB SLAT leaves resolving to HPA >= 512 GiB must be rejected.
+        let gpa_2m_oob = 0x0400_0000usize;
+        let gpa_1g_oob = 0x4000_0000usize;
+        world.map_slat_2m(slat_root, gpa_2m_oob, IDENTITY_MAP_LIMIT, 0x7);
+        world.map_slat_1g(slat_root, gpa_1g_oob, IDENTITY_MAP_LIMIT, 0x7);
+        for gpa in [gpa_2m_oob, gpa_1g_oob] {
+            let phys_oob_req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: gpa as u64,
+                buf_va: caller_va,
+                len: 16,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            let resp = world.with_mapped(|| {
+                // SAFETY: Bounded SLAT rejects large-page HPA >= 512 GiB before dereference.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, phys_oob_req) }
+            });
+            assert_eq!(
+                resp,
+                MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0)
+            );
+        }
+
+        // 5. Mid-transfer HPA >= 512 GiB on page 1 returns exact page-0 prefix count without
+        //    dereferencing page 1 (tested for both target and caller buffer).
+        let prefix_len = 0x400usize;
+        let payload = pattern_bytes(prefix_len, 223);
+        world.ram.write_bytes(t_hpa0 * PAGE_SIZE + 0xC00, &payload);
+        world.ram.fill_page(c_hpa0, 0x55);
+        world.ram.fill_page(c_hpa1, 0x55);
+
+        let saved_t1 = world.ram.get_entry(t_slat1[3].0, t_slat1[3].1);
+        world
+            .ram
+            .set_entry(t_slat1[3].0, t_slat1[3].1, IDENTITY_MAP_LIMIT | 0x7);
+        let two_page_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va + 0xC00,
+            buf_va: caller_va + 0xC00,
+            len: 0x1000,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Page 0 is mapped in `world.ram`; page 1 rejects HPA >= 512 GiB before access.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, two_page_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::TargetTranslationFailed, prefix_len as u32)
+        );
+        assert_eq!(
+            world.ram.read_vec(c_hpa0 * PAGE_SIZE + 0xC00, prefix_len),
+            payload
+        );
+        world.ram.set_entry(t_slat1[3].0, t_slat1[3].1, saved_t1);
+
+        let saved_c1 = world.ram.get_entry(c_slat1[3].0, c_slat1[3].1);
+        world
+            .ram
+            .set_entry(c_slat1[3].0, c_slat1[3].1, IDENTITY_MAP_LIMIT | 0x7);
+        world.ram.fill_page(c_hpa0, 0x66);
+        let resp = world.with_mapped(|| {
+            // SAFETY: Page 0 is mapped in `world.ram`; caller page 1 rejects HPA >= 512 GiB.
+            unsafe { mem_read_with_slat(caller_cr3, slat_cr3, two_page_req) }
+        });
+        assert_eq!(
+            resp,
+            MemOpResponse::new(HcMemStatus::BufferTranslationFailed, prefix_len as u32)
+        );
+        assert_eq!(
+            world.ram.read_vec(c_hpa0 * PAGE_SIZE + 0xC00, prefix_len),
+            payload
+        );
+        world.ram.set_entry(c_slat1[3].0, c_slat1[3].1, saved_c1);
+    }
+
+    #[test]
+    fn mem_op_guard_rejects_overlapping_heap_and_boot_img_and_allows_clean_ranges() {
+        let mut world = TestWorld::new(96);
+        let slat_root = world.new_slat_root();
+        let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+        let (target_root_gpa, _) = world.new_guest_root(slat_root);
+        let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+        let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+        let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+        // Allocate 6 contiguous-index HPA frames:
+        // [0] clean_before, [1] heap_page_0, [2] heap_page_1, [3] clean_between,
+        // [4] boot_img_page, [5] clean_after.
+        let clean_before_hpa = world.alloc_page();
+        let heap_hpa0 = world.alloc_page();
+        let heap_hpa1 = world.alloc_page();
+        let clean_between_hpa = world.alloc_page();
+        let boot_img_hpa = world.alloc_page();
+        let clean_after_hpa = world.alloc_page();
+        let caller_clean_hpa0 = world.alloc_page();
+        let caller_clean_hpa1 = world.alloc_page();
+
+        assert_eq!(heap_hpa0, clean_before_hpa + 1);
+        assert_eq!(heap_hpa1, heap_hpa0 + 1);
+        assert_eq!(clean_between_hpa, heap_hpa1 + 1);
+        assert_eq!(boot_img_hpa, clean_between_hpa + 1);
+        assert_eq!(clean_after_hpa, boot_img_hpa + 1);
+
+        let guard = PhysMemGuard::from_boot_info(
+            &BootInfo {
+                heap_range: PhysRange {
+                    base: heap_hpa0 * PAGE_SIZE,
+                    size: 2 * PAGE_SIZE,
+                },
+                boot_img: PhysRange {
+                    base: boot_img_hpa * PAGE_SIZE,
+                    size: PAGE_SIZE,
+                },
+                ..BootInfo::default()
+            },
+            None,
+        );
+
+        // Identity-mapped GPAs for the 6 frames so upfront physical-mode checks can be tested.
+        for page in [
+            clean_before_hpa,
+            heap_hpa0,
+            heap_hpa1,
+            clean_between_hpa,
+            boot_img_hpa,
+            clean_after_hpa,
+        ] {
+            let addr = page * PAGE_SIZE;
+            world.map_slat_4k(slat_root, addr, addr as u64, 0x7);
+        }
+
+        // Also map non-identity GPAs pointing to heap_hpa0, boot_img_hpa, and clean pages so
+        // per-chunk resolved-HPA checks are exercised independently of the GPA value.
+        let alias_clean_gpa = 0x0040_0000usize;
+        let alias_heap_gpa = 0x0040_1000usize;
+        let alias_boot_img_gpa = 0x0040_2000usize;
+        let alias_clean2_gpa = 0x0040_3000usize;
+        world.map_slat_4k(
+            slat_root,
+            alias_clean_gpa,
+            (clean_before_hpa * PAGE_SIZE) as u64,
+            0x7,
+        );
+        world.map_slat_4k(
+            slat_root,
+            alias_heap_gpa,
+            (heap_hpa0 * PAGE_SIZE) as u64,
+            0x7,
+        );
+        world.map_slat_4k(
+            slat_root,
+            alias_boot_img_gpa,
+            (boot_img_hpa * PAGE_SIZE) as u64,
+            0x7,
+        );
+        world.map_slat_4k(
+            slat_root,
+            alias_clean2_gpa,
+            (clean_after_hpa * PAGE_SIZE) as u64,
+            0x7,
+        );
+
+        // Map caller buffer pages: 2 clean pages plus 1 poisoned page mapped to `heap_hpa1`.
+        let caller_clean_gpa0 = 0x0050_0000usize;
+        let caller_clean_gpa1 = 0x0050_1000usize;
+        let caller_heap_gpa = 0x0050_2000usize;
+        world.map_slat_4k(
+            slat_root,
+            caller_clean_gpa0,
+            (caller_clean_hpa0 * PAGE_SIZE) as u64,
+            0x7,
+        );
+        world.map_slat_4k(
+            slat_root,
+            caller_clean_gpa1,
+            (caller_clean_hpa1 * PAGE_SIZE) as u64,
+            0x7,
+        );
+        world.map_slat_4k(
+            slat_root,
+            caller_heap_gpa,
+            (heap_hpa1 * PAGE_SIZE) as u64,
+            0x7,
+        );
+
+        let target_va = make_va(0x120, 0x01, 0x02, 0x10, 0) as u64;
+        let caller_va = make_va(0x020, 0x01, 0x02, 0x10, 0) as u64;
+        let caller_heap_va = make_va(0x020, 0x01, 0x02, 0x20, 0) as u64;
+
+        // Target virtual layout: page 0 = clean_before, page 1 = heap_hpa0, page 2 = boot_img_hpa,
+        // page 3 = clean_after.
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            target_va as usize,
+            alias_clean_gpa as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            (target_va as usize) + PAGE_SIZE,
+            alias_heap_gpa as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            (target_va as usize) + 2 * PAGE_SIZE,
+            alias_boot_img_gpa as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            (target_va as usize) + 3 * PAGE_SIZE,
+            alias_clean2_gpa as u64,
+            0x3,
+        );
+
+        world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            caller_va as usize,
+            caller_clean_gpa0 as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            (caller_va as usize) + PAGE_SIZE,
+            caller_clean_gpa1 as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            caller_heap_va as usize,
+            caller_heap_gpa as u64,
+            0x3,
+        );
+
+        // Seed distinct canaries so we can assert zero writes/reads hit protected pages.
+        world.ram.fill_page(heap_hpa0, 0xA1);
+        world.ram.fill_page(heap_hpa1, 0xA2);
+        world.ram.fill_page(boot_img_hpa, 0xB1);
+        world.ram.fill_page(caller_clean_hpa0, 0xCC);
+        world.ram.fill_page(caller_clean_hpa1, 0xCC);
+
+        // 1. Clean ranges immediately adjacent to heap and boot_img succeed for read & write.
+        let clean_payload = pattern_bytes(PAGE_SIZE, 19);
+        world
+            .ram
+            .write_bytes(clean_before_hpa * PAGE_SIZE, &clean_payload);
+        let clean_phys_read = MemOpRequest {
+            target_cr3: 0,
+            target_addr: (clean_before_hpa * PAGE_SIZE) as u64,
+            buf_va: caller_va,
+            len: PAGE_SIZE as u64,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Clean range strictly precedes `heap_range`; all tables live in `world.ram`.
+            unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, clean_phys_read, guard) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, PAGE_SIZE as u32));
+        assert_eq!(
+            world.ram.read_vec(caller_clean_hpa0 * PAGE_SIZE, PAGE_SIZE),
+            clean_payload
+        );
+
+        let write_payload = pattern_bytes(256, 77);
+        world
+            .ram
+            .write_bytes(caller_clean_hpa0 * PAGE_SIZE, &write_payload);
+        let clean_virt_write = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va + 3 * PAGE_SIZE as u64,
+            buf_va: caller_va,
+            len: 256,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Target page 3 maps to `clean_after_hpa`, strictly after `boot_img`.
+            unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, clean_virt_write, guard) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 256));
+        assert_eq!(
+            world.ram.read_vec(clean_after_hpa * PAGE_SIZE, 256),
+            write_payload
+        );
+
+        // 2. Physical mode upfront overlap check: straddling into `heap_range` or `boot_img`
+        //    must reject BEFORE the chunk loop with `InvalidAddress` and 0 bytes copied.
+        world.ram.fill_page(caller_clean_hpa0, 0x55);
+        for straddle_addr in [
+            (heap_hpa0 * PAGE_SIZE - 0x400) as u64,
+            (heap_hpa0 * PAGE_SIZE) as u64,
+            (heap_hpa1 * PAGE_SIZE + 0xF00) as u64,
+            (boot_img_hpa * PAGE_SIZE - 1) as u64,
+            (boot_img_hpa * PAGE_SIZE) as u64,
+        ] {
+            let req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: straddle_addr,
+                buf_va: caller_va,
+                len: 0x800,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            let resp_r = world.with_mapped(|| {
+                // SAFETY: Upfront guard rejects before dereferencing any memory.
+                unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, req, guard) }
+            });
+            let resp_w = world.with_mapped(|| {
+                // SAFETY: Upfront guard rejects before dereferencing any memory.
+                unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, req, guard) }
+            });
+            assert_eq!(resp_r, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+            assert_eq!(resp_w, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+        }
+        // Caller buffer remained untouched (`0x55`) and protected pages kept their canaries.
+        assert!(
+            world
+                .ram
+                .read_vec(caller_clean_hpa0 * PAGE_SIZE, PAGE_SIZE)
+                .iter()
+                .all(|&b| b == 0x55)
+        );
+
+        // 3. Non-identity SLAT alias GPA targeting `heap_hpa0` and `boot_img_hpa` is caught per
+        //    chunk on the resolved HPA for both read and write.
+        for alias_gpa in [alias_heap_gpa as u64, alias_boot_img_gpa as u64] {
+            let req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: alias_gpa,
+                buf_va: caller_va,
+                len: 64,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            let resp_r = world.with_mapped(|| {
+                // SAFETY: Per-chunk guard rejects resolved protected HPA before copy.
+                unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, req, guard) }
+            });
+            let resp_w = world.with_mapped(|| {
+                // SAFETY: Per-chunk guard rejects resolved protected HPA before copy.
+                unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, req, guard) }
+            });
+            assert_eq!(resp_r, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+            assert_eq!(resp_w, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+        }
+
+        // 4. Virtual mode mid-transfer overlap: page 0 is clean (`0x400` bytes copied), page 1
+        //    resolves to `heap_hpa0` -> stops before touching `heap_hpa0` and returns
+        //    `InvalidAddress` with exact prefix count `0x400`.
+        let prefix = pattern_bytes(0x400, 131);
+        world
+            .ram
+            .write_bytes(clean_before_hpa * PAGE_SIZE + 0xC00, &prefix);
+        world.ram.fill_page(caller_clean_hpa0, 0xEE);
+        let cross_virt_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va + 0xC00,
+            buf_va: caller_va,
+            len: 0x800,
+            flags: 0,
+        };
+        let resp_r = world.with_mapped(|| {
+            // SAFETY: Chunk 0 is clean RAM; chunk 1 rejects `heap_hpa0` before dereference.
+            unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, cross_virt_req, guard) }
+        });
+        assert_eq!(
+            resp_r,
+            MemOpResponse::new(HcMemStatus::InvalidAddress, 0x400)
+        );
+        assert_eq!(
+            world.ram.read_vec(caller_clean_hpa0 * PAGE_SIZE, 0x400),
+            prefix
+        );
+        assert!(
+            world
+                .ram
+                .read_vec(caller_clean_hpa0 * PAGE_SIZE + 0x400, 0x400)
+                .iter()
+                .all(|&b| b == 0xEE)
+        );
+
+        let resp_w = world.with_mapped(|| {
+            // SAFETY: Chunk 0 is clean RAM; chunk 1 rejects `heap_hpa0` before dereference.
+            unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, cross_virt_req, guard) }
+        });
+        assert_eq!(
+            resp_w,
+            MemOpResponse::new(HcMemStatus::InvalidAddress, 0x400)
+        );
+
+        // 5. Caller buffer resolving to attachment heap (`caller_heap_va` -> `heap_hpa1`) must be
+        //    rejected with `InvalidAddress` for both read (would write heap) and write (would read).
+        let buf_overlap_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va,
+            buf_va: caller_heap_va,
+            len: 64,
+            flags: 0,
+        };
+        let resp_r = world.with_mapped(|| {
+            // SAFETY: Per-chunk guard rejects caller buffer HPA inside `heap_range`.
+            unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, buf_overlap_req, guard) }
+        });
+        let resp_w = world.with_mapped(|| {
+            // SAFETY: Per-chunk guard rejects caller buffer HPA inside `heap_range`.
+            unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, buf_overlap_req, guard) }
+        });
+        assert_eq!(resp_r, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+        assert_eq!(resp_w, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+
+        // Verify none of the protected pages were modified by any rejected write/read attempt.
+        assert!(
+            world
+                .ram
+                .read_vec(heap_hpa0 * PAGE_SIZE, PAGE_SIZE)
+                .iter()
+                .all(|&b| b == 0xA1)
+        );
+        assert!(
+            world
+                .ram
+                .read_vec(heap_hpa1 * PAGE_SIZE, PAGE_SIZE)
+                .iter()
+                .all(|&b| b == 0xA2)
+        );
+        assert!(
+            world
+                .ram
+                .read_vec(boot_img_hpa * PAGE_SIZE, PAGE_SIZE)
+                .iter()
+                .all(|&b| b == 0xB1)
+        );
+    }
+
+    #[test]
+    fn mem_op_guard_rejects_non_ram_mmio_when_platform_map_available_and_allows_ram() {
+        let mut world = TestWorld::new(64);
+        let slat_root = world.new_slat_root();
+        let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+        let (target_root_gpa, _) = world.new_guest_root(slat_root);
+        let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+        let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+        let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+        let ram_a = world.alloc_page();
+        let ram_b = world.alloc_page();
+        let mmio_hole_page = world.alloc_page();
+        let ram_c = world.alloc_page();
+        let caller_ram = world.alloc_page();
+        assert_eq!(ram_b, ram_a + 1);
+        assert_eq!(mmio_hole_page, ram_b + 1);
+        assert_eq!(ram_c, mmio_hole_page + 1);
+
+        // Platform memory map: two adjacent RAM descriptors `[ram_a, ram_b)` + `[ram_b, mmio_hole)`,
+        // leaving `mmio_hole_page` as non-RAM/MMIO, then `[ram_c, caller_ram + 1)` as RAM.
+        let platform_ram = [
+            PhysGuardRange::from_start_end(
+                (ram_c * PAGE_SIZE) as u64,
+                ((caller_ram + 1) * PAGE_SIZE) as u64,
+            ),
+            PhysGuardRange::from_start_end((ram_a * PAGE_SIZE) as u64, (ram_b * PAGE_SIZE) as u64),
+            PhysGuardRange::from_start_end(
+                (ram_b * PAGE_SIZE) as u64,
+                (mmio_hole_page * PAGE_SIZE) as u64,
+            ),
+        ];
+        let guard = PhysMemGuard {
+            heap_range: PhysGuardRange::EMPTY,
+            boot_img: PhysGuardRange::EMPTY,
+            ram_ranges: Some(&platform_ram),
+        };
+
+        let target_va = make_va(0x130, 0x02, 0x03, 0x00, 0) as u64;
+        let caller_va = make_va(0x030, 0x02, 0x03, 0x00, 0) as u64;
+        let caller_mmio_va = make_va(0x030, 0x02, 0x03, 0x10, 0) as u64;
+
+        let gpa_ram_a = 0x0060_0000usize;
+        let gpa_ram_b = 0x0060_1000usize;
+        let gpa_mmio = 0x0060_2000usize;
+        let gpa_caller = 0x0070_0000usize;
+
+        world.map_slat_4k(slat_root, gpa_ram_a, (ram_a * PAGE_SIZE) as u64, 0x7);
+        world.map_slat_4k(slat_root, gpa_ram_b, (ram_b * PAGE_SIZE) as u64, 0x7);
+        world.map_slat_4k(slat_root, gpa_mmio, (mmio_hole_page * PAGE_SIZE) as u64, 0x7);
+        world.map_slat_4k(slat_root, gpa_caller, (caller_ram * PAGE_SIZE) as u64, 0x7);
+
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            target_va as usize,
+            gpa_ram_a as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            (target_va as usize) + PAGE_SIZE,
+            gpa_ram_b as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            target_root_gpa,
+            (target_va as usize) + 2 * PAGE_SIZE,
+            gpa_mmio as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            caller_va as usize,
+            gpa_caller as u64,
+            0x3,
+        );
+        world.map_guest_4k(
+            slat_root,
+            caller_root_gpa,
+            caller_mmio_va as usize,
+            gpa_mmio as u64,
+            0x3,
+        );
+
+        // 1. Clean access spanning adjacent RAM descriptors (`ram_a` -> `ram_b`) succeeds.
+        let payload = pattern_bytes(0x400, 63);
+        world
+            .ram
+            .write_bytes(ram_a * PAGE_SIZE + 0xE00, &payload[..0x200]);
+        world.ram.write_bytes(ram_b * PAGE_SIZE, &payload[0x200..]);
+        world.ram.fill_page(mmio_hole_page, 0xFA);
+
+        let clean_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va + 0xE00,
+            buf_va: caller_va,
+            len: 0x400,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Both resolved RAM pages and caller buffer lie inside `platform_ram`.
+            unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, clean_req, guard) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 0x400));
+        assert_eq!(world.ram.read_vec(caller_ram * PAGE_SIZE, 0x400), payload);
+
+        // 2. Non-RAM/MMIO target page is rejected with `InvalidAddress` (physical & virtual).
+        for mmio_req in [
+            MemOpRequest {
+                target_cr3: 0,
+                target_addr: gpa_mmio as u64,
+                buf_va: caller_va,
+                len: 32,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            },
+            MemOpRequest {
+                target_cr3: target_cr3.raw(),
+                target_addr: target_va + 2 * PAGE_SIZE as u64,
+                buf_va: caller_va,
+                len: 32,
+                flags: 0,
+            },
+        ] {
+            let resp_r = world.with_mapped(|| {
+                // SAFETY: Per-chunk guard rejects `mmio_hole_page` before dereference.
+                unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, mmio_req, guard) }
+            });
+            let resp_w = world.with_mapped(|| {
+                // SAFETY: Per-chunk guard rejects `mmio_hole_page` before dereference.
+                unsafe { mem_write_with_slat_and_guard(caller_cr3, slat_cr3, mmio_req, guard) }
+            });
+            assert_eq!(resp_r, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+            assert_eq!(resp_w, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+        }
+
+        // 3. Caller buffer resolving to MMIO is also rejected with `InvalidAddress`.
+        let caller_mmio_req = MemOpRequest {
+            target_cr3: target_cr3.raw(),
+            target_addr: target_va,
+            buf_va: caller_mmio_va,
+            len: 32,
+            flags: 0,
+        };
+        let resp = world.with_mapped(|| {
+            // SAFETY: Per-chunk guard rejects caller buffer HPA outside `platform_ram`.
+            unsafe { mem_read_with_slat_and_guard(caller_cr3, slat_cr3, caller_mmio_req, guard) }
+        });
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+
+        // 4. Empty platform RAM map rejects upfront before walking any page tables.
+        let empty_map_guard = PhysMemGuard {
+            heap_range: PhysGuardRange::EMPTY,
+            boot_img: PhysGuardRange::EMPTY,
+            ram_ranges: Some(&[]),
+        };
+        // SAFETY: Upfront guard fails closed before walking bogus CR3s.
+        let resp = unsafe {
+            mem_read_with_slat_and_guard(Cr3(0), Cr3(0), clean_req, empty_map_guard)
+        };
+        assert_eq!(resp, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+
+        // MMIO page canary must remain untouched.
+        assert!(
+            world
+                .ram
+                .read_vec(mmio_hole_page * PAGE_SIZE, PAGE_SIZE)
+                .iter()
+                .all(|&b| b == 0xFA)
+        );
+    }
+
+    #[test]
+    fn mem_op_global_init_phys_mem_guard_enforces_boot_info_ranges_before_arch_reads() {
+        test_guard_sync::with_exclusive_phys_mem_guard(|| {
+            // Use high physical ranges strictly disjoint from every other unit test's synthetic RAM
+            // and GPA ranges (`0x10_0000_0000` = 64 GiB, `0x20_0000_0000` = 128 GiB).
+            let bi = BootInfo {
+                heap_range: PhysRange {
+                    base: 0x10_0000_0000,
+                    size: 0x0200_0000,
+                },
+                boot_img: PhysRange {
+                    base: 0x20_0000_0000,
+                    size: 0x0002_0000,
+                },
+                ..BootInfo::default()
+            };
+            // SAFETY: Serialized exclusively by `with_exclusive_phys_mem_guard`; `ram_map_phys`
+            // and `ram_map_count` are both `0` so no memory is dereferenced.
+            unsafe { init_phys_mem_guard(&bi) };
+
+            let active = active_phys_mem_guard();
+            assert_eq!(
+                active.heap_range,
+                PhysGuardRange::from_start_end(0x10_0000_0000, 0x10_0200_0000)
+            );
+            assert_eq!(
+                active.boot_img,
+                PhysGuardRange::from_start_end(0x20_0000_0000, 0x20_0002_0000)
+            );
+            assert_eq!(active.ram_ranges, None);
+
+            // Real `mem_read` and `mem_write` must reject physical-mode requests overlapping the
+            // published `BootInfo` heap or firmware boot image BEFORE reading `arch::{guest,slat}_cr3`.
+            for bad_addr in [
+                0x0F_FFFF_F800u64, // straddles heap start
+                0x10_0000_0000,    // heap start
+                0x10_01FF_FF00,    // straddles heap end
+                0x1F_FFFF_FF00,    // straddles boot_img start
+                0x20_0000_1000,    // inside boot_img
+            ] {
+                let req = MemOpRequest {
+                    target_cr3: 0,
+                    target_addr: bad_addr,
+                    buf_va: 0x0000_7FF6_0000_1000,
+                    len: 0x1000,
+                    flags: MEM_OP_FLAG_PHYSICAL,
+                };
+                // SAFETY: Upfront guard rejects before calling Ring -1 `arch::{guest,slat}_cr3`.
+                unsafe {
+                    assert_eq!(
+                        mem_read(req),
+                        MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                    );
+                    assert_eq!(
+                        mem_write(req),
+                        MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn init_phys_mem_guard_copy_bounds_and_fail_closed_validation() {
+        let mut dst = [PhysGuardRange::EMPTY; MAX_RAM_RANGES];
+
+        // 1. `(0, 0)` means no platform RAM map supplied -> `None` without calling `map_table`.
+        // SAFETY: `dst` has `MAX_RAM_RANGES` writable slots; callback is not called.
+        assert_eq!(
+            unsafe {
+                load_ram_map_into(0, 0, dst.as_mut_ptr(), |_| {
+                    panic!("map_table must not run when no map is supplied")
+                })
+            },
+            None
+        );
+
+        // 2. Malformed / out-of-bounds `(ram_map_phys, ram_map_count)` pairs fail closed to
+        //    `Some(0)` strictly before invoking `map_table`.
+        let invalid_tables = [
+            (0usize, 1usize),
+            (0x1000, 0),
+            (0x1004, 1), // misaligned (< 8B)
+            (0x1000, MAX_RAM_RANGES + 1),
+            (0x1000, usize::MAX),
+            (IDENTITY_MAP_LIMIT as usize, 1),
+            ((IDENTITY_MAP_LIMIT as usize) - 8, 1), // straddles 512 GiB ceiling
+            (usize::MAX - 7, 1),                    // table end overflow
+        ];
+        for (phys, count) in invalid_tables {
+            // SAFETY: Rejected before calling `map_table`.
+            let got = unsafe {
+                load_ram_map_into(phys, count, dst.as_mut_ptr(), |_| {
+                    panic!("map_table must not run for invalid ({phys:#x}, {count})")
+                })
+            };
+            assert_eq!(got, Some(0), "expected fail-closed for ({phys:#x}, {count})");
+        }
+
+        // 3. Exact upper boundary (`IDENTITY_MAP_LIMIT - 16`, count = 1) succeeds.
+        let one_entry = [PhysRange {
+            base: 0x0010_0000,
+            size: 0x0020_0000,
+        }];
+        // SAFETY: `one_entry` holds 1 initialized `PhysRange`; `dst` holds `MAX_RAM_RANGES` slots.
+        let boundary_ok = unsafe {
+            load_ram_map_into(
+                (IDENTITY_MAP_LIMIT as usize) - core::mem::size_of::<PhysRange>(),
+                1,
+                dst.as_mut_ptr(),
+                |_| one_entry.as_ptr(),
+            )
+        };
+        assert_eq!(boundary_ok, Some(1));
+        assert_eq!(dst[0], PhysGuardRange::from_start_end(0x0010_0000, 0x0030_0000));
+
+        // 4. Exact `MAX_RAM_RANGES` (256) entries copy completely and preserve order.
+        let mut max_entries = [PhysRange::default(); MAX_RAM_RANGES];
+        for (i, slot) in max_entries.iter_mut().enumerate() {
+            *slot = PhysRange {
+                base: (i + 1) * 0x2000,
+                size: 0x1000,
+            };
+        }
+        // SAFETY: `max_entries` has `MAX_RAM_RANGES` initialized entries; `dst` has matching capacity.
+        let copied_max = unsafe {
+            load_ram_map_into(0x2000, MAX_RAM_RANGES, dst.as_mut_ptr(), |_| {
+                max_entries.as_ptr()
+            })
+        };
+        assert_eq!(copied_max, Some(MAX_RAM_RANGES));
+        for i in 0..MAX_RAM_RANGES {
+            let expected_start = ((i + 1) * 0x2000) as u64;
+            assert_eq!(
+                dst[i],
+                PhysGuardRange::from_start_end(expected_start, expected_start + 0x1000)
+            );
+        }
+
+        // 5. Overflowing allow-list entry (`base + size` wraps u64) fails closed (`Some(0)`),
+        //    never saturating open to `u64::MAX`.
+        let overflowing_entry = [
+            PhysRange {
+                base: 0x0010_0000,
+                size: 0x0010_0000,
+            },
+            PhysRange {
+                base: usize::MAX - 0x0FFF,
+                size: 0x2000,
+            },
+        ];
+        // SAFETY: `overflowing_entry` holds 2 initialized `PhysRange` entries.
+        let overflow_res = unsafe {
+            load_ram_map_into(0x2000, 2, dst.as_mut_ptr(), |_| overflowing_entry.as_ptr())
+        };
+        assert_eq!(overflow_res, Some(0));
+
+        // 6. Entries above 512 GiB are skipped, entries straddling 512 GiB are clamped, and
+        //    zero-size entries are skipped.
+        let mixed = [
+            PhysRange { base: 0x1000, size: 0 },
+            PhysRange {
+                base: (IDENTITY_MAP_LIMIT as usize) + 0x1000,
+                size: 0x1000,
+            },
+            PhysRange {
+                base: (IDENTITY_MAP_LIMIT as usize) - 0x2000,
+                size: 0x8000,
+            },
+        ];
+        // SAFETY: `mixed` holds 3 initialized `PhysRange` entries.
+        let mixed_res =
+            unsafe { load_ram_map_into(0x2000, 3, dst.as_mut_ptr(), |_| mixed.as_ptr()) };
+        assert_eq!(mixed_res, Some(1));
+        assert_eq!(
+            dst[0],
+            PhysGuardRange::from_start_end(IDENTITY_MAP_LIMIT - 0x2000, IDENTITY_MAP_LIMIT)
+        );
+
+        // 7. Global `init_phys_mem_guard` with out-of-bounds `ram_map_count` publishes fail-closed
+        //    `Some(&[])`, causing real `mem_read` and `mem_write` to reject upfront.
+        test_guard_sync::with_exclusive_phys_mem_guard(|| {
+            let bad_bi = BootInfo {
+                ram_map_phys: 0x4000,
+                ram_map_count: MAX_RAM_RANGES + 1,
+                ..BootInfo::default()
+            };
+            // SAFETY: Serialized exclusively; out-of-bounds count rejects before dereference.
+            unsafe { init_phys_mem_guard(&bad_bi) };
+            let active = active_phys_mem_guard();
+            assert_eq!(active.ram_ranges, Some(&[][..]));
+
+            let req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: 0x0010_0000,
+                buf_va: 0x0000_7FF6_0000_1000,
+                len: 0x1000,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            // SAFETY: Fail-closed empty RAM map rejects in `precheck_request` before `arch` reads.
+            unsafe {
+                assert_eq!(
+                    mem_read(req),
+                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                );
+                assert_eq!(
+                    mem_write(req),
+                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn init_phys_mem_guard_active_guard_allows_ram_rejects_mmio_and_protects_heap_and_boot_img() {
+        test_guard_sync::with_exclusive_phys_mem_guard(|| {
+            let mut world = TestWorld::new(64);
+            let slat_root = world.new_slat_root();
+            let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+            let (target_root_gpa, _) = world.new_guest_root(slat_root);
+            let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+            let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+            let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+            // Layout of synthetic physical frames:
+            // - `heap_table_page`: part of `heap_range` holding the `PhysRange` array from uefi-boot
+            // - `ram_ok_a`, `ram_ok_b`: usable RAM (adjacent)
+            // - `boot_img_page`: inside `boot_img` AND covered by usable RAM descriptor (like EfiLoaderCode)
+            // - `mmio_page`: outside usable RAM (MMIO hole)
+            // - `caller_ram_page`: usable RAM for caller buffer
+            let heap_table_page = world.alloc_page();
+            let ram_ok_a = world.alloc_page();
+            let ram_ok_b = world.alloc_page();
+            let boot_img_page = world.alloc_page();
+            let mmio_page = world.alloc_page();
+            let caller_ram_page = world.alloc_page();
+
+            assert_eq!(ram_ok_b, ram_ok_a + 1);
+            assert_eq!(boot_img_page, ram_ok_b + 1);
+            assert_eq!(mmio_page, boot_img_page + 1);
+            assert_eq!(caller_ram_page, mmio_page + 1);
+
+            let table_phys = heap_table_page * PAGE_SIZE;
+            let ram_descriptors = [
+                // Covers `ram_ok_a`, `ram_ok_b`, and `boot_img_page` (stops right before `mmio_page`).
+                PhysRange {
+                    base: ram_ok_a * PAGE_SIZE,
+                    size: 3 * PAGE_SIZE,
+                },
+                // Covers `caller_ram_page` (after `mmio_page`).
+                PhysRange {
+                    base: caller_ram_page * PAGE_SIZE,
+                    size: PAGE_SIZE,
+                },
+            ];
+
+            // Write the `PhysRange` table into synthetic physical memory at `table_phys`.
+            // SAFETY: `table_phys` is 4 KiB-aligned inside `world.ram` with room for 2 `PhysRange`s.
+            unsafe {
+                let dst = world.ram.base().add(table_phys).cast::<PhysRange>();
+                dst.add(0).write(ram_descriptors[0]);
+                dst.add(1).write(ram_descriptors[1]);
+            }
+
+            let bi = BootInfo {
+                heap_range: PhysRange {
+                    base: table_phys,
+                    size: PAGE_SIZE,
+                },
+                boot_img: PhysRange {
+                    base: boot_img_page * PAGE_SIZE,
+                    size: PAGE_SIZE,
+                },
+                ram_map_phys: table_phys,
+                ram_map_count: ram_descriptors.len(),
+                ..BootInfo::default()
+            };
+
+            world.with_mapped(|| {
+                // SAFETY: Serialized exclusively; `table_phys` holds 2 initialized `PhysRange`
+                // entries mapped via `world.with_mapped`.
+                unsafe { init_phys_mem_guard(&bi) };
+            });
+
+            // Clobber the handoff table page in synthetic RAM to verify `active_phys_mem_guard()`
+            // serves the copied internal static array rather than re-reading `bi.ram_map_phys`.
+            world.ram.fill_page(heap_table_page, 0xCC);
+
+            let active = active_phys_mem_guard();
+            assert_eq!(
+                active.heap_range,
+                PhysGuardRange::from_start_end(table_phys as u64, (table_phys + PAGE_SIZE) as u64)
+            );
+            assert_eq!(
+                active.boot_img,
+                PhysGuardRange::from_start_end(
+                    (boot_img_page * PAGE_SIZE) as u64,
+                    ((boot_img_page + 1) * PAGE_SIZE) as u64
+                )
+            );
+            assert_eq!(
+                active.ram_ranges,
+                Some(
+                    &[
+                        PhysGuardRange::from_start_end(
+                            (ram_ok_a * PAGE_SIZE) as u64,
+                            ((boot_img_page + 1) * PAGE_SIZE) as u64,
+                        ),
+                        PhysGuardRange::from_start_end(
+                            (caller_ram_page * PAGE_SIZE) as u64,
+                            ((caller_ram_page + 1) * PAGE_SIZE) as u64,
+                        ),
+                    ][..]
+                )
+            );
+
+            // Map SLAT + guest VAs for clean RAM, boot_img, heap_table_page, and mmio_page.
+            let gpa_ram_a = 0x0080_0000usize;
+            let gpa_ram_b = 0x0080_1000usize;
+            let gpa_boot_img = 0x0080_2000usize;
+            let gpa_mmio = 0x0080_3000usize;
+            let gpa_heap = 0x0080_4000usize;
+            let gpa_caller = 0x0090_0000usize;
+
+            world.map_slat_4k(slat_root, gpa_ram_a, (ram_ok_a * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_ram_b, (ram_ok_b * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(
+                slat_root,
+                gpa_boot_img,
+                (boot_img_page * PAGE_SIZE) as u64,
+                0x7,
+            );
+            world.map_slat_4k(slat_root, gpa_mmio, (mmio_page * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_heap, table_phys as u64, 0x7);
+            world.map_slat_4k(
+                slat_root,
+                gpa_caller,
+                (caller_ram_page * PAGE_SIZE) as u64,
+                0x7,
+            );
+
+            let target_va = make_va(0x140, 0x01, 0x01, 0x00, 0) as u64;
+            let caller_va = make_va(0x040, 0x01, 0x01, 0x00, 0) as u64;
+            let caller_mmio_va = make_va(0x040, 0x01, 0x01, 0x01, 0) as u64;
+
+            world.map_guest_4k(slat_root, target_root_gpa, target_va as usize, gpa_ram_a as u64, 0x3);
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                (target_va as usize) + PAGE_SIZE,
+                gpa_ram_b as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                (target_va as usize) + 2 * PAGE_SIZE,
+                gpa_boot_img as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                (target_va as usize) + 3 * PAGE_SIZE,
+                gpa_mmio as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                (target_va as usize) + 4 * PAGE_SIZE,
+                gpa_heap as u64,
+                0x3,
+            );
+
+            world.map_guest_4k(slat_root, caller_root_gpa, caller_va as usize, gpa_caller as u64, 0x3);
+            world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                caller_mmio_va as usize,
+                gpa_mmio as u64,
+                0x3,
+            );
+
+            world.ram.fill_page(boot_img_page, 0xB7);
+            world.ram.fill_page(mmio_page, 0xDF);
+
+            // 1. Usable RAM read & write through global `active_phys_mem_guard()` succeed.
+            let payload = pattern_bytes(0x400, 41);
+            world.ram.write_bytes(ram_ok_a * PAGE_SIZE + 0xE00, &payload[..0x200]);
+            world.ram.write_bytes(ram_ok_b * PAGE_SIZE, &payload[0x200..]);
+            let ram_req = MemOpRequest {
+                target_cr3: target_cr3.raw(),
+                target_addr: target_va + 0xE00,
+                buf_va: caller_va,
+                len: 0x400,
+                flags: 0,
+            };
+            let resp = world.with_mapped(|| {
+                // SAFETY: Global guard allows `ram_ok_a`, `ram_ok_b`, and `caller_ram_page`.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, ram_req) }
+            });
+            assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 0x400));
+            assert_eq!(world.ram.read_vec(caller_ram_page * PAGE_SIZE, 0x400), payload);
+
+            let write_data = pattern_bytes(128, 99);
+            world.ram.write_bytes(caller_ram_page * PAGE_SIZE, &write_data);
+            let ram_write_req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: gpa_ram_b as u64 + 0x100,
+                buf_va: caller_va,
+                len: 128,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            let resp = world.with_mapped(|| {
+                // SAFETY: Global guard allows `ram_ok_b` and `caller_ram_page`.
+                unsafe { mem_write_with_slat(caller_cr3, slat_cr3, ram_write_req) }
+            });
+            assert_eq!(resp, MemOpResponse::new(HcMemStatus::Ok, 128));
+            assert_eq!(world.ram.read_vec(ram_ok_b * PAGE_SIZE + 0x100, 128), write_data);
+
+            // 2. Non-RAM/MMIO, `boot_img` (even though inside usable RAM!), and `heap_range`
+            //    are all rejected by the active global guard for both read and write.
+            let rejected_reqs = [
+                // MMIO target (physical & virtual)
+                MemOpRequest {
+                    target_cr3: 0,
+                    target_addr: gpa_mmio as u64,
+                    buf_va: caller_va,
+                    len: 64,
+                    flags: MEM_OP_FLAG_PHYSICAL,
+                },
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_va + 3 * PAGE_SIZE as u64,
+                    buf_va: caller_va,
+                    len: 64,
+                    flags: 0,
+                },
+                // Caller buffer mapped to MMIO
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_va,
+                    buf_va: caller_mmio_va,
+                    len: 64,
+                    flags: 0,
+                },
+                // `boot_img` target (inside usable RAM, still protected!)
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_va + 2 * PAGE_SIZE as u64,
+                    buf_va: caller_va,
+                    len: 64,
+                    flags: 0,
+                },
+                // `heap_range` target (non-identity alias GPA)
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_va + 4 * PAGE_SIZE as u64,
+                    buf_va: caller_va,
+                    len: 64,
+                    flags: 0,
+                },
+            ];
+            for req in rejected_reqs {
+                let r = world.with_mapped(|| {
+                    // SAFETY: Active global guard rejects before dereferencing disallowed pages.
+                    unsafe { mem_read_with_slat(caller_cr3, slat_cr3, req) }
+                });
+                let w = world.with_mapped(|| {
+                    // SAFETY: Active global guard rejects before dereferencing disallowed pages.
+                    unsafe { mem_write_with_slat(caller_cr3, slat_cr3, req) }
+                });
+                assert_eq!(r, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+                assert_eq!(w, MemOpResponse::new(HcMemStatus::InvalidAddress, 0));
+            }
+
+            // Canaries in MMIO, boot_img, and heap pages must remain completely untouched.
+            assert!(world.ram.read_vec(mmio_page * PAGE_SIZE, PAGE_SIZE).iter().all(|&b| b == 0xDF));
+            assert!(world.ram.read_vec(boot_img_page * PAGE_SIZE, PAGE_SIZE).iter().all(|&b| b == 0xB7));
+            assert!(world.ram.read_vec(heap_table_page * PAGE_SIZE, PAGE_SIZE).iter().all(|&b| b == 0xCC));
+        });
     }
 }

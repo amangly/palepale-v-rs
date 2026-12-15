@@ -90,10 +90,14 @@ pub trait ArchBackend: Sized {
     /// - Write-once initialization: must execute at most once during single-threaded attachment
     ///   initialization strictly before any VMEXIT or concurrent access invokes backend operations
     ///   (no concurrent reads, executions, or writes).
-    /// - On AMD, `bi.vmcb_gadget` must be non-null and valid for reading bytes `0..23` and byte
-    ///   `25` within a single live allocation of at least 26 bytes without data races, containing
-    ///   Hyper-V's valid x86-64 Win64-ABI VMCB-lookup instruction sequence; the initialized gadget
-    ///   bytes must remain stable and executable thereafter.
+    /// - On Intel, caller must execute on `x86_64` hardware at Ring 0 / VMX root where VMX
+    ///   capability MSRs (`0x482`, `0x48B`, `0x48C`) are readable when advertised by
+    ///   `CPUID.01H:ECX[5]`.
+    /// - On AMD, caller must execute on `x86_64` hardware (for `CPUID` `FlushByAsid` probing) and
+    ///   `bi.vmcb_gadget` must be non-null and valid for reading bytes `0..23` and byte `25` within
+    ///   a single live allocation of at least 26 bytes without data races, containing Hyper-V's
+    ///   valid x86-64 Win64-ABI VMCB-lookup instruction sequence; the initialized gadget bytes
+    ///   must remain stable and executable thereafter.
     unsafe fn init(bi: &BootInfo);
 
     /// Captures the current vCPU's guest register snapshot from the detour arguments and VMCS/VMCB.

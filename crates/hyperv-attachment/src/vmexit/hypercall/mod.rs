@@ -21,6 +21,11 @@
 //!   (`static_cast<std::uint16_t>(regs.r8)`).
 //! - [`HcType::HidePage`] forwards `(regs.rdx, 1)` to [`crate::slat::hook::hide`], matching C++'s
 //!   default argument `page_count = 1` in `slat/hook/hide.hpp:14`.
+//! - [`HcType::MemRead`] (`11`) and [`HcType::MemWrite`] (`12`) decode `[rdx, r8, r9, r10, r11]`
+//!   into [`MemOpRequest`], run [`crate::mem::guest::validate_mem_op_request`] upfront with zero
+//!   backend calls on invalid input, execute the bounds-checked 2D transfer core when valid,
+//!   store [`MemOpResponse::raw`] in `regs.rax`, and return `true` so `vmexit::detour` writes it
+//!   back.
 //! - **Not NMI-safe:** hypercall arms may acquire Lock Levels 1–5 (`SHADOW_MTX`, `HOOKS`,
 //!   `logs::STATE`, `slab::BUCKETS`, `page::PAGE_MTX`). Caller must hold **no** attachment locks.
 
@@ -29,10 +34,14 @@ use crate::arch::defs::{PAGE_MASK, PAGE_SHIFT, PAGE_SIZE, PhysAddr};
 use crate::logs;
 use crate::mem;
 use crate::slat;
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 use ia32::cr::Cr3;
 use shared::guest_regs::GuestRegs;
-use shared::hypercall::{ALLOWED_KEY, HcInfo, HcType};
+use shared::hypercall::{
+    ALLOWED_KEY, HcInfo, HcMemStatus, HcType, MAX_MEM_OP_LEN, MEM_OP_FLAG_MASK,
+    MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_ACK_BIT, MEM_OP_RESP_BYTES_SHIFT, MEM_OP_RESP_STATUS_MASK,
+    MemOpRequest, MemOpResponse,
+};
 
 /// Return sentinel written to `regs.rax` by [`HcType::Test`] (`hypercall.cpp:21`).
 pub const TEST_MAGIC: u64 = 0x1337;
@@ -72,11 +81,50 @@ const _: () = {
     assert!(HcType::RemHeapSize as u64 == 8);
     assert!(HcType::AddLog as u64 == 9);
     assert!(HcType::FlushLogs as u64 == 10);
+    assert!(HcType::MemRead as u64 == 11);
+    assert!(HcType::MemWrite as u64 == 12);
+
+    assert!(size_of::<MemOpRequest>() == 40);
+    assert!(align_of::<MemOpRequest>() == 8);
+    assert!(offset_of!(MemOpRequest, target_cr3) == 0);
+    assert!(offset_of!(MemOpRequest, target_addr) == 8);
+    assert!(offset_of!(MemOpRequest, buf_va) == 16);
+    assert!(offset_of!(MemOpRequest, len) == 24);
+    assert!(offset_of!(MemOpRequest, flags) == 32);
+
+    assert!(size_of::<HcMemStatus>() == 2);
+    assert!(align_of::<HcMemStatus>() == 2);
+    assert!(HcMemStatus::Ok as u16 == 0);
+    assert!(HcMemStatus::InvalidAddress as u16 == 1);
+    assert!(HcMemStatus::InvalidLength as u16 == 2);
+    assert!(HcMemStatus::TargetTranslationFailed as u16 == 3);
+    assert!(HcMemStatus::BufferTranslationFailed as u16 == 4);
+    assert!(HcMemStatus::InvalidFlags as u16 == 5);
+
+    assert!(size_of::<MemOpResponse>() == 8);
+    assert!(align_of::<MemOpResponse>() == 8);
+    assert!(MAX_MEM_OP_LEN == 64 * 1024);
+    assert!(MEM_OP_FLAG_PHYSICAL == 1);
+    assert!(MEM_OP_FLAG_MASK == MEM_OP_FLAG_PHYSICAL);
+    assert!(MEM_OP_RESP_STATUS_MASK == 0xFFFF);
+    assert!(MEM_OP_RESP_ACK_BIT == (1u64 << 31));
+    assert!(MEM_OP_RESP_BYTES_SHIFT == 32);
+    assert!(mem::guest::IDENTITY_MAP_LIMIT == (1u64 << 39));
 
     let probe = HcInfo::new(HcType::FlushLogs, ALLOWED_KEY);
     assert!(probe.is_valid_key());
     assert!(matches!(probe.hc_type(), Some(HcType::FlushLogs)));
-    assert!(HcInfo::from_raw((ALLOWED_KEY << 16) | 11).hc_type().is_none());
+    let probe_r = HcInfo::new(HcType::MemRead, ALLOWED_KEY);
+    assert!(probe_r.is_valid_key());
+    assert!(matches!(probe_r.hc_type(), Some(HcType::MemRead)));
+    let probe_w = HcInfo::new(HcType::MemWrite, ALLOWED_KEY);
+    assert!(probe_w.is_valid_key());
+    assert!(matches!(probe_w.hc_type(), Some(HcType::MemWrite)));
+    assert!(
+        HcInfo::from_raw((ALLOWED_KEY << 16) | 13)
+            .hc_type()
+            .is_none()
+    );
     assert!(!HcInfo::new(HcType::Test, ALLOWED_KEY ^ 1).is_valid_key());
 };
 
@@ -102,6 +150,8 @@ pub(super) trait HypercallBackend {
     fn free_page_count(&mut self) -> usize;
     fn add_log(&mut self, regs: &GuestRegs);
     fn flush_logs(&mut self, guest_cr3: Cr3, guest_va: usize, count: u16) -> usize;
+    fn mem_read(&mut self, req: MemOpRequest) -> MemOpResponse;
+    fn mem_write(&mut self, req: MemOpRequest) -> MemOpResponse;
 }
 
 /// Injectable core of [`handle`] (`hypercall.cpp:11-126`, `docs/PORTING.md` §5 #12, #65).
@@ -211,6 +261,26 @@ pub(super) fn handle_with<B: HypercallBackend>(regs: &mut GuestRegs, backend: &m
             regs.rax = backend.flush_logs(guest_cr3, guest_va, count) as u64;
             true
         }
+
+        HcType::MemRead => {
+            let req = MemOpRequest::from_args([regs.rdx, regs.r8, regs.r9, regs.r10, regs.r11]);
+            let resp = match mem::guest::validate_mem_op_request(req) {
+                Ok(()) => backend.mem_read(req),
+                Err(status) => MemOpResponse::new(status, 0),
+            };
+            regs.rax = resp.raw();
+            true
+        }
+
+        HcType::MemWrite => {
+            let req = MemOpRequest::from_args([regs.rdx, regs.r8, regs.r9, regs.r10, regs.r11]);
+            let resp = match mem::guest::validate_mem_op_request(req) {
+                Ok(()) => backend.mem_write(req),
+                Err(status) => MemOpResponse::new(status, 0),
+            };
+            regs.rax = resp.raw();
+            true
+        }
     }
 }
 
@@ -303,6 +373,21 @@ impl HypercallBackend for RealHypercallBackend {
         // `logs::flush` preconditions.
         unsafe { logs::flush(guest_cr3, guest_va, count) }
     }
+
+    #[inline]
+    fn mem_read(&mut self, req: MemOpRequest) -> MemOpResponse {
+        // SAFETY: Caller of `handle` guarantees Ring -1 VMEXIT context after `arch::init` and
+        // live active-SLAT / guest page tables / target & caller buffers for `mem::guest::mem_read`.
+        unsafe { mem::guest::mem_read(req) }
+    }
+
+    #[inline]
+    fn mem_write(&mut self, req: MemOpRequest) -> MemOpResponse {
+        // SAFETY: Caller of `handle` guarantees Ring -1 VMEXIT context after `arch::init` and
+        // live active-SLAT / guest page tables / target & caller buffers for
+        // `mem::guest::mem_write`.
+        unsafe { mem::guest::mem_write(req) }
+    }
 }
 
 /// Dispatches an authenticated guest hypercall carried in `regs` during a `CPUID` VMEXIT.
@@ -326,7 +411,8 @@ impl HypercallBackend for RealHypercallBackend {
 ///   `intr::nmi`.
 /// - Whenever `regs.rcx` authenticates a valid hypercall, caller must uphold every forwarded
 ///   memory, SLAT, allocator, APIC, and non-overlapping host-integrity precondition of the
-///   dispatched subsystem (`arch::guest_cr3`, `mem::guest::{copy_phys, copy_virt, translate_va}`,
+///   dispatched subsystem (`arch::guest_cr3`,
+///   `mem::guest::{copy_phys, copy_virt, translate_va, mem_read, mem_write}`,
 ///   `mem::translate_slat`, `slat::hook::{add, remove, hide}`, `logs::{add, flush}`).
 #[must_use]
 pub unsafe fn handle(regs: &mut GuestRegs) -> bool {
@@ -385,6 +471,8 @@ mod tests {
             guest_va: usize,
             count: u16,
         },
+        MemRead(MemOpRequest),
+        MemWrite(MemOpRequest),
     }
 
     struct MockBackend {
@@ -400,6 +488,8 @@ mod tests {
         hide_page_ret: bool,
         free_page_count_val: usize,
         flush_logs_ret: usize,
+        mem_read_ret: MemOpResponse,
+        mem_write_ret: MemOpResponse,
     }
 
     impl MockBackend {
@@ -417,6 +507,8 @@ mod tests {
                 hide_page_ret: true,
                 free_page_count_val: 42,
                 flush_logs_ret: 7,
+                mem_read_ret: MemOpResponse::new(HcMemStatus::Ok, 64),
+                mem_write_ret: MemOpResponse::new(HcMemStatus::Ok, 64),
             }
         }
     }
@@ -509,6 +601,16 @@ mod tests {
             });
             self.flush_logs_ret
         }
+
+        fn mem_read(&mut self, req: MemOpRequest) -> MemOpResponse {
+            self.calls.push(Call::MemRead(req));
+            self.mem_read_ret
+        }
+
+        fn mem_write(&mut self, req: MemOpRequest) -> MemOpResponse {
+            self.calls.push(Call::MemWrite(req));
+            self.mem_write_ret
+        }
     }
 
     fn seeded_regs(rcx: u64) -> GuestRegs {
@@ -550,7 +652,10 @@ mod tests {
                 Layout::from_size_align(pages * PAGE_SIZE, PAGE_SIZE).expect("valid page layout");
             // SAFETY: Non-zero 4 KiB-aligned layout.
             let ptr = unsafe { alloc_zeroed(layout) };
-            assert!(!ptr.is_null(), "synthetic page-table allocation must succeed");
+            assert!(
+                !ptr.is_null(),
+                "synthetic page-table allocation must succeed"
+            );
             Self { ptr, layout, pages }
         }
 
@@ -628,6 +733,12 @@ mod tests {
         fn flush_logs(&mut self, _: Cr3, _: usize, _: u16) -> usize {
             unreachable!("unexpected flush_logs")
         }
+        fn mem_read(&mut self, _: MemOpRequest) -> MemOpResponse {
+            unreachable!("unexpected mem_read")
+        }
+        fn mem_write(&mut self, _: MemOpRequest) -> MemOpResponse {
+            unreachable!("unexpected mem_write")
+        }
     }
 
     #[test]
@@ -644,6 +755,8 @@ mod tests {
             HcType::RemHeapSize,
             HcType::AddLog,
             HcType::FlushLogs,
+            HcType::MemRead,
+            HcType::MemWrite,
         ];
 
         for bad_key in [
@@ -665,7 +778,7 @@ mod tests {
 
         // Valid ALLOWED_KEY paired with unknown HcType discriminants must also return false
         // without mutating `regs` or invoking any backend method.
-        for unknown_type in [11u64, 12, 0x00FF, 0x1234, 0xFFFE, 0xFFFF] {
+        for unknown_type in [13u64, 14, 0x00FF, 0x1234, 0xFFFE, 0xFFFF] {
             let mut backend = MockBackend::new();
             let before = seeded_regs((ALLOWED_KEY << 16) | unknown_type);
             let mut regs = before;
@@ -908,8 +1021,9 @@ mod tests {
             // Prove ordinary `translate_va_with` fails (`0`) on execute-only leaf while
             // `translate_slat_with` succeeds (§5 #12).
             // SAFETY: `tables` owns live, 4 KiB-aligned 512-entry tables.
-            let ordinary =
-                unsafe { translate_va_with(hyperv_root, shadow_gpa as usize, |pa| tables.map_pa(pa)) };
+            let ordinary = unsafe {
+                translate_va_with(hyperv_root, shadow_gpa as usize, |pa| tables.map_pa(pa))
+            };
             assert_eq!(ordinary, 0);
 
             let mut backend = RealSlatWalkBackend {
@@ -1042,5 +1156,627 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn mem_op_layout_and_constants_pins() {
+        assert_eq!(HcType::MemRead as u64, 11);
+        assert_eq!(HcType::MemWrite as u64, 12);
+        assert_eq!(size_of::<MemOpRequest>(), 40);
+        assert_eq!(align_of::<MemOpRequest>(), 8);
+        assert_eq!(offset_of!(MemOpRequest, target_cr3), 0);
+        assert_eq!(offset_of!(MemOpRequest, target_addr), 8);
+        assert_eq!(offset_of!(MemOpRequest, buf_va), 16);
+        assert_eq!(offset_of!(MemOpRequest, len), 24);
+        assert_eq!(offset_of!(MemOpRequest, flags), 32);
+        assert_eq!(size_of::<HcMemStatus>(), 2);
+        assert_eq!(align_of::<HcMemStatus>(), 2);
+        assert_eq!(size_of::<MemOpResponse>(), 8);
+        assert_eq!(align_of::<MemOpResponse>(), 8);
+        assert_eq!(MAX_MEM_OP_LEN, 64 * 1024);
+        assert_eq!(MEM_OP_FLAG_PHYSICAL, 1);
+        assert_eq!(MEM_OP_FLAG_MASK, 1);
+        assert_eq!(MEM_OP_RESP_STATUS_MASK, 0xFFFF);
+        assert_eq!(MEM_OP_RESP_ACK_BIT, 1 << 31);
+        assert_eq!(MEM_OP_RESP_BYTES_SHIFT, 32);
+        assert_eq!(mem::guest::IDENTITY_MAP_LIMIT, 1u64 << 39);
+    }
+
+    #[test]
+    fn mem_op_rejects_invalid_inputs_with_zero_backend_calls_and_preserves_other_regs() {
+        let valid_virt = MemOpRequest {
+            target_cr3: 0x0000_0001_0020_0000,
+            target_addr: 0xFFFF_F800_1234_5000,
+            buf_va: 0x0000_7FF6_0001_0000,
+            len: 256,
+            flags: 0,
+        };
+        let valid_phys = MemOpRequest {
+            target_cr3: 0,
+            target_addr: 0x0000_0000_1000_0000,
+            buf_va: 0x0000_7FF6_0001_0000,
+            len: 256,
+            flags: MEM_OP_FLAG_PHYSICAL,
+        };
+
+        let cases: &[(MemOpRequest, HcMemStatus)] = &[
+            // Bad flags (checked before length/address).
+            (
+                MemOpRequest {
+                    flags: 1 << 1,
+                    len: 0,
+                    target_addr: 0x0000_8000_0000_0000,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            (
+                MemOpRequest {
+                    flags: MEM_OP_FLAG_PHYSICAL | (1 << 1),
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            (
+                MemOpRequest {
+                    flags: 1 << 63,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            (
+                MemOpRequest {
+                    flags: u64::MAX,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidFlags,
+            ),
+            // Zero length & > MAX_MEM_OP_LEN (checked before address).
+            (
+                MemOpRequest {
+                    len: 0,
+                    target_addr: 0x0000_8000_0000_0000,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: 0,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: MAX_MEM_OP_LEN + 1,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: MAX_MEM_OP_LEN + 1,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            (
+                MemOpRequest {
+                    len: u64::MAX,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidLength,
+            ),
+            // Non-canonical target VA (virtual mode) and non-canonical buf_va (virtual & physical).
+            (
+                MemOpRequest {
+                    target_addr: 0x0000_8000_0000_0000,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0xFFFF_7FFF_FFFF_FFFF,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0x0001_0000_0000_0000,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0x0000_8000_0000_0000,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0xFFFF_7FFF_FFFF_FFFF,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            // Canonical hole crossing on target_addr and buf_va.
+            (
+                MemOpRequest {
+                    target_addr: 0x0000_7FFF_FFFF_FFFF,
+                    len: 2,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0x0000_7FFF_FFFF_F800,
+                    len: 0x1000,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0x0000_7FFF_FFFF_FFFF,
+                    len: 2,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0x0000_7FFF_FFFF_F000,
+                    len: 0x1001,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            // u64 wrapping overflow on target_addr and buf_va.
+            (
+                MemOpRequest {
+                    target_addr: u64::MAX,
+                    len: 2,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: 0xFFFF_FFFF_FFFF_F000,
+                    len: 0x1001,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: u64::MAX,
+                    len: 2,
+                    ..valid_virt
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    buf_va: 0xFFFF_FFFF_FFFF_F800,
+                    len: 0x1000,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            // Physical GPA >= 512 GiB, crossing 512 GiB, and physical u64 overflow.
+            (
+                MemOpRequest {
+                    target_addr: mem::guest::IDENTITY_MAP_LIMIT,
+                    len: 1,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: mem::guest::IDENTITY_MAP_LIMIT + 0x1000,
+                    len: 16,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: mem::guest::IDENTITY_MAP_LIMIT - 1,
+                    len: 2,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: mem::guest::IDENTITY_MAP_LIMIT - 0x800,
+                    len: 0x1000,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+            (
+                MemOpRequest {
+                    target_addr: u64::MAX,
+                    len: 1,
+                    ..valid_phys
+                },
+                HcMemStatus::InvalidAddress,
+            ),
+        ];
+
+        for hc_type in [HcType::MemRead, HcType::MemWrite] {
+            for &(req, expected_status) in cases {
+                let mut backend = MockBackend::new();
+                let mut before = seeded_regs(HcInfo::new(hc_type, ALLOWED_KEY).raw());
+                let args = req.to_args();
+                before.rdx = args[0];
+                before.r8 = args[1];
+                before.r9 = args[2];
+                before.r10 = args[3];
+                before.r11 = args[4];
+                let mut regs = before;
+
+                assert!(handle_with(&mut regs, &mut backend));
+                assert!(
+                    backend.calls.is_empty(),
+                    "invalid input must make zero backend calls: {req:?}"
+                );
+
+                let expected_resp = MemOpResponse::new(expected_status, 0);
+                assert_only_rax_changed(&before, &regs, expected_resp.raw());
+                let decoded = MemOpResponse::from_raw(regs.rax);
+                assert!(decoded.is_acknowledged());
+                assert_eq!(decoded.status(), Some(expected_status));
+                assert_eq!(decoded.bytes_transferred(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatches_mem_read_and_mem_write_forwarding_decoded_request_and_response() {
+        let requests = [
+            MemOpRequest {
+                target_cr3: 0x0000_0001_2345_0018,
+                target_addr: 0xFFFF_F800_0100_0040,
+                buf_va: 0x0000_7FF6_1234_5678,
+                len: 1,
+                flags: 0,
+            },
+            MemOpRequest {
+                target_cr3: 0x0000_0002_CAFE_0000,
+                target_addr: 0x0000_7FFF_FFFF_F000,
+                buf_va: 0xFFFF_FFFF_FFFF_F000,
+                len: 0x1000,
+                flags: 0,
+            },
+            MemOpRequest {
+                target_cr3: 0,
+                target_addr: mem::guest::IDENTITY_MAP_LIMIT - MAX_MEM_OP_LEN,
+                buf_va: 0x0000_0000_0010_0000,
+                len: MAX_MEM_OP_LEN,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            },
+        ];
+
+        let responses = [
+            MemOpResponse::new(HcMemStatus::Ok, 1),
+            MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0x0ABC),
+            MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0x1234),
+        ];
+
+        for (req, resp) in requests.into_iter().zip(responses) {
+            let args = req.to_args();
+
+            // HcType::MemRead
+            {
+                let mut backend = MockBackend::new();
+                backend.mem_read_ret = resp;
+                let mut before = seeded_regs(HcInfo::new(HcType::MemRead, ALLOWED_KEY).raw());
+                before.rdx = args[0];
+                before.r8 = args[1];
+                before.r9 = args[2];
+                before.r10 = args[3];
+                before.r11 = args[4];
+                let mut regs = before;
+
+                assert!(handle_with(&mut regs, &mut backend));
+                assert_only_rax_changed(&before, &regs, resp.raw());
+                assert_eq!(backend.calls, std::vec![Call::MemRead(req)]);
+            }
+
+            // HcType::MemWrite
+            {
+                let mut backend = MockBackend::new();
+                backend.mem_write_ret = resp;
+                let mut before = seeded_regs(HcInfo::new(HcType::MemWrite, ALLOWED_KEY).raw());
+                before.rdx = args[0];
+                before.r8 = args[1];
+                before.r9 = args[2];
+                before.r10 = args[3];
+                before.r11 = args[4];
+                let mut regs = before;
+
+                assert!(handle_with(&mut regs, &mut backend));
+                assert_only_rax_changed(&before, &regs, resp.raw());
+                assert_eq!(backend.calls, std::vec![Call::MemWrite(req)]);
+            }
+        }
+    }
+
+    #[test]
+    fn handle_with_mem_read_and_mem_write_end_to_end_synthetic_2d_paging() {
+        use crate::arch::defs::VirtAddr;
+        use crate::mem::map::test_override::with_identity_map;
+
+        struct RealMemOpBackend {
+            caller_cr3: Cr3,
+            slat_cr3: Cr3,
+        }
+
+        impl HypercallBackend for RealMemOpBackend {
+            fn guest_cr3(&mut self) -> Cr3 {
+                unreachable!("unexpected guest_cr3")
+            }
+            fn copy_phys(&mut self, _: usize, _: usize, _: u64) -> bool {
+                unreachable!("unexpected copy_phys")
+            }
+            fn copy_virt(&mut self, _: Cr3, _: usize, _: Cr3, _: usize, _: u64) -> bool {
+                unreachable!("unexpected copy_virt")
+            }
+            fn translate_guest_va(&mut self, _: Cr3, _: usize) -> PhysAddr {
+                unreachable!("unexpected translate_guest_va")
+            }
+            fn hyperv_slat_cr3(&mut self) -> Cr3 {
+                unreachable!("unexpected hyperv_slat_cr3")
+            }
+            fn translate_slat(&mut self, _: Cr3, _: usize) -> PhysAddr {
+                unreachable!("unexpected translate_slat")
+            }
+            fn hook_add(&mut self, _: PhysAddr, _: PhysAddr) -> bool {
+                unreachable!("unexpected hook_add")
+            }
+            fn hook_remove(&mut self, _: PhysAddr) -> bool {
+                unreachable!("unexpected hook_remove")
+            }
+            fn hide_page(&mut self, _: PhysAddr, _: usize) -> bool {
+                unreachable!("unexpected hide_page")
+            }
+            fn free_page_count(&mut self) -> usize {
+                unreachable!("unexpected free_page_count")
+            }
+            fn add_log(&mut self, _: &GuestRegs) {
+                unreachable!("unexpected add_log")
+            }
+            fn flush_logs(&mut self, _: Cr3, _: usize, _: u16) -> usize {
+                unreachable!("unexpected flush_logs")
+            }
+            fn mem_read(&mut self, req: MemOpRequest) -> MemOpResponse {
+                // SAFETY: Active `with_identity_map` arena owns all SLAT/guest tables and pages.
+                unsafe { mem::guest::mem_read_with_slat(self.caller_cr3, self.slat_cr3, req) }
+            }
+            fn mem_write(&mut self, req: MemOpRequest) -> MemOpResponse {
+                // SAFETY: Active `with_identity_map` arena owns all SLAT/guest tables and pages.
+                unsafe { mem::guest::mem_write_with_slat(self.caller_cr3, self.slat_cr3, req) }
+            }
+        }
+
+        // Build a minimal 4-level SLAT + 2 guest address spaces inside `AlignedPages`.
+        let arena = AlignedPages::new(40);
+        let mut next_page = 1usize;
+        let mut alloc_p = || {
+            let p = next_page;
+            next_page += 1;
+            p
+        };
+
+        let slat_pml4 = alloc_p();
+        let map_slat_4k = |alloc_p: &mut dyn FnMut() -> usize, gpa: u64, hpa_page: usize| {
+            let v = VirtAddr(gpa);
+            let ensure = |table: usize, idx: usize, alloc_p: &mut dyn FnMut() -> usize| -> usize {
+                // SAFETY: In-bounds 8-byte-aligned slot inside `arena.ptr`.
+                let cur = unsafe {
+                    arena
+                        .ptr
+                        .add(table * PAGE_SIZE + idx * 8)
+                        .cast::<u64>()
+                        .read()
+                };
+                if cur != 0 {
+                    ((cur & 0x0000_FFFF_FFFF_F000) as usize) / PAGE_SIZE
+                } else {
+                    let child = alloc_p();
+                    arena.set_entry(table, idx, ((child * PAGE_SIZE) as u64) | 0x7);
+                    child
+                }
+            };
+            let pdpt = ensure(slat_pml4, v.pml4e(), alloc_p);
+            let pd = ensure(pdpt, v.pdpte(), alloc_p);
+            let pt = ensure(pd, v.pde(), alloc_p);
+            arena.set_entry(pt, v.pte(), ((hpa_page * PAGE_SIZE) as u64) | 0x7);
+            (pt, v.pte())
+        };
+
+        // Guest tables (target and caller) at distinct non-identity GPAs.
+        let t_pml4_hpa = alloc_p();
+        let t_pdpt_hpa = alloc_p();
+        let t_pd_hpa = alloc_p();
+        let t_pt_hpa = alloc_p();
+        let t_pml4_gpa = 0x0010_0000u64;
+        let t_pdpt_gpa = 0x0010_1000u64;
+        let t_pd_gpa = 0x0010_2000u64;
+        let t_pt_gpa = 0x0010_3000u64;
+
+        let c_pml4_hpa = alloc_p();
+        let c_pdpt_hpa = alloc_p();
+        let c_pd_hpa = alloc_p();
+        let c_pt_hpa = alloc_p();
+        let c_pml4_gpa = 0x0020_0000u64;
+        let c_pdpt_gpa = 0x0020_1000u64;
+        let c_pd_gpa = 0x0020_2000u64;
+        let c_pt_gpa = 0x0020_3000u64;
+
+        let t_data0_hpa = alloc_p();
+        let t_data1_hpa = alloc_p();
+        let c_data0_hpa = alloc_p();
+        let c_data1_hpa = alloc_p();
+        let t_data0_gpa = 0x0030_0000u64;
+        let t_data1_gpa = 0x0030_1000u64;
+        let c_data0_gpa = 0x0040_0000u64;
+        let c_data1_gpa = 0x0040_1000u64;
+
+        for (gpa, hpa) in [
+            (t_pml4_gpa, t_pml4_hpa),
+            (t_pdpt_gpa, t_pdpt_hpa),
+            (t_pd_gpa, t_pd_hpa),
+            (t_pt_gpa, t_pt_hpa),
+            (c_pml4_gpa, c_pml4_hpa),
+            (c_pdpt_gpa, c_pdpt_hpa),
+            (c_pd_gpa, c_pd_hpa),
+            (c_pt_gpa, c_pt_hpa),
+            (t_data0_gpa, t_data0_hpa),
+            (t_data1_gpa, t_data1_hpa),
+            (c_data0_gpa, c_data0_hpa),
+            (c_data1_gpa, c_data1_hpa),
+        ] {
+            map_slat_4k(&mut alloc_p, gpa, hpa);
+        }
+
+        let target_va: u64 = 0xFFFF_F800_0000_0000;
+        let caller_va: u64 = 0x0000_0000_0040_0000;
+        let tv = VirtAddr(target_va);
+        let cv = VirtAddr(caller_va);
+
+        arena.set_entry(t_pml4_hpa, tv.pml4e(), t_pdpt_gpa | 0x3);
+        arena.set_entry(t_pdpt_hpa, tv.pdpte(), t_pd_gpa | 0x3);
+        arena.set_entry(t_pd_hpa, tv.pde(), t_pt_gpa | 0x3);
+        arena.set_entry(t_pt_hpa, tv.pte(), t_data0_gpa | 0x3);
+        arena.set_entry(t_pt_hpa, tv.pte() + 1, t_data1_gpa | 0x3);
+
+        arena.set_entry(c_pml4_hpa, cv.pml4e(), c_pdpt_gpa | 0x3);
+        arena.set_entry(c_pdpt_hpa, cv.pdpte(), c_pd_gpa | 0x3);
+        arena.set_entry(c_pd_hpa, cv.pde(), c_pt_gpa | 0x3);
+        arena.set_entry(c_pt_hpa, cv.pte(), c_data0_gpa | 0x3);
+        arena.set_entry(c_pt_hpa, cv.pte() + 1, c_data1_gpa | 0x3);
+
+        // Seed 64 bytes straddling target page 0 (+0xFE0..+0x1000) and page 1 (+0x0..+0x20).
+        let read_payload: [u8; 64] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+        // SAFETY: Ranges lie strictly within owned `arena.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                read_payload.as_ptr(),
+                arena.ptr.add(t_data0_hpa * PAGE_SIZE + 0xFE0),
+                32,
+            );
+            core::ptr::copy_nonoverlapping(
+                read_payload.as_ptr().add(32),
+                arena.ptr.add(t_data1_hpa * PAGE_SIZE),
+                32,
+            );
+        }
+
+        let mut backend = RealMemOpBackend {
+            caller_cr3: Cr3::from_raw(c_pml4_gpa),
+            slat_cr3: Cr3::from_raw((slat_pml4 * PAGE_SIZE) as u64),
+        };
+
+        // 1. Cross-page virtual MemRead through `handle_with`.
+        let req_read = MemOpRequest {
+            target_cr3: t_pml4_gpa,
+            target_addr: target_va + 0xFE0,
+            buf_va: caller_va + 0xFF0,
+            len: 64,
+            flags: 0,
+        };
+        let mut before = seeded_regs(HcInfo::new(HcType::MemRead, ALLOWED_KEY).raw());
+        let args = req_read.to_args();
+        before.rdx = args[0];
+        before.r8 = args[1];
+        before.r9 = args[2];
+        before.r10 = args[3];
+        before.r11 = args[4];
+        let mut regs = before;
+
+        // SAFETY: `arena.ptr` is 4 KiB-aligned and live for the closure.
+        let handled =
+            unsafe { with_identity_map(arena.ptr, || handle_with(&mut regs, &mut backend)) };
+        assert!(handled);
+        assert_only_rax_changed(
+            &before,
+            &regs,
+            MemOpResponse::new(HcMemStatus::Ok, 64).raw(),
+        );
+
+        let mut copied_out = [0u8; 64];
+        // SAFETY: Ranges lie strictly within owned `arena.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                arena.ptr.add(c_data0_hpa * PAGE_SIZE + 0xFF0),
+                copied_out.as_mut_ptr(),
+                16,
+            );
+            core::ptr::copy_nonoverlapping(
+                arena.ptr.add(c_data1_hpa * PAGE_SIZE),
+                copied_out.as_mut_ptr().add(16),
+                48,
+            );
+        }
+        assert_eq!(copied_out, read_payload);
+
+        // 2. Unmap target page 1 -> MemWrite across boundary writes exact 32-byte prefix and
+        //    returns `TargetTranslationFailed` with `bytes_transferred == 32` in `regs.rax`.
+        arena.set_entry(t_pt_hpa, tv.pte() + 1, 0);
+        let write_payload: [u8; 64] = core::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
+        // SAFETY: Ranges lie strictly within owned `arena.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                write_payload.as_ptr(),
+                arena.ptr.add(c_data0_hpa * PAGE_SIZE + 0xFF0),
+                16,
+            );
+            core::ptr::copy_nonoverlapping(
+                write_payload.as_ptr().add(16),
+                arena.ptr.add(c_data1_hpa * PAGE_SIZE),
+                48,
+            );
+        }
+
+        let mut before_w = seeded_regs(HcInfo::new(HcType::MemWrite, ALLOWED_KEY).raw());
+        before_w.rdx = args[0];
+        before_w.r8 = args[1];
+        before_w.r9 = args[2];
+        before_w.r10 = args[3];
+        before_w.r11 = args[4];
+        let mut regs_w = before_w;
+
+        // SAFETY: `arena.ptr` is 4 KiB-aligned and live for the closure.
+        let handled_w =
+            unsafe { with_identity_map(arena.ptr, || handle_with(&mut regs_w, &mut backend)) };
+        assert!(handled_w);
+        assert_only_rax_changed(
+            &before_w,
+            &regs_w,
+            MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 32).raw(),
+        );
+
+        let mut target_prefix = [0u8; 32];
+        // SAFETY: Range lies strictly within owned `arena.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                arena.ptr.add(t_data0_hpa * PAGE_SIZE + 0xFE0),
+                target_prefix.as_mut_ptr(),
+                32,
+            );
+        }
+        assert_eq!(target_prefix, write_payload[..32]);
     }
 }

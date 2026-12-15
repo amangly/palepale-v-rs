@@ -18,11 +18,13 @@ use crate::arch::PAGE_SIZE;
 use crate::nt::alloc::VirtualAllocBuf;
 
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
+const PAGE_ALIGN_MASK_U64: u64 = !(PAGE_SIZE - 1);
 
 const _: () = {
     assert!(core::mem::size_of::<usize>() == 8);
     assert!(PAGE_SIZE == 0x1000);
     assert!(PAGE_SIZE_USIZE == 4096);
+    assert!(PAGE_ALIGN_MASK_U64 == 0xFFFF_FFFF_FFFF_F000);
 };
 
 #[cfg(not(test))]
@@ -343,6 +345,7 @@ impl ShadowMem {
 pub struct Shadow {
     mem: ShadowMem,
     gpa: u64,
+    initial_orig: Vec<u8>,
     #[cfg(test)]
     remove_hook: Option<Box<dyn FnOnce(u64) -> bool>>,
 }
@@ -352,6 +355,7 @@ impl Default for Shadow {
         Self {
             mem: ShadowMem::default(),
             gpa: 0,
+            initial_orig: Vec::new(),
             #[cfg(test)]
             remove_hook: None,
         }
@@ -368,9 +372,11 @@ impl fmt::Debug for Shadow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_core<Alloc, Snapshot, Translate, HookAdd>(
     curr_cr3: u64,
     page_va: u64,
+    expected_target_gpa: Option<u64>,
     off: usize,
     patch: &[u8],
     alloc_page: Alloc,
@@ -396,6 +402,22 @@ where
         );
         return None;
     }
+
+    let expected_page_gpa = match expected_target_gpa {
+        Some(gpa) => {
+            let aligned = gpa & PAGE_ALIGN_MASK_U64;
+            if aligned == 0 {
+                crate::log_err!(
+                    "hook: invalid expected target GPA {:#x} for {:#x}",
+                    gpa,
+                    page_va
+                );
+                return None;
+            }
+            Some(aligned)
+        }
+        None => None,
+    };
 
     let Some(mut mem) = alloc_page(PAGE_SIZE_USIZE) else {
         crate::log_err!("hook: shadow alloc failed");
@@ -431,17 +453,34 @@ where
         return None;
     }
 
-    if !patch.is_empty() {
+    let initial_orig = if !patch.is_empty() {
         let Some(dst) = mem.try_as_mut_slice() else {
             crate::log_err!("hook: shadow page is not writable");
             return None;
         };
+        let orig = dst[off..patch_end].to_vec();
         dst[off..patch_end].copy_from_slice(patch);
-    }
+        orig
+    } else {
+        Vec::new()
+    };
 
     let shadow_va = mem.as_ptr().expose_provenance() as u64;
     let target_gpa = translate_va(curr_cr3, page_va);
     let shadow_gpa = translate_va(curr_cr3, shadow_va);
+
+    if let Some(expected) = expected_page_gpa {
+        let actual_page_gpa = target_gpa & PAGE_ALIGN_MASK_U64;
+        if actual_page_gpa == 0 || actual_page_gpa != expected {
+            crate::log_err!(
+                "hook: shadow target GPA changed for {:#x} (expected {:#x}, got {:#x})",
+                page_va,
+                expected,
+                actual_page_gpa
+            );
+            return None;
+        }
+    }
 
     if target_gpa == 0 || shadow_gpa == 0 || !hook_add(target_gpa, shadow_gpa) {
         crate::log_err!("hook: hook_add failed for {:#x}", page_va);
@@ -451,6 +490,7 @@ where
     Some(Shadow {
         mem,
         gpa: target_gpa,
+        initial_orig,
         #[cfg(test)]
         remove_hook: None,
     })
@@ -480,6 +520,7 @@ impl Shadow {
         create_core(
             curr_cr3,
             page_va,
+            None,
             off,
             patch,
             |size| VirtualAllocBuf::new(size).map(ShadowMem::from_native),
@@ -503,9 +544,53 @@ impl Shadow {
         )
     }
 
+    /// Identical to [`Shadow::create`], but additionally verifies that the translated target
+    /// page GPA still matches `expected_target_gpa` (4 KiB page-aligned) strictly before
+    /// invoking Ring -1 `hook_add`.
+    ///
+    /// Prevents a page-remapping race from calling `hook_add` on a different physical page
+    /// (which might already have an active shared shadow page in `HookManager`).
+    ///
+    /// # Safety
+    /// Same preconditions as [`Shadow::create`].
+    pub unsafe fn create_for_gpa(
+        curr_cr3: u64,
+        page_va: u64,
+        expected_target_gpa: u64,
+        off: usize,
+        patch: &[u8],
+    ) -> Option<Self> {
+        create_core(
+            curr_cr3,
+            page_va,
+            Some(expected_target_gpa),
+            off,
+            patch,
+            |size| VirtualAllocBuf::new(size).map(ShadowMem::from_native),
+            |cr3, va, dst_ptr, len| {
+                let dst_va = dst_ptr.expose_provenance() as u64;
+                // SAFETY: Caller upholds `Shadow::create_for_gpa`'s hypervisor/CR3/mapping contract.
+                // `dst_ptr` points to a freshly committed, pre-faulted, working-set-locked,
+                // zero-initialized 4096-byte `VirtualAllocBuf` page with exposed provenance and
+                // no live Rust references.
+                unsafe { crate::hypercall::virt_copy(cr3, va, cr3, dst_va, len as u64) }
+            },
+            |cr3, va| {
+                // SAFETY: Caller upholds `Shadow::create_for_gpa`'s hypervisor/CR3 contract.
+                unsafe { crate::hypercall::translate_va(cr3, va) }
+            },
+            |target_gpa, shadow_gpa| {
+                // SAFETY: Caller upholds `Shadow::create_for_gpa`'s hypervisor/SLAT contract; the
+                // backing allocation stays owned by `Shadow` until `hook_remove` completes.
+                unsafe { crate::hypercall::hook_add(target_gpa, shadow_gpa) }
+            },
+        )
+    }
+
     /// Injectable test core sharing the exact creation sequence with [`Shadow::create`]
     /// without invoking Win32 `VirtualAlloc` or live `cpuid` hypercalls.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_with<Alloc, Snapshot, Translate, HookAdd>(
         curr_cr3: u64,
         page_va: u64,
@@ -526,6 +611,48 @@ impl Shadow {
         let mut shadow = create_core(
             curr_cr3,
             page_va,
+            None,
+            off,
+            patch,
+            |size| alloc_page(size).map(ShadowMem::Test),
+            |cr3, va, dst_ptr, len| {
+                // SAFETY: `dst_ptr` comes from `TestShadowPage::new(PAGE_SIZE_USIZE, ..)` and
+                // owns `len` initialized writable bytes with no active Rust borrows.
+                let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, len) };
+                snapshot_page(cr3, va, dst)
+            },
+            translate_va,
+            hook_add,
+        )?;
+        shadow.remove_hook = remove_hook;
+        Some(shadow)
+    }
+
+    /// Injectable test core sharing the exact creation sequence with [`Shadow::create_for_gpa`].
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_for_gpa_with<Alloc, Snapshot, Translate, HookAdd>(
+        curr_cr3: u64,
+        page_va: u64,
+        expected_target_gpa: u64,
+        off: usize,
+        patch: &[u8],
+        alloc_page: Alloc,
+        mut snapshot_page: Snapshot,
+        translate_va: Translate,
+        hook_add: HookAdd,
+        remove_hook: Option<Box<dyn FnOnce(u64) -> bool>>,
+    ) -> Option<Self>
+    where
+        Alloc: FnOnce(usize) -> Option<TestShadowPage>,
+        Snapshot: FnMut(u64, u64, &mut [u8]) -> bool,
+        Translate: FnMut(u64, u64) -> u64,
+        HookAdd: FnOnce(u64, u64) -> bool,
+    {
+        let mut shadow = create_core(
+            curr_cr3,
+            page_va,
+            Some(expected_target_gpa),
             off,
             patch,
             |size| alloc_page(size).map(ShadowMem::Test),
@@ -554,6 +681,14 @@ impl Shadow {
         self.gpa
     }
 
+    /// Returns the unmodified snapshot bytes overwritten by the initial `patch` applied during
+    /// [`Shadow::create`] / [`Shadow::create_for_gpa`], or an empty slice when no initial patch
+    /// was applied or after [`Shadow::reset`] / [`Shadow::release`].
+    #[inline]
+    pub fn initial_orig_bytes(&self) -> &[u8] {
+        &self.initial_orig
+    }
+
     /// Relinquishes ownership of both the SLAT hook and its backing allocation without
     /// calling `hook_remove` or `VirtualFree`, leaving them in place.
     ///
@@ -561,6 +696,7 @@ impl Shadow {
     #[must_use]
     pub fn release(&mut self) -> (*mut u8, u64) {
         let gpa = core::mem::replace(&mut self.gpa, 0);
+        self.initial_orig.clear();
         #[cfg(test)]
         let _remove_hook = self.remove_hook.take();
         let ptr = self.mem.release();
@@ -573,6 +709,7 @@ impl Shadow {
     /// unwind during teardown never remove the same hook twice.
     pub fn reset(&mut self) {
         let gpa = core::mem::replace(&mut self.gpa, 0);
+        self.initial_orig.clear();
         #[cfg(test)]
         let remove_hook = self.remove_hook.take();
 
@@ -751,11 +888,15 @@ mod tests {
         s.reset();
         drop(s);
 
-        // Non-invoked native codegen retention for production `Shadow::create` (`PORTING.md` §5 #41).
+        // Non-invoked native codegen retention for production `Shadow::create` and
+        // `Shadow::create_for_gpa` (`PORTING.md` §5 #41).
         #[cfg(not(miri))]
         {
             let create_fn: unsafe fn(u64, u64, usize, &[u8]) -> Option<Shadow> = Shadow::create;
+            let create_for_gpa_fn: unsafe fn(u64, u64, u64, usize, &[u8]) -> Option<Shadow> =
+                Shadow::create_for_gpa;
             let _ = core::hint::black_box(create_fn as *const ());
+            let _ = core::hint::black_box(create_for_gpa_fn as *const ());
         }
     }
 
@@ -1360,5 +1501,114 @@ mod tests {
         assert!(shadow.is_active());
         assert_eq!(shadow.as_slice().unwrap()[0], 0xC3);
         drop(shadow);
+    }
+
+    #[test]
+    fn initial_orig_bytes_and_create_for_gpa_guard_gpa_mismatch() {
+        // 1. Non-uniform snapshot captures exact overwritten bytes in `initial_orig_bytes()`,
+        //    and clears them on `reset()` and `release()`.
+        let patch = [0xAA, 0xBB, 0xCC, 0xDD];
+        let off = 0x120usize;
+        let expected_orig: [u8; 4] = [0x20, 0x21, 0x22, 0x23];
+        let mut s = Shadow::create_for_gpa_with(
+            TEST_CR3,
+            TEST_PAGE_VA,
+            TEST_TARGET_GPA,
+            off,
+            &patch,
+            |size| TestShadowPage::new(size, None, None),
+            |_cr3, _va, dst| {
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = (i & 0xFF) as u8;
+                }
+                true
+            },
+            |_cr3, va| {
+                if va == TEST_PAGE_VA {
+                    TEST_TARGET_GPA
+                } else {
+                    TEST_SHADOW_GPA
+                }
+            },
+            |_t, _s| true,
+            Some(Box::new(|_gpa| true)),
+        )
+        .expect("matching GPA must succeed");
+        assert_eq!(s.initial_orig_bytes(), &expected_orig);
+        assert_eq!(&s.as_slice().unwrap()[off..off + 4], &patch);
+        s.reset();
+        assert!(s.initial_orig_bytes().is_empty());
+
+        // 2. Zero expected GPA rejects before allocating.
+        let alloc_called = Cell::new(false);
+        assert!(
+            Shadow::create_for_gpa_with(
+                TEST_CR3,
+                TEST_PAGE_VA,
+                0,
+                0,
+                &[0x90],
+                |size| {
+                    alloc_called.set(true);
+                    TestShadowPage::new(size, None, None)
+                },
+                |_cr3, _va, _dst| true,
+                |_cr3, _va| TEST_TARGET_GPA,
+                |_t, _s| true,
+                Some(Box::new(|_gpa| true)),
+            )
+            .is_none()
+        );
+        assert!(!alloc_called.get());
+
+        // 3. Migrated target GPA rejects strictly BEFORE `hook_add` and frees backing without
+        //    calling `hook_remove`.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let ev_free = Rc::clone(&events);
+        let ev_add = Rc::clone(&events);
+        let ev_rem = Rc::clone(&events);
+        let res = Shadow::create_for_gpa_with(
+            TEST_CR3,
+            TEST_PAGE_VA,
+            TEST_TARGET_GPA,
+            0,
+            &[0x90],
+            move |size| {
+                let fl = Rc::clone(&ev_free);
+                TestShadowPage::new(
+                    size,
+                    None,
+                    Some(Box::new(move |ptr| {
+                        fl.borrow_mut().push(ShadowEvent::VirtualFree(ptr.addr()));
+                    })),
+                )
+            },
+            |_cr3, _va, dst| {
+                dst.fill(0x55);
+                true
+            },
+            |_cr3, va| {
+                if va == TEST_PAGE_VA {
+                    TEST_TARGET_GPA + 0x1000
+                } else {
+                    TEST_SHADOW_GPA
+                }
+            },
+            move |target_gpa, shadow_gpa| {
+                ev_add.borrow_mut().push(ShadowEvent::HookAdd {
+                    target_gpa,
+                    shadow_gpa,
+                });
+                true
+            },
+            Some(Box::new(move |gpa| {
+                ev_rem.borrow_mut().push(ShadowEvent::HookRemove(gpa));
+                true
+            })),
+        );
+        assert!(res.is_none());
+        let recorded = events.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert!(matches!(recorded[0], ShadowEvent::VirtualFree(addr) if addr != 0));
     }
 }

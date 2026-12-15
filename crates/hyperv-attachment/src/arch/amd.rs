@@ -14,6 +14,7 @@ use crate::arch::{ArchBackend, SlatEntry, SlatLargeEntry};
 use crate::sync::SyncCell;
 use core::mem::{align_of, size_of};
 use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicBool, Ordering};
 use ia32::cr::Cr3;
 use ia32::paging::{Pde2Mb64, Pde64, Pdpte1Gb64, Pdpte64, Pml4e64, Pte64};
 use shared::boot_info::BootInfo;
@@ -40,6 +41,30 @@ pub const VMCB_GADGET_DEREF_RET: [u8; 4] = [0x48, 0x8B, 0x00, 0xC3];
 /// Single-byte `ret` opcode emitted at offset 23 when `gadget[25] != 0x08`.
 pub const VMCB_GADGET_PLAIN_RET: u8 = 0xC3;
 
+/// Extended CPUID leaf reporting the maximum supported extended leaf in `EAX`.
+pub const CPUID_EXT_MAX_LEAF: u32 = 0x8000_0000;
+
+/// Extended CPUID feature-identifiers leaf (`ECX[2]` = `SVM`).
+pub const CPUID_EXT_FEATURES_LEAF: u32 = 0x8000_0001;
+
+/// AMD SVM feature-identification CPUID leaf (`EDX[6]` = `FlushByAsid`).
+pub const CPUID_SVM_FEATURES_LEAF: u32 = 0x8000_000A;
+
+/// `CPUID Fn8000_0001_ECX[2]`: Secure Virtual Machine (`SVM`) support bit.
+pub const CPUID_EXT_FEATURES_ECX_SVM: u32 = 1u32 << 2;
+
+/// `CPUID Fn8000_000A_EDX[6]`: `FlushByAsid` (TLB flush selectable by ASID) support bit.
+pub const CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID: u32 = 1u32 << 6;
+
+/// Register snapshot returned by a `CPUID` query (`EAX = leaf, ECX = 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuidRegs {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
 /// Private executable-capable static wrapper holding the copied VMCB-lookup machine-code gadget
 /// (mirrors the file-private `vmcb_gadget` array in `amd.cpp:10`).
 ///
@@ -65,11 +90,26 @@ impl VmcbGadgetBuf {
 const _: () = {
     assert!(size_of::<VmcbGadgetBuf>() == VMCB_GADGET_SIZE);
     assert!(align_of::<VmcbGadgetBuf>() == 1);
+    assert!(CPUID_EXT_MAX_LEAF == 0x8000_0000);
+    assert!(CPUID_EXT_FEATURES_LEAF == 0x8000_0001);
+    assert!(CPUID_SVM_FEATURES_LEAF == 0x8000_000A);
+    assert!(CPUID_EXT_FEATURES_ECX_SVM == 0x0000_0004);
+    assert!(CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID == 0x0000_0040);
+    assert!(TlbControl::FLUSH_ENTIRE_TLB.0 == 0x01);
+    assert!(TlbControl::FLUSH_GUEST_TLB_ENTRIES.0 == 0x03);
+    assert!(TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES.0 == 0x07);
 };
 
 /// File-private AMD VMCB-lookup machine-code gadget populated once by [`Amd::init`] and
 /// executed read-only by [`Amd::vmcb`].
 static VMCB_GADGET: VmcbGadgetBuf = VmcbGadgetBuf::new();
+
+/// Cached `CPUID Fn8000_000A_EDX[6]` (`FlushByAsid`) capability probed once during [`Amd::init`].
+///
+/// Defaults to `false` so any flush before [`Amd::init`] or on CPUs without `FlushByAsid` falls
+/// back conservatively to [`TlbControl::FLUSH_ENTIRE_TLB`] (`0x01`). Published with
+/// `Ordering::Release` during [`Amd::init`] and read lock-free/NMI-safe with `Ordering::Acquire`.
+static FLUSH_BY_ASID: AtomicBool = AtomicBool::new(false);
 
 /// Zero-sized AMD-V / SVM / NPT backend implementing [`ArchBackend`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -281,7 +321,15 @@ impl Amd {
         unsafe { dst.write_volatile(built) };
     }
 
-    /// Pure decoder for AMD Nested Page Fault (`NPF`) exit info (`amd.hpp:159-173`).
+    /// Pure decoder for AMD Nested Page Fault (`NPF`) exit info (`amd.hpp:159-173`, hardened).
+    ///
+    /// Classifies `caused_by_translation` as `true` only when `EXITINFO1` indicates a nested
+    /// page-level protection fault on the final guest-physical address translation without
+    /// guest-page-table-walk or reserved-NPTE errors:
+    /// - `present` (bit 0) == 1
+    /// - `final_gpa_translation` (bit 32) == 1
+    /// - `gpt_translation` (bit 33) == 0
+    /// - `npte_reserved_set` (bit 3) == 0
     #[inline]
     pub const fn decode_slat_violation(gpa: PhysAddr, info: NpfExitInfo) -> SlatViolation {
         let mut access_bits = PagePerm::NONE.0;
@@ -295,11 +343,92 @@ impl Amd {
             access_bits |= PagePerm::EXECUTE.0;
         }
 
+        let caused_by_translation = info.present()
+            && info.final_gpa_translation()
+            && !info.gpt_translation()
+            && !info.npte_reserved_set();
+
         SlatViolation {
             gpa,
             access: PagePerm(access_bits),
-            caused_by_translation: info.present(),
+            caused_by_translation,
         }
+    }
+
+    /// Executes `CPUID` with `EAX = leaf` and `ECX = 0` on `x86_64` hardware.
+    #[inline]
+    pub fn cpuid(leaf: u32) -> CpuidRegs {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            let res = core::arch::x86_64::__cpuid(leaf);
+            CpuidRegs {
+                eax: res.eax,
+                ebx: res.ebx,
+                ecx: res.ecx,
+                edx: res.edx,
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        {
+            let _ = leaf;
+            unreachable!("Amd::cpuid requires x86_64 hardware and is unavailable under Miri")
+        }
+    }
+
+    /// Pure decoder for `CPUID Fn8000_000A_EDX[6]` (`FlushByAsid`).
+    #[inline]
+    pub const fn decode_flush_by_asid(svm_features_edx: u32) -> bool {
+        (svm_features_edx & CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID) != 0
+    }
+
+    /// Probes `CPUID Fn8000_000A_EDX[6]` (`FlushByAsid`) through an injectable CPUID callback.
+    ///
+    /// Verifies `CPUID Fn8000_0000_EAX >= 0x8000_000A` and `CPUID Fn8000_0001_ECX[2]` (`SVM`)
+    /// before reading `Fn8000_000A` (per AMD APM Vol. 3 Appendix E.4.17, `Fn8000_000A` is
+    /// reserved when SVM is unsupported).
+    #[inline]
+    pub fn probe_flush_by_asid_with<F>(mut read_cpuid: F) -> bool
+    where
+        F: FnMut(u32) -> CpuidRegs,
+    {
+        if read_cpuid(CPUID_EXT_MAX_LEAF).eax < CPUID_SVM_FEATURES_LEAF {
+            return false;
+        }
+        if (read_cpuid(CPUID_EXT_FEATURES_LEAF).ecx & CPUID_EXT_FEATURES_ECX_SVM) == 0 {
+            return false;
+        }
+        Self::decode_flush_by_asid(read_cpuid(CPUID_SVM_FEATURES_LEAF).edx)
+    }
+
+    /// Selects the VMCB `TLB_CONTROL` value for SLAT invalidation from `FlushByAsid` support.
+    ///
+    /// Uses [`TlbControl::FLUSH_GUEST_TLB_ENTRIES`] (`0x03`, flushes this guest's ASID including
+    /// global entries) when supported, falling back to [`TlbControl::FLUSH_ENTIRE_TLB`] (`0x01`).
+    /// Never uses [`TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES`] (`0x07`), which would retain
+    /// stale global guest kernel TLB entries.
+    #[inline]
+    pub const fn select_tlb_control(flush_by_asid: bool) -> TlbControl {
+        if flush_by_asid {
+            TlbControl::FLUSH_GUEST_TLB_ENTRIES
+        } else {
+            TlbControl::FLUSH_ENTIRE_TLB
+        }
+    }
+
+    /// Returns the cached `FlushByAsid` capability probed once by [`Self::init`].
+    ///
+    /// Lock-free and allocation-free (NMI-safe).
+    #[inline]
+    pub fn flush_by_asid_supported() -> bool {
+        FLUSH_BY_ASID.load(Ordering::Acquire)
+    }
+
+    /// Returns the active VMCB `TLB_CONTROL` value selected from the cached `FlushByAsid` probe.
+    ///
+    /// Lock-free and allocation-free (NMI-safe).
+    #[inline]
+    pub fn tlb_flush_control() -> TlbControl {
+        Self::select_tlb_control(Self::flush_by_asid_supported())
     }
 
     /// Pure decoder for AMD SVM `vmexit_reason` (`amd.hpp:175-184`).
@@ -465,21 +594,41 @@ impl Amd {
         unsafe { clean_ptr.write_volatile(clean) };
     }
 
-    /// Sets `control.tlb_control = TlbControl::FLUSH_ENTIRE_TLB` in `vmcb`.
+    /// Writes `tlb_control` to `vmcb.control.tlb_control` without downgrading an already-pending
+    /// [`TlbControl::FLUSH_ENTIRE_TLB`] (`0x01`).
     ///
     /// Lock-free and allocation-free.
     ///
     /// # Safety
     /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
-    /// `control.tlb_control` field is writable and exclusively accessible on the current vCPU (no
-    /// concurrent reads or writes and no conflicting live Rust `&`/`&mut` references) for the
-    /// duration of the call.
+    /// `control.tlb_control` field is initialized, readable/writable, and exclusively accessible
+    /// on the current vCPU (no concurrent reads or writes and no conflicting live Rust `&`/`&mut`
+    /// references) for the duration of the call.
+    #[inline]
+    pub unsafe fn flush_slat_cache_in_vmcb_with(vmcb: *mut Vmcb, tlb_control: TlbControl) {
+        // SAFETY: `vmcb` points to a live, aligned `Vmcb`, so projecting `control.tlb_control` is in bounds.
+        let tlb_ptr = unsafe { addr_of_mut!((*vmcb).control.tlb_control) };
+        // SAFETY: Caller guarantees `control.tlb_control` is initialized and exclusively accessible.
+        let current = unsafe { tlb_ptr.read_volatile() };
+        if current != TlbControl::FLUSH_ENTIRE_TLB {
+            // SAFETY: Caller guarantees `control.tlb_control` is exclusively writable.
+            unsafe { tlb_ptr.write_volatile(tlb_control) };
+        }
+    }
+
+    /// Requests a SLAT/TLB flush in `vmcb` using [`Self::tlb_flush_control`]
+    /// (`FLUSH_GUEST_TLB_ENTRIES` `0x03` when `FlushByAsid` is supported, else
+    /// `FLUSH_ENTIRE_TLB` `0x01`), without downgrading an already-pending `FLUSH_ENTIRE_TLB`.
+    ///
+    /// Lock-free and allocation-free.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::flush_slat_cache_in_vmcb_with`].
     #[inline]
     pub unsafe fn flush_slat_cache_in_vmcb(vmcb: *mut Vmcb) {
-        // SAFETY: Caller guarantees `vmcb` is live, aligned, and exclusively writable at `control.tlb_control`.
-        unsafe {
-            addr_of_mut!((*vmcb).control.tlb_control).write_volatile(TlbControl::FLUSH_ENTIRE_TLB);
-        }
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, initialized, and exclusively accessible
+        // at `control.tlb_control`.
+        unsafe { Self::flush_slat_cache_in_vmcb_with(vmcb, Self::tlb_flush_control()) };
     }
 
     /// Reads `control.first_exit_info` and `control.second_exit_info` from `vmcb` and decodes NPF.
@@ -512,13 +661,34 @@ impl Amd {
         Self::decode_exit_reason(reason)
     }
 
+    /// Injectable core of [`Self::init`]: copies and terminates Hyper-V's VMCB-lookup gadget from
+    /// `bi.vmcb_gadget` into `VMCB_GADGET` and probes/caches `CPUID Fn8000_000A_EDX[6]`
+    /// (`FlushByAsid`) via `read_cpuid`.
+    ///
+    /// # Safety
+    /// Same write-once initialization and `bi.vmcb_gadget` preconditions as [`Self::init`].
+    #[inline]
+    pub unsafe fn init_with<F>(bi: &BootInfo, read_cpuid: F)
+    where
+        F: FnMut(u32) -> CpuidRegs,
+    {
+        // SAFETY: Caller guarantees write-once single-threaded init and readable source bytes at
+        // `bi.vmcb_gadget`.
+        unsafe { Self::write_vmcb_gadget(VMCB_GADGET.get(), bi.vmcb_gadget.cast_const()) };
+        let flush_by_asid = Self::probe_flush_by_asid_with(read_cpuid);
+        FLUSH_BY_ASID.store(flush_by_asid, Ordering::Release);
+    }
+
     /// Copies and terminates Hyper-V's VMCB-lookup gadget from `bi.vmcb_gadget` into the
-    /// file-private `VMCB_GADGET` buffer.
+    /// file-private `VMCB_GADGET` buffer and probes/caches `CPUID Fn8000_000A_EDX[6]`
+    /// (`FlushByAsid`) once for subsequent TLB flushes.
     ///
     /// # Safety
     /// - Write-once initialization: must be called at most once during single-threaded attachment
     ///   initialization, strictly before any VMEXIT or concurrent access invokes [`Self::vmcb`]
-    ///   (no concurrent reads, executions, or writes to `VMCB_GADGET`).
+    ///   or [`Self::flush_slat_cache`] (no concurrent reads, executions, or writes to
+    ///   `VMCB_GADGET` or `FLUSH_BY_ASID`).
+    /// - Caller must execute on `x86_64` hardware (unavailable under Miri) for `CPUID`.
     /// - `bi.vmcb_gadget` must be non-null and valid for reading bytes `0..23` and byte `25`
     ///   within a single live allocation of at least [`VMCB_GADGET_SRC_LEN`] (26) bytes, with no
     ///   concurrent writes racing with the copy.
@@ -526,9 +696,9 @@ impl Amd {
     ///   x86-64 Win64-ABI VMCB-lookup instruction sequence.
     #[inline]
     pub unsafe fn init(bi: &BootInfo) {
-        // SAFETY: Caller guarantees write-once single-threaded init and readable source bytes at
-        // `bi.vmcb_gadget`.
-        unsafe { Self::write_vmcb_gadget(VMCB_GADGET.get(), bi.vmcb_gadget.cast_const()) };
+        // SAFETY: Caller guarantees write-once single-threaded init, `x86_64` hardware for
+        // `CPUID`, and readable source bytes at `bi.vmcb_gadget`.
+        unsafe { Self::init_with(bi, Self::cpuid) };
     }
 
     /// Invokes the copied machine-code gadget in the file-private `VMCB_GADGET` buffer to locate
@@ -677,12 +847,14 @@ impl Amd {
         unsafe { Self::set_slat_cr3_in_vmcb(vmcb, cr3) };
     }
 
-    /// Requests a full TLB flush in the current vCPU's VMCB (`tlb_control = FLUSH_ENTIRE_TLB`).
+    /// Requests a SLAT/TLB flush in the current vCPU's VMCB (`FLUSH_GUEST_TLB_ENTRIES` `0x03`
+    /// when `FlushByAsid` was probed during [`Self::init`], else `FLUSH_ENTIRE_TLB` `0x01`),
+    /// without downgrading an already-pending `FLUSH_ENTIRE_TLB`.
     ///
     /// Lock-free and allocation-free; safe to call from NMI context when preconditions hold.
     ///
     /// # Safety
-    /// Uphold [`Self::vmcb`] preconditions.
+    /// Uphold [`Self::vmcb`] and [`Self::flush_slat_cache_in_vmcb`] preconditions.
     #[inline]
     pub unsafe fn flush_slat_cache() {
         // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
@@ -856,5 +1028,13 @@ pub(super) mod test_support {
     pub(in crate::arch) unsafe fn reset_gadget() {
         // SAFETY: Caller guarantees exclusive serialized access to `VMCB_GADGET`.
         unsafe { VMCB_GADGET.get().write_volatile([0u8; VMCB_GADGET_SIZE]) };
+    }
+
+    pub(in crate::arch) fn read_flush_by_asid() -> bool {
+        FLUSH_BY_ASID.load(Ordering::Acquire)
+    }
+
+    pub(in crate::arch) fn reset_flush_by_asid() {
+        FLUSH_BY_ASID.store(false, Ordering::Release);
     }
 }

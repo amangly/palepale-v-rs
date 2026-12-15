@@ -18,13 +18,15 @@
 //!   with one aligned 64-bit `AtomicU64` `Release` store — never forming `&` or `&mut` to live
 //!   page-table memory.
 
-use super::HookState;
+use super::{HookState, SplitExecGrant};
 use crate::arch::{
     self, SlatPte,
     defs::{PAGE_MASK, PAGE_SIZE, PagePerm, PhysAddr, VirtAddr},
 };
+use crate::mem::alloc::slab;
 use crate::mem::guest;
 use crate::slat::cr3;
+use crate::sync::SlabVec;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 use ia32::cr::Cr3;
@@ -34,10 +36,56 @@ const MAX_INSN_LEN: usize = 15;
 
 /// First page offset where a single x86-64 instruction can cross into the next 4 KiB page
 /// (`4096 - 15 == 4081 == 0xFF1`, `page_split.cpp:26`).
-const BOUNDARY: usize = PAGE_SIZE - MAX_INSN_LEN;
+pub(in crate::slat) const BOUNDARY: usize = PAGE_SIZE - MAX_INSN_LEN;
 
 /// Bitmask clearing the 12-bit 4 KiB page offset (`~page_mask`, `0xFFFF_FFFF_FFFF_F000`).
 const PAGE_ALIGN_MASK: u64 = !(PAGE_MASK as u64);
+
+/// Maximum number of tracked [`SplitExecGrant`] records representable in `HookState.split_exec_grants`,
+/// bounded by `slab::MAX_RAW_PAGES` (`63 * 4096 / 16 == 16_128` entries).
+const MAX_SPLIT_EXEC_GRANTS: usize = (slab::MAX_RAW_PAGES * PAGE_SIZE) / size_of::<SplitExecGrant>();
+
+/// Minimum non-zero initial capacity for `HookState.split_exec_grants` (`8 * 16 == 128` bytes,
+/// matching `slab::SIZE_CLASSES[3]`).
+const MIN_SPLIT_CAP: usize = 8;
+
+/// Returns `true` iff `rip` lies within [`MAX_INSN_LEN`] bytes of the end of its 4 KiB page
+/// (`VirtAddr(rip).off() >= 4081`), meaning a single x86-64 instruction may straddle the page
+/// boundary.
+#[must_use]
+#[inline]
+pub(in crate::slat) const fn is_split_boundary(rip: u64) -> bool {
+    VirtAddr(rip).off() >= BOUNDARY
+}
+
+/// Computes the preferred geometric growth target for `HookState.split_exec_grants`, clamped to
+/// [`MAX_SPLIT_EXEC_GRANTS`], or `None` if `required > MAX_SPLIT_EXEC_GRANTS`.
+#[inline]
+const fn next_split_grant_capacity(current_cap: usize, required: usize) -> Option<usize> {
+    if required > MAX_SPLIT_EXEC_GRANTS {
+        return None;
+    }
+    if required <= current_cap {
+        return Some(current_cap);
+    }
+    let doubled = current_cap.saturating_mul(2);
+    let target = if doubled > required {
+        doubled
+    } else {
+        required
+    };
+    let target = if target < MIN_SPLIT_CAP {
+        MIN_SPLIT_CAP
+    } else {
+        target
+    };
+    let target = if target > MAX_SPLIT_EXEC_GRANTS {
+        MAX_SPLIT_EXEC_GRANTS
+    } else {
+        target
+    };
+    Some(target)
+}
 
 const _: () = {
     assert!(size_of::<usize>() == 8);
@@ -47,9 +95,52 @@ const _: () = {
     assert!(MAX_INSN_LEN == 15);
     assert!(BOUNDARY == 4081);
     assert!(PAGE_ALIGN_MASK == 0xFFFF_FFFF_FFFF_F000);
+    assert!(size_of::<SplitExecGrant>() == 16);
+    assert!(MAX_SPLIT_EXEC_GRANTS == 16_128);
+    assert!(MAX_SPLIT_EXEC_GRANTS * size_of::<SplitExecGrant>() == slab::MAX_RAW_PAGES * PAGE_SIZE);
+    assert!(MIN_SPLIT_CAP * size_of::<SplitExecGrant>() == slab::SIZE_CLASSES[3]);
     assert!(size_of::<AtomicU64>() == 8 && align_of::<AtomicU64>() == 8);
     assert!(size_of::<SlatPte>() == 8 && align_of::<SlatPte>() == 8);
+    assert!(!is_split_boundary(0));
+    assert!(!is_split_boundary(4080));
+    assert!(is_split_boundary(4081));
+    assert!(is_split_boundary(4095));
+    assert!(matches!(next_split_grant_capacity(0, 1), Some(8)));
+    assert!(matches!(next_split_grant_capacity(8, 9), Some(16)));
+    assert!(next_split_grant_capacity(0, MAX_SPLIT_EXEC_GRANTS + 1).is_none());
 };
+
+/// Fallibly ensures `grants` has room for at least one additional [`SplitExecGrant`] entry
+/// before mutating any SLAT PTE, leaving `grants` completely unchanged on OOM or cap exhaustion.
+fn reserve_split_exec_grant(grants: &mut SlabVec<SplitExecGrant>) -> bool {
+    let Some(required) = grants.len().checked_add(1) else {
+        return false;
+    };
+    if required > MAX_SPLIT_EXEC_GRANTS {
+        return false;
+    }
+    if required <= grants.capacity() {
+        return true;
+    }
+    let Some(preferred) = next_split_grant_capacity(grants.capacity(), required) else {
+        return false;
+    };
+    let mut replacement = match SlabVec::with_capacity(preferred) {
+        Some(vec) => vec,
+        None if preferred > required => match SlabVec::with_capacity(required) {
+            Some(vec) => vec,
+            None => return false,
+        },
+        None => return false,
+    };
+    for &entry in grants.as_slice() {
+        if replacement.try_push(entry).is_err() {
+            return false;
+        }
+    }
+    *grants = replacement;
+    true
+}
 
 /// Returns `true` if any entry in `state.list` matches `gpa` after 4 KiB page-mask alignment
 /// (`page_split.cpp:10-21`). Preserves list order, unaligned GPAs, and duplicates verbatim.
@@ -66,58 +157,90 @@ fn is_gpa_hooked(gpa: PhysAddr, state: &HookState) -> bool {
     false
 }
 
-/// Conservative split-instruction predicate (`page_split.cpp:23-46`).
+/// Identifies the 4 KiB-aligned hooked page GPA responsible for a cross-page split instruction
+/// faulting on `page_gpa`, or `None` if no split-execute grant is warranted (`page_split.cpp:23-46`,
+/// hardened to bind `page_gpa` to the current or next instruction page).
 ///
-/// Queries `read_rip` first and returns `false` immediately when `VirtAddr(rip).off() < 4081`
-/// without invoking `read_guest_cr3` or walking any page tables. Otherwise reads `guest_cr3` once
-/// and translates `rip` first, then `(rip & !PAGE_MASK).wrapping_add(PAGE_SIZE)` if necessary,
-/// through the same `(guest_cr3, slat_cr3)` pair using the reference zero-GPA sentinel.
+/// Returns `None` immediately without calling `read_guest_cr3` or walking page tables if
+/// `VirtAddr(rip).off() < 4081`, `state.list` is empty, or `page_gpa` is itself an active hook.
+/// Otherwise reads `guest_cr3` once and translates `rip` and `(rip & !PAGE_MASK).wrapping_add(PAGE_SIZE)`
+/// through `(guest_cr3, slat_cr3)` (using the reference zero-GPA sentinel `!= 0`). Returns
+/// `Some(hook_gpa)` iff:
+/// - `rip_page` is hooked and `next_page == Some(target_page)` (hooked -> unhooked), OR
+/// - `next_page` is hooked and `rip_page == Some(target_page)` (unhooked -> hooked).
 ///
 /// # Safety
-/// Whenever `VirtAddr(read_rip()).off() >= 4081`, `slat_cr3` and `read_guest_cr3()` must uphold
-/// all [`guest::translate_va_with_slat`] preconditions (live, identity-mapped, 4 KiB-aligned
-/// 512-entry tables with initialized entries, compatible raw provenance, no Rust data races or
-/// conflicting `&mut` references, and read-only snapshot stability under `docs/PORTING.md` §5 #36).
-unsafe fn could_be_split_instruction_with<FRip, FGuestCr3>(
+/// Whenever `VirtAddr(rip).off() >= 4081`, `!state.list.is_empty()`, and `page_gpa` is not itself
+/// hooked, `slat_cr3` and `read_guest_cr3()` must uphold all [`guest::translate_va_with_slat`]
+/// preconditions (live, identity-mapped, 4 KiB-aligned 512-entry tables with initialized entries,
+/// compatible raw provenance, no Rust data races or conflicting `&mut` references, and read-only
+/// snapshot stability under `docs/PORTING.md` §5 #36).
+unsafe fn find_split_hook_gpa_with<FGuestCr3>(
     slat_cr3: Cr3,
+    page_gpa: PhysAddr,
+    rip: u64,
     state: &HookState,
-    read_rip: FRip,
     read_guest_cr3: FGuestCr3,
-) -> bool
+) -> Option<PhysAddr>
 where
-    FRip: FnOnce() -> u64,
     FGuestCr3: FnOnce() -> Cr3,
 {
-    let rip = read_rip();
-    if VirtAddr(rip).off() < BOUNDARY {
-        return false;
+    if !is_split_boundary(rip) || state.list.is_empty() {
+        return None;
+    }
+
+    let target_page = page_gpa & PAGE_ALIGN_MASK;
+    if is_gpa_hooked(target_page, state) {
+        return None;
     }
 
     let guest_cr3 = read_guest_cr3();
 
     // SAFETY: Caller guarantees `guest_cr3` and `slat_cr3` satisfy `translate_va_with_slat`.
     let rip_gpa = unsafe { guest::translate_va_with_slat(guest_cr3, slat_cr3, rip as usize) };
-    if rip_gpa != 0 && is_gpa_hooked(rip_gpa, state) {
-        return true;
-    }
+    let rip_page = (rip_gpa != 0).then_some(rip_gpa & PAGE_ALIGN_MASK);
 
     let next_page_va = (rip & PAGE_ALIGN_MASK).wrapping_add(PAGE_SIZE as u64);
     // SAFETY: Caller guarantees `guest_cr3` and `slat_cr3` satisfy `translate_va_with_slat`.
     let next_gpa =
         unsafe { guest::translate_va_with_slat(guest_cr3, slat_cr3, next_page_va as usize) };
-    if next_gpa != 0 && is_gpa_hooked(next_gpa, state) {
-        return true;
+    let next_page = (next_gpa != 0).then_some(next_gpa & PAGE_ALIGN_MASK);
+
+    if let Some(rp) = rip_page
+        && next_page == Some(target_page)
+        && is_gpa_hooked(rp, state)
+    {
+        return Some(rp);
     }
 
-    false
+    if let Some(np) = next_page
+        && rip_page == Some(target_page)
+        && is_gpa_hooked(np, state)
+    {
+        return Some(np);
+    }
+
+    None
 }
 
-/// Ensures `gpa` maps to a 4 KiB leaf in `slat_cr3` (splitting 1 GiB / 2 MiB leaves if needed)
-/// and grants `PagePerm::EXECUTE` on that leaf PTE (`page_split.cpp:48-56`).
+/// Outcome of attempting to grant `PagePerm::EXECUTE` on a leaf PTE in `SHADOW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrantOutcome {
+    /// Leaf lookup/split failed (non-present table, non-present leaf, or allocator OOM).
+    Failed,
+    /// Leaf already had execute permission (including Intel MBEC `UME`); no PTE store occurred.
+    AlreadyExecutable,
+    /// Leaf transitioned from non-executable to executable via aligned `Release` store.
+    NewlyGranted,
+}
+
+/// Ensures `gpa` maps to a present 4 KiB leaf in `slat_cr3` (splitting 1 GiB / 2 MiB leaves if
+/// needed) and grants `PagePerm::EXECUTE` on that leaf PTE (`page_split.cpp:48-56`).
 ///
-/// If `find_split_leaf` returns null (non-present table, allocator OOM, or unrepresentable child
-/// PFN), this function is a no-op. Any already-published intermediate `PD` from a partial 1 GiB
-/// split stays owned by the live SLAT tree (`docs/PORTING.md` §5 #37).
+/// Returns [`GrantOutcome::Failed`] if `find_split_leaf` returns null (non-present table,
+/// allocator OOM, or unrepresentable child PFN) or if the leaf itself is non-present. Any
+/// already-published intermediate `PD` from a partial 1 GiB split stays owned by the live SLAT
+/// tree (`docs/PORTING.md` §5 #37).
 ///
 /// # Safety
 /// - Upholds every [`cr3::find_split_leaf`] precondition: non-NMI context, lock order below
@@ -137,19 +260,26 @@ where
 ///   overwritten concurrent hardware A/D bits, and caller-managed SLAT/TLB cache synchronization).
 ///   An atomic store does **not** establish hardware A/D preservation, hardware quiescence, remote
 ///   SLAT/TLB cache invalidation, or live reclamation.
-unsafe fn grant_page_execute(slat_cr3: Cr3, gpa: PhysAddr) {
+unsafe fn grant_page_execute(slat_cr3: Cr3, gpa: PhysAddr) -> GrantOutcome {
     // SAFETY: Caller upholds all `slat::cr3::find_split_leaf` preconditions.
     let pte = unsafe { cr3::find_split_leaf(slat_cr3, gpa) };
     if pte.is_null() {
-        return;
+        return GrantOutcome::Failed;
     }
 
     // SAFETY: `pte` is non-null, 8-byte-aligned, live, initialized, and exclusively software-owned
     // with valid raw read/write provenance; snapshot by value via volatile load without forming
     // `&` or `&mut` to live page-table memory (`docs/PORTING.md` §5 #11, #36).
     let mut entry = unsafe { pte.read_volatile() };
+    if !arch::slat_is_present(entry) {
+        return GrantOutcome::Failed;
+    }
+    let old_raw = entry.raw();
     let perm = arch::slat_perm(entry) | PagePerm::EXECUTE;
     arch::slat_set_perm(&mut entry, perm);
+    if entry.raw() == old_raw {
+        return GrantOutcome::AlreadyExecutable;
+    }
 
     // SAFETY: `pte` is non-null, 8-byte-aligned, live, and exclusively software-owned with
     // compatible raw write provenance; `SlatPte` is `#[repr(transparent)]` over `u64`
@@ -158,30 +288,74 @@ unsafe fn grant_page_execute(slat_cr3: Cr3, gpa: PhysAddr) {
     unsafe {
         AtomicU64::from_ptr(pte.cast::<u64>()).store(entry.raw(), Ordering::Release);
     }
+    GrantOutcome::NewlyGranted
 }
 
 /// Core split-instruction handler parameterized only over the shadow SLAT root and privileged
-/// `RIP` / `guest_cr3` reads (`page_split.cpp:59-63`).
+/// `guest_cr3` read (`page_split.cpp:59-63`).
+///
+/// Pre-reserves [`SplitExecGrant`] tracking capacity before mutating `shadow_cr3` so OOM fails
+/// closed without creating untracked executable shadow pages. Returns `true` **only** when
+/// `page_gpa` strictly transitioned from non-executable to executable in `shadow_cr3` (monotonic
+/// guard allowing the violation handler to remain in `SHADOW` without infinite-loop risk).
 ///
 /// # Safety
-/// Upholds all [`could_be_split_instruction_with`] and [`grant_page_execute`] preconditions for
-/// `shadow_cr3`, `page_gpa`, and the values returned by `read_rip` / `read_guest_cr3`. Passing
-/// `state: &mut HookState` establishes only attachment-level software serialization, not hardware
-/// or external-software quiescence.
-unsafe fn handle_page_split_with<FRip, FGuestCr3>(
+/// Upholds all [`find_split_hook_gpa_with`] and [`grant_page_execute`] preconditions for
+/// `shadow_cr3`, `page_gpa`, `rip`, and `read_guest_cr3()`. Passing `state: &mut HookState`
+/// establishes only attachment-level software serialization, not hardware or external-software
+/// quiescence.
+unsafe fn handle_page_split_with<FGuestCr3>(
     shadow_cr3: Cr3,
     page_gpa: PhysAddr,
+    rip: u64,
     state: &mut HookState,
-    read_rip: FRip,
     read_guest_cr3: FGuestCr3,
-) where
-    FRip: FnOnce() -> u64,
+) -> bool
+where
     FGuestCr3: FnOnce() -> Cr3,
 {
-    // SAFETY: Caller upholds `could_be_split_instruction_with` preconditions.
-    if unsafe { could_be_split_instruction_with(shadow_cr3, state, read_rip, read_guest_cr3) } {
-        // SAFETY: Caller upholds `grant_page_execute` preconditions for `shadow_cr3` and `page_gpa`.
-        unsafe { grant_page_execute(shadow_cr3, page_gpa) };
+    // SAFETY: Caller upholds `find_split_hook_gpa_with` preconditions.
+    let Some(hook_gpa) =
+        (unsafe { find_split_hook_gpa_with(shadow_cr3, page_gpa, rip, state, read_guest_cr3) })
+    else {
+        return false;
+    };
+
+    let target_page = page_gpa & PAGE_ALIGN_MASK;
+    let grant = SplitExecGrant {
+        hook_gpa,
+        page_gpa: target_page,
+    };
+    let already_tracked = state.split_exec_grants.as_slice().contains(&grant);
+    if !already_tracked && !reserve_split_exec_grant(&mut state.split_exec_grants) {
+        return false;
+    }
+
+    // SAFETY: Caller upholds `grant_page_execute` preconditions for `shadow_cr3` and `target_page`.
+    match unsafe { grant_page_execute(shadow_cr3, target_page) } {
+        GrantOutcome::Failed => false,
+        GrantOutcome::AlreadyExecutable => {
+            if !already_tracked {
+                let pushed = state.split_exec_grants.try_push(grant);
+                debug_assert!(
+                    pushed.is_ok(),
+                    "pre-reserved split_exec_grants capacity must accommodate grant"
+                );
+                let _ = pushed;
+            }
+            false
+        }
+        GrantOutcome::NewlyGranted => {
+            if !already_tracked {
+                let pushed = state.split_exec_grants.try_push(grant);
+                debug_assert!(
+                    pushed.is_ok(),
+                    "pre-reserved split_exec_grants capacity must accommodate grant"
+                );
+                let _ = pushed;
+            }
+            true
+        }
     }
 }
 
@@ -189,31 +363,33 @@ unsafe fn handle_page_split_with<FRip, FGuestCr3>(
 /// tests can drive the real production page-split path over synthetic RAM and real `HOOKS` without
 /// invoking privileged VMCS/VMCB instructions.
 #[cfg(test)]
-pub(in crate::slat) unsafe fn handle_page_split_with_shadow<FRip, FGuestCr3>(
+pub(in crate::slat) unsafe fn handle_page_split_with_shadow<FGuestCr3>(
     shadow_cr3: Cr3,
     page_gpa: PhysAddr,
+    rip: u64,
     state: &mut HookState,
-    read_rip: FRip,
     read_guest_cr3: FGuestCr3,
-) where
-    FRip: FnOnce() -> u64,
+) -> bool
+where
     FGuestCr3: FnOnce() -> Cr3,
 {
     // SAFETY: Forwarded directly to `handle_page_split_with` under identical caller preconditions.
-    unsafe { handle_page_split_with(shadow_cr3, page_gpa, state, read_rip, read_guest_cr3) };
+    unsafe { handle_page_split_with(shadow_cr3, page_gpa, rip, state, read_guest_cr3) }
 }
 
 /// Handles a potential cross-page split instruction by granting `PagePerm::EXECUTE` to `page_gpa`
-/// in `slat::cr3::SHADOW` when guest `RIP` is within 15 bytes of a 4 KiB page boundary and either
-/// the current or next guest virtual page translates to a hooked GPA (`page_split.cpp:59-63`).
+/// in `slat::cr3::SHADOW` and recording the [`SplitExecGrant`] in `state` when `rip` is within 15
+/// bytes of a 4 KiB page boundary (`>= 4081`), `page_gpa` is not itself hooked, and `page_gpa`
+/// matches the unhooked neighbor of a hooked current or next instruction page (`page_split.cpp:59-63`).
 ///
-/// Does **not** acquire `slat::hook::HOOKS`; callers must pass `state: &mut HookState` borrowed
-/// from an active `HOOKS.write()` guard (Lock Level 2) or an exclusively owned quiescent test
-/// state.
+/// Returns `true` iff `page_gpa` strictly transitioned from non-executable to executable in
+/// `SHADOW`. Does **not** acquire `slat::hook::HOOKS` or read `arch::rip()`; callers (`violation::handle`)
+/// read `rip` before acquiring `HOOKS.write()` and pass `state: &mut HookState` borrowed from the
+/// active `HOOKS.write()` guard (Lock Level 2).
 ///
 /// # Concurrency & Lock Order (`docs/PORTING.md` §4, §5 #5)
-/// - Must **never** be called from NMI context (may split large SLAT entries and acquire
-///   `page::PAGE_MTX` at Lock Level 5).
+/// - Must **never** be called from NMI context (may grow `split_exec_grants` via `slab::BUCKETS`
+///   at Lock Level 4 and split large SLAT entries via `page::PAGE_MTX` at Lock Level 5).
 /// - Callers must hold `HOOKS.write()` (Lock Level 2) and must not hold any lock at level `>= 3`
 ///   (`logs::STATE`, `slab::BUCKETS`, `page::PAGE_MTX`).
 /// - Borrowing `state: &mut HookState` from `HOOKS.write()` proves **only** attachment-level
@@ -222,12 +398,8 @@ pub(in crate::slat) unsafe fn handle_page_split_with_shadow<FRip, FGuestCr3>(
 ///
 /// # Safety
 /// - **Hardware & architecture initialization:** Must execute on x86-64 hardware (unavailable
-///   under Miri) in Ring -1 VMX root (Intel: CPL 0 with an active current VMCS loaded via
-///   `VMPTRLD`) or SVM host VMEXIT context (AMD: strictly after [`crate::arch::init`] has
-///   completed with `VMCB_GADGET` stable, executable, and instruction-cache-coherent with no
-///   concurrent writes, under Hyper-V's expected VMEXIT `GS`/register state yielding a live,
-///   8-byte-aligned current-vCPU `Vmcb` with initialized, race-free `save_state.rip` and
-///   `save_state.cr3`), forwarding all [`arch::rip`] and [`arch::guest_cr3`] preconditions.
+///   under Miri) in Ring -1 VMX root / SVM host VMEXIT context after [`crate::arch::init`],
+///   forwarding all [`arch::guest_cr3`] preconditions.
 /// - **Published shadow SLAT:** `slat::cr3::init_shadow()` must have completed (happens-before
 ///   this call) so `slat::cr3::shadow()` holds a valid, live, identity-mapped SLAT root matching
 ///   the compiled architecture (`intel` EPT or `amd` NPT).
@@ -244,21 +416,19 @@ pub(in crate::slat) unsafe fn handle_page_split_with_shadow<FRip, FGuestCr3>(
 ///   **not** authorized by §5 #36: the caller must separately establish either hardware
 ///   page-walker / A/D-updater quiescence or all architectural x86-64 conditions for live entry
 ///   updates plus subsequent local/remote SLAT/TLB cache synchronization.
-pub(in crate::slat) unsafe fn handle_page_split(page_gpa: PhysAddr, state: &mut HookState) {
+pub(in crate::slat) unsafe fn handle_page_split(
+    page_gpa: PhysAddr,
+    rip: u64,
+    state: &mut HookState,
+) -> bool {
     let shadow_cr3 = cr3::shadow();
-    let read_rip = || {
-        // SAFETY: Caller upholds `arch::rip` Ring -1 VMEXIT and post-`arch::init` preconditions.
-        unsafe { arch::rip() }
-    };
     let read_guest_cr3 = || {
         // SAFETY: Caller upholds `arch::guest_cr3` Ring -1 VMEXIT and post-`arch::init` preconditions.
         unsafe { arch::guest_cr3() }
     };
     // SAFETY: Caller upholds published-`SHADOW`, guest/SLAT table validity, allocator, non-NMI,
     // lock-hierarchy, and §5 #11 / #36 / #37 preconditions.
-    unsafe {
-        handle_page_split_with(shadow_cr3, page_gpa, state, read_rip, read_guest_cr3);
-    }
+    unsafe { handle_page_split_with(shadow_cr3, page_gpa, rip, state, read_guest_cr3) }
 }
 
 #[cfg(test)]
@@ -320,7 +490,6 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Event {
-        ReadRip,
         ReadGuestCr3,
     }
 
@@ -385,16 +554,21 @@ mod tests {
         assert_eq!(state.heap_pages, 0);
         assert!(state.hidden_pages.is_empty());
         assert_eq!(state.hidden_pages.capacity(), 0);
+        assert!(state.split_exec_grants.is_empty());
+        assert_eq!(state.split_exec_grants.capacity(), 0);
+        drop(state);
+        assert_eq!(HOOKS.active_hook_count(), 0);
     }
 
     /// Independent literal architectural grant-execute expectation (never calling production
     /// `arch::slat_perm` or `arch::slat_set_perm`):
-    /// - Intel EPT: sets execute bit 2 (`raw | (1 << 2)`), preserving every other bit.
+    /// - Intel EPT: sets execute bit 2 AND MBEC user-mode-execute bit 10 (`raw | (1 << 2) | (1 << 10)`),
+    ///   preserving every other bit.
     /// - AMD NPT: clears execute-disable bit 63 (`raw & !(1 << 63)`), preserving every other bit.
     const fn expected_grant_exec(raw: u64) -> u64 {
         #[cfg(feature = "intel")]
         {
-            raw | (1u64 << 2)
+            raw | (1u64 << 2) | (1u64 << 10)
         }
         #[cfg(feature = "amd")]
         {
@@ -808,7 +982,7 @@ mod tests {
                 let target_gpa = make_gpa(0, 0, 2, 6, 0);
 
                 tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, rip_page_va, hooked_gpa);
-                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_page_va, hooked_gpa);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_page_va, target_gpa);
 
                 let nx_word = rich_nx_4k_leaf(0x12345);
                 let (target_pt, target_pte_idx) =
@@ -830,24 +1004,23 @@ mod tests {
                     let trace = Trace::new();
                     let rip = rip_page_va | (off as u64);
                     // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                    handle_page_split_with(
+                    let granted = handle_page_split_with(
                         shadow_cr3,
                         target_gpa,
+                        rip,
                         &mut state,
-                        || {
-                            trace.push(Event::ReadRip);
-                            rip
-                        },
                         || {
                             trace.push(Event::ReadGuestCr3);
                             guest_cr3
                         },
                     );
-                    assert_eq!(trace.take(), [Event::ReadRip]);
+                    assert!(!granted);
+                    assert!(trace.take().is_empty());
                     assert_eq!(
                         SyntheticTables::read_word(target_pt, target_pte_idx),
                         nx_word
                     );
+                    assert!(state.split_exec_grants.is_empty());
                 }
 
                 // Positive controls at offsets 4081 (exact boundary) and 4095 (page end).
@@ -856,30 +1029,38 @@ mod tests {
                     let trace = Trace::new();
                     let rip = rip_page_va | (off as u64);
                     // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                    handle_page_split_with(
+                    let granted = handle_page_split_with(
                         shadow_cr3,
                         target_gpa,
+                        rip,
                         &mut state,
-                        || {
-                            trace.push(Event::ReadRip);
-                            rip
-                        },
                         || {
                             trace.push(Event::ReadGuestCr3);
                             guest_cr3
                         },
                     );
-                    assert_eq!(trace.take(), [Event::ReadRip, Event::ReadGuestCr3]);
+                    assert!(granted);
+                    assert_eq!(trace.take(), [Event::ReadGuestCr3]);
                     assert_eq!(
                         SyntheticTables::read_word(target_pt, target_pte_idx),
                         expected_grant_exec(nx_word)
                     );
+                    assert_eq!(
+                        state.split_exec_grants.as_slice(),
+                        &[SplitExecGrant {
+                            hook_gpa: hooked_gpa,
+                            page_gpa: target_gpa,
+                        }]
+                    );
                 }
 
-                // Next-page-only boundary witness: current page maps to a NON-HOOKED GPA while
-                // only the next virtual page maps to `hooked_gpa`.
+                // Next-page-only boundary witness: current page maps to a NON-HOOKED GPA
+                // (`unhooked_gpa`, which is the faulting target page) while only the next virtual
+                // page maps to `hooked_gpa`.
                 let next_only_va = make_va(1, 2, 4, 4, 0);
                 let unhooked_gpa = make_gpa(0, 0, 2, 7, 0);
+                let (unhooked_pt, unhooked_pte_idx) =
+                    tables.map_slat_4k(shadow_pml4, unhooked_gpa, nx_word);
                 tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_only_va, unhooked_gpa);
                 tables.map_guest_4k(
                     shadow_pml4,
@@ -889,53 +1070,63 @@ mod tests {
                 );
 
                 // Offset 4080: early guard stops before reading `guest_cr3` and leaves PTE NX.
-                SyntheticTables::write_word(target_pt, target_pte_idx, nx_word);
+                SyntheticTables::write_word(unhooked_pt, unhooked_pte_idx, nx_word);
                 let trace = Trace::new();
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                let granted = handle_page_split_with(
                     shadow_cr3,
-                    target_gpa,
+                    unhooked_gpa,
+                    next_only_va | 4080u64,
                     &mut state,
-                    || {
-                        trace.push(Event::ReadRip);
-                        next_only_va | 4080u64
-                    },
                     || {
                         trace.push(Event::ReadGuestCr3);
                         guest_cr3
                     },
                 );
-                assert_eq!(trace.take(), [Event::ReadRip]);
+                assert!(!granted);
+                assert!(trace.take().is_empty());
                 assert_eq!(
-                    SyntheticTables::read_word(target_pt, target_pte_idx),
+                    SyntheticTables::read_word(unhooked_pt, unhooked_pte_idx),
                     nx_word
                 );
 
-                // Offsets 4081 and 4095: next-page lookup matches `hooked_gpa` and grants execute.
+                // Offsets 4081 and 4095: next-page lookup matches `hooked_gpa` and grants execute
+                // on `unhooked_gpa` (`rip_page`).
                 for off in [4081usize, 4095] {
-                    SyntheticTables::write_word(target_pt, target_pte_idx, nx_word);
+                    SyntheticTables::write_word(unhooked_pt, unhooked_pte_idx, nx_word);
                     let trace = Trace::new();
                     let rip = next_only_va | (off as u64);
                     // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                    handle_page_split_with(
+                    let granted = handle_page_split_with(
                         shadow_cr3,
-                        target_gpa,
+                        unhooked_gpa,
+                        rip,
                         &mut state,
-                        || {
-                            trace.push(Event::ReadRip);
-                            rip
-                        },
                         || {
                             trace.push(Event::ReadGuestCr3);
                             guest_cr3
                         },
                     );
-                    assert_eq!(trace.take(), [Event::ReadRip, Event::ReadGuestCr3]);
+                    assert!(granted);
+                    assert_eq!(trace.take(), [Event::ReadGuestCr3]);
                     assert_eq!(
-                        SyntheticTables::read_word(target_pt, target_pte_idx),
+                        SyntheticTables::read_word(unhooked_pt, unhooked_pte_idx),
                         expected_grant_exec(nx_word)
                     );
                 }
+                assert_eq!(
+                    state.split_exec_grants.as_slice(),
+                    &[
+                        SplitExecGrant {
+                            hook_gpa: hooked_gpa,
+                            page_gpa: target_gpa,
+                        },
+                        SplitExecGrant {
+                            hook_gpa: hooked_gpa,
+                            page_gpa: unhooked_gpa,
+                        },
+                    ]
+                );
             });
         }
     }
@@ -954,11 +1145,10 @@ mod tests {
 
                 // Top 64-bit page: 0xFFFF_FFFF_FFFF_F000 (pml4=511, pdpt=511, pd=511, pt=511).
                 let top_page_va = 0xFFFF_FFFF_FFFF_F000u64;
-                let unhooked_gpa = make_gpa(0, 0, 3, 1, 0);
+                let target_gpa = make_gpa(0, 0, 3, 1, 0);
                 let hooked_gpa = make_gpa(0, 0, 3, 2, 0);
-                let target_gpa = make_gpa(0, 0, 3, 3, 0);
 
-                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, top_page_va, unhooked_gpa);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, top_page_va, target_gpa);
                 let nx_word = rich_nx_4k_leaf(0x22222);
                 let (target_pt, target_idx) = tables.map_slat_4k(shadow_pml4, target_gpa, nx_word);
 
@@ -974,13 +1164,13 @@ mod tests {
 
                 // Negative control: VA 0x0 is unmapped -> top-page wrap produces 0x0 -> no match.
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    0xFFFF_FFFF_FFFF_FFFFu64,
                     &mut state,
-                    || 0xFFFF_FFFF_FFFF_FFFFu64,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 // Now map VA 0x0000_0000_0000_0000 -> hooked_gpa.
@@ -991,20 +1181,17 @@ mod tests {
                 // to VA 0.
                 let trace = Trace::new();
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    0xFFFF_FFFF_FFFF_FFF0u64,
                     &mut state,
-                    || {
-                        trace.push(Event::ReadRip);
-                        0xFFFF_FFFF_FFFF_FFF0u64
-                    },
                     || {
                         trace.push(Event::ReadGuestCr3);
                         guest_cr3
                     },
-                );
-                assert_eq!(trace.take(), [Event::ReadRip]);
+                ));
+                assert!(trace.take().is_empty());
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 // Positive wrap controls: both 0x...FFF1 (offset 4081) and 0x...FFFF (offset 4095)
@@ -1012,18 +1199,25 @@ mod tests {
                 for rip in [0xFFFF_FFFF_FFFF_FFF1u64, 0xFFFF_FFFF_FFFF_FFFFu64] {
                     SyntheticTables::write_word(target_pt, target_idx, nx_word);
                     // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                    handle_page_split_with(
+                    assert!(handle_page_split_with(
                         shadow_cr3,
                         target_gpa,
+                        rip,
                         &mut state,
-                        || rip,
                         || guest_cr3,
-                    );
+                    ));
                     assert_eq!(
                         SyntheticTables::read_word(target_pt, target_idx),
                         expected_grant_exec(nx_word)
                     );
                 }
+                assert_eq!(
+                    state.split_exec_grants.as_slice(),
+                    &[SplitExecGrant {
+                        hook_gpa: hooked_gpa,
+                        page_gpa: target_gpa,
+                    }]
+                );
             });
         }
     }
@@ -1083,40 +1277,40 @@ mod tests {
                 //    prevents matching `e_zero_exact` / `e_zero_unaligned`.
                 let unmapped_va = make_va(2, 0, 0, 0, 0xFF1);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    unmapped_va,
                     &mut state,
-                    || unmapped_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 // 1b. Isolated `rip_gpa == 0` sentinel: current VA is unmapped (`rip_gpa == 0`),
-                //     while next VA maps to a valid NON-HOOKED nonzero GPA (`unhooked_gpa`), GPA 0
-                //     is hooked in `state.list`, and GPA 0 has a viable SLAT mapping -> removing
-                //     the `rip_gpa != 0` guard would match `e_zero_*` and grant execute.
-                let va_curr_zero_next_unhooked = make_va(2, 0, 6, 0, 0);
+                //     while next VA maps to `target_gpa`, GPA 0 is hooked in `state.list`, and
+                //     GPA 0 has a viable SLAT mapping -> removing `rip_gpa != 0` would match
+                //     `e_zero_*` and grant execute on `target_gpa`.
+                let va_curr_zero_next_target = make_va(2, 0, 6, 0, 0);
                 tables.map_guest_4k(
                     shadow_pml4,
                     guest_pml4_gpa,
-                    va_curr_zero_next_unhooked + PAGE_SIZE as u64,
-                    unhooked_gpa,
+                    va_curr_zero_next_target + PAGE_SIZE as u64,
+                    target_gpa,
                 );
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_curr_zero_next_target | 0xFF1,
                     &mut state,
-                    || va_curr_zero_next_unhooked | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
-                // 2. Current VA maps to unhooked GPA, next VA (offset 0) maps to guest frame 0
+                // 2. Current VA maps to `target_gpa`, next VA (offset 0) maps to guest frame 0
                 //    so `next_gpa == 0` -> zero sentinel MUST NOT match `e_zero_*`!
                 let va_next_is_frame0 = make_va(2, 0, 1, 0, 0);
-                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, va_next_is_frame0, unhooked_gpa);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, va_next_is_frame0, target_gpa);
                 tables.map_guest_4k(
                     shadow_pml4,
                     guest_pml4_gpa,
@@ -1124,60 +1318,70 @@ mod tests {
                     0,
                 );
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_next_is_frame0 | 0xFF5,
                     &mut state,
-                    || va_next_is_frame0 | 0xFF5,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 // 3. Current VA (offset 0xFF1) maps to guest frame 0 -> `rip_gpa == 0x0FF1 != 0`
-                //    -> masks to page 0 and matches `e_zero_*` (matching C++ `if (rip_gpa && ...)`).
+                //    -> masks to page 0 and matches `e_zero_*`, while next VA maps to `target_gpa`
+                //    -> grants execute on `target_gpa`!
                 let va_curr_is_frame0 = make_va(2, 0, 2, 0, 0);
                 tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, va_curr_is_frame0, 0);
-                // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
-                    shadow_cr3,
-                    target_gpa,
-                    &mut state,
-                    || va_curr_is_frame0 | 0xFF1,
-                    || guest_cr3,
-                );
-                assert_eq!(
-                    SyntheticTables::read_word(target_pt, target_idx),
-                    expected_grant_exec(nx_word)
-                );
-
-                // 4. Current VA unmapped (`rip_gpa == 0`), next VA maps to hooked GPA (matched via
-                //    page-masked duplicate entries `e_dup_1`/`e_dup_2`) -> grants execute.
-                SyntheticTables::write_word(target_pt, target_idx, nx_word);
-                let va_curr_unmapped_next_hooked = make_va(2, 0, 3, 0, 0);
                 tables.map_guest_4k(
                     shadow_pml4,
                     guest_pml4_gpa,
-                    va_curr_unmapped_next_hooked + PAGE_SIZE as u64,
-                    hooked_gpa,
+                    va_curr_is_frame0 + PAGE_SIZE as u64,
+                    target_gpa,
                 );
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_curr_is_frame0 | 0xFF1,
                     &mut state,
-                    || va_curr_unmapped_next_hooked | 0xFFF,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(target_pt, target_idx),
                     expected_grant_exec(nx_word)
                 );
 
-                // 5. Functional positive control: current VA maps to hooked GPA while next VA is
-                //    unmapped -> grants execute. (This functional outcome alone does not observe
-                //    translation order or whether next-page translation was skipped; exact
-                //    current-before-next evaluation order in `could_be_split_instruction_with`
-                //    remains statically audited.)
+                // 4. Current VA maps to `target_gpa`, next VA maps to hooked GPA (matched via
+                //    page-masked duplicate entries `e_dup_1`/`e_dup_2`) -> grants execute.
+                SyntheticTables::write_word(target_pt, target_idx, nx_word);
+                let va_curr_target_next_hooked = make_va(2, 0, 3, 0, 0);
+                tables.map_guest_4k(
+                    shadow_pml4,
+                    guest_pml4_gpa,
+                    va_curr_target_next_hooked,
+                    target_gpa,
+                );
+                tables.map_guest_4k(
+                    shadow_pml4,
+                    guest_pml4_gpa,
+                    va_curr_target_next_hooked + PAGE_SIZE as u64,
+                    hooked_gpa,
+                );
+                // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    target_gpa,
+                    va_curr_target_next_hooked | 0xFFF,
+                    &mut state,
+                    || guest_cr3,
+                ));
+                assert_eq!(
+                    SyntheticTables::read_word(target_pt, target_idx),
+                    expected_grant_exec(nx_word)
+                );
+
+                // 5. Negative control: current VA maps to hooked GPA while next VA is unmapped ->
+                //    `target_gpa` does NOT match `rip_page` or `next_page`, so NO grant occurs.
                 SyntheticTables::write_word(target_pt, target_idx, nx_word);
                 let va_curr_hooked_next_unmapped = make_va(2, 0, 4, 0, 0);
                 tables.map_guest_4k(
@@ -1187,17 +1391,14 @@ mod tests {
                     hooked_gpa,
                 );
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_curr_hooked_next_unmapped | 0xFF1,
                     &mut state,
-                    || va_curr_hooked_next_unmapped | 0xFF1,
                     || guest_cr3,
-                );
-                assert_eq!(
-                    SyntheticTables::read_word(target_pt, target_idx),
-                    expected_grant_exec(nx_word)
-                );
+                ));
+                assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 // 6. Non-present ordinary guest paging entries with Write=1, User=1 (`0x6`)
                 //    pointing to a viable hooked guest chain must still translate to 0 (rejecting
@@ -1214,7 +1415,7 @@ mod tests {
                     shadow_pml4,
                     guest_pml4_gpa,
                     va_guest_np + PAGE_SIZE as u64,
-                    unhooked_gpa,
+                    target_gpa,
                 );
 
                 // 6a. Non-present guest PDE (`Present=0, Write=1, User=1`) -> no grant.
@@ -1223,59 +1424,60 @@ mod tests {
                 SyntheticTables::write_word(g_pd, g_pde_idx, np_wu_guest_pde);
                 SyntheticTables::write_word(target_pt, target_idx, nx_word);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_guest_np | 0xFF1,
                     &mut state,
-                    || va_guest_np | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 // Positive control: flip ONLY bit 0 (`Present=1`) on the guest PDE -> grants exec.
                 SyntheticTables::write_word(g_pd, g_pde_idx, np_wu_guest_pde | 0x1);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_guest_np | 0xFF1,
                     &mut state,
-                    || va_guest_np | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(target_pt, target_idx),
                     expected_grant_exec(nx_word)
                 );
 
-                // 6b. Non-present guest PTE (`Present=0, Write=1, User=1`) with valid non-hooked
+                // 6b. Non-present guest PTE (`Present=0, Write=1, User=1`) with valid unhooked
                 //     next page -> no grant; flipping ONLY bit 0 (`Present=1`) grants execute.
                 let present_guest_pte = SyntheticTables::read_word(g_pt, g_pte_idx);
                 let np_wu_guest_pte = (present_guest_pte & !0x1) | 0x6;
                 SyntheticTables::write_word(g_pt, g_pte_idx, np_wu_guest_pte);
                 SyntheticTables::write_word(target_pt, target_idx, nx_word);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_guest_np | 0xFF1,
                     &mut state,
-                    || va_guest_np | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(target_pt, target_idx), nx_word);
 
                 SyntheticTables::write_word(g_pt, g_pte_idx, np_wu_guest_pte | 0x1);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    va_guest_np | 0xFF1,
                     &mut state,
-                    || va_guest_np | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(target_pt, target_idx),
                     expected_grant_exec(nx_word)
                 );
+                let _ = unhooked_gpa;
 
                 // Duplicate and unaligned hook entries must remain completely intact in order.
                 let after_list: Vec<HookInfo> = state.list.iter().copied().collect();
@@ -1454,19 +1656,20 @@ mod tests {
                 );
                 let unhooked_gpa = make_gpa(0, 0, 5, 1, 0);
                 let hooked_gpa = make_gpa(0, 0, 5, 2, 0);
-                let target_gpa = make_gpa(0, 0, 5, 3, 0);
+                // `target_gpa` is `unhooked_gpa` (the current instruction page straddling into
+                // `hooked_gpa`).
+                let target_gpa = unhooked_gpa;
 
-                // Shared top-level PML4 poison chain at `guest_pml4_gpa`: maps all four indices
-                // to `hooked_gpa` and is SLAT-mapped in both roots. This distinguishes the
-                // negative paths (`wrong_cr3` on VA pair 1, `shadow_cr3` on VA pair 2) under a
-                // PML4-only or full-walk identity shortcut (it is not opposite for the positive
-                // paths, which already expect a hooked match).
+                // Shared top-level PML4 poison chain at `guest_pml4_gpa`: maps current slots
+                // (7, 9) to `target_gpa` and next slots (8, 10) to `hooked_gpa` and is SLAT-mapped
+                // in both roots. This distinguishes the negative paths (`wrong_cr3` on VA pair 1,
+                // `shadow_cr3` on VA pair 2) under a PML4-only or full-walk identity shortcut.
                 SyntheticTables::write_word(poison_pml4, 0, poison_pdpt_gpa | 0x3);
                 SyntheticTables::write_word(poison_pdpt, 0, poison_pd_gpa | 0x3);
                 SyntheticTables::write_word(poison_pd, 0, poison_pt_gpa | 0x3);
-                SyntheticTables::write_word(poison_pt, 7, hooked_gpa | 0x3);
+                SyntheticTables::write_word(poison_pt, 7, target_gpa | 0x3);
                 SyntheticTables::write_word(poison_pt, 8, hooked_gpa | 0x3);
-                SyntheticTables::write_word(poison_pt, 9, hooked_gpa | 0x3);
+                SyntheticTables::write_word(poison_pt, 9, target_gpa | 0x3);
                 SyntheticTables::write_word(poison_pt, 10, hooked_gpa | 0x3);
 
                 // Intermediate poison tables for `shadow`: point ONLY to dedicated
@@ -1491,7 +1694,7 @@ mod tests {
                 for pt_frame in [shadow_poison_desc_pt, shadow_pt_id_poison] {
                     SyntheticTables::write_word(pt_frame, 7, unhooked_gpa | 0x3);
                     SyntheticTables::write_word(pt_frame, 8, unhooked_gpa | 0x3);
-                    SyntheticTables::write_word(pt_frame, 9, hooked_gpa | 0x3);
+                    SyntheticTables::write_word(pt_frame, 9, target_gpa | 0x3);
                     SyntheticTables::write_word(pt_frame, 10, hooked_gpa | 0x3);
                 }
 
@@ -1511,7 +1714,7 @@ mod tests {
                 );
                 SyntheticTables::write_word(wrong_pd_id_poison, 0, wrong_poison_desc_pt_gpa | 0x3);
                 for pt_frame in [wrong_poison_desc_pt, wrong_pt_id_poison] {
-                    SyntheticTables::write_word(pt_frame, 7, hooked_gpa | 0x3);
+                    SyntheticTables::write_word(pt_frame, 7, target_gpa | 0x3);
                     SyntheticTables::write_word(pt_frame, 8, hooked_gpa | 0x3);
                     SyntheticTables::write_word(pt_frame, 9, unhooked_gpa | 0x3);
                     SyntheticTables::write_word(pt_frame, 10, unhooked_gpa | 0x3);
@@ -1559,26 +1762,26 @@ mod tests {
                 //    neither root changes (exposing single-level PML4/PDPT/PD/PT or full-walk
                 //    identity shortcuts into the hooked poison chains).
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     wrong_cr3,
                     target_gpa,
+                    rip_va_1 | 0xFF1,
                     &mut state,
-                    || rip_va_1 | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(shadow_pt, shadow_idx), shadow_nx);
                 assert_eq!(SyntheticTables::read_word(wrong_pt, wrong_idx), wrong_nx);
 
                 // 2. VA pair 1 with `shadow_cr3` (positive): translates `next_va_1` through
                 //    `shadow_cr3` -> matches hook and updates ONLY `shadow_cr3`'s target PTE.
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    rip_va_1 | 0xFF1,
                     &mut state,
-                    || rip_va_1 | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(shadow_pt, shadow_idx),
                     expected_grant_exec(shadow_nx)
@@ -1591,13 +1794,13 @@ mod tests {
                 //    poison chains).
                 SyntheticTables::write_word(shadow_pt, shadow_idx, shadow_nx);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     target_gpa,
+                    rip_va_2 | 0xFF1,
                     &mut state,
-                    || rip_va_2 | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(shadow_pt, shadow_idx), shadow_nx);
                 assert_eq!(SyntheticTables::read_word(wrong_pt, wrong_idx), wrong_nx);
 
@@ -1605,13 +1808,13 @@ mod tests {
                 //    `wrong_cr3` -> updates ONLY `wrong_cr3`'s target PTE (leaving `shadow_cr3`
                 //    untouched).
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     wrong_cr3,
                     target_gpa,
+                    rip_va_2 | 0xFF1,
                     &mut state,
-                    || rip_va_2 | 0xFF1,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(shadow_pt, shadow_idx), shadow_nx);
                 assert_eq!(
                     SyntheticTables::read_word(wrong_pt, wrong_idx),
@@ -1634,6 +1837,7 @@ mod tests {
                 let guest_cr3 = make_guest_cr3(guest_pml4_gpa, 0);
 
                 let rip_va = make_va(0, 0, 1, 0, 0xFF1);
+                let next_va = (rip_va & PAGE_ALIGN_MASK) + PAGE_SIZE as u64;
                 let hooked_gpa = make_gpa(0, 0, 1, 0, 0);
                 tables.map_guest_4k(
                     shadow_pml4,
@@ -1651,9 +1855,11 @@ mod tests {
                     }),
                     Ok(())
                 );
-                // `push_front` refilled 1 slab page; track exact remaining free count.
+                // Pre-allocate `split_exec_grants` capacity (16 slots = 256 bytes = 1 slab refill)
+                // so exact SLAT-split page counts below are isolated from vector growth.
+                state.split_exec_grants = SlabVec::with_capacity(16).expect("grants alloc");
                 let free_after_hook = page::free_count();
-                assert_eq!(free_after_hook, 15);
+                assert_eq!(free_after_hook, 14);
 
                 // 1. 4 KiB leaf with rich metadata + non-zero PFN (no split, 0 allocations,
                 //    sibling untouched, idempotent on second call).
@@ -1663,9 +1869,16 @@ mod tests {
                 let sibling_raw = rich_nx_4k_leaf(0x0000_0000_0777);
                 let (pt_4k, idx_4k) = tables.map_slat_4k(shadow_pml4, gpa_4k, nx_4k);
                 let (_, sibling_idx) = tables.map_slat_4k(shadow_pml4, sibling_gpa_4k, sibling_raw);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, gpa_4k);
 
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(shadow_cr3, gpa_4k, &mut state, || rip_va, || guest_cr3);
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    gpa_4k,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
                 let granted_4k = expected_grant_exec(nx_4k);
                 assert_ne!(granted_4k, nx_4k);
                 assert_eq!(SyntheticTables::read_word(pt_4k, idx_4k), granted_4k);
@@ -1676,16 +1889,30 @@ mod tests {
                 assert_eq!(SyntheticTables::read_word(pt_4k, sibling_idx), sibling_raw);
                 assert_eq!(page::free_count(), free_after_hook);
 
-                // Idempotent when execute is already granted.
+                // Idempotent when execute is already granted (returns `false` so caller falls back
+                // rather than looping on an already-executable leaf, without duplicating tracking).
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(shadow_cr3, gpa_4k, &mut state, || rip_va, || guest_cr3);
+                assert!(!handle_page_split_with(
+                    shadow_cr3,
+                    gpa_4k,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
                 assert_eq!(SyntheticTables::read_word(pt_4k, idx_4k), granted_4k);
+                assert_eq!(state.split_exec_grants.len(), 1);
 
                 // Read-only NX leaf (`R=1, W=0, X=0`) transitions to `RX` without setting `W`.
                 let ro_nx_4k = nx_4k & !(1u64 << 1);
                 SyntheticTables::write_word(pt_4k, idx_4k, ro_nx_4k);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(shadow_cr3, gpa_4k, &mut state, || rip_va, || guest_cr3);
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    gpa_4k,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(pt_4k, idx_4k),
                     expected_grant_exec(ro_nx_4k)
@@ -1698,25 +1925,46 @@ mod tests {
                 let nx_frame0 = rich_nx_4k_leaf(0);
                 assert_eq!(nx_frame0 & MASK_4K_PFN_IN_RAW, 0);
                 let (pt_f0, idx_f0) = tables.map_slat_4k(shadow_pml4, gpa_frame0, nx_frame0);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, gpa_frame0);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     gpa_frame0,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 let granted_f0 = SyntheticTables::read_word(pt_f0, idx_f0);
                 assert_eq!(granted_f0, expected_grant_exec(nx_frame0));
                 assert_eq!(granted_f0 & MASK_4K_PFN_IN_RAW, 0);
                 assert_eq!(page::free_count(), free_after_hook);
 
-                // 2b. Real `page_gpa == 0` target: physical GPA 0 is a valid target page (not a
-                //     global zero-reject sentinel) and must receive Execute on its SLAT leaf.
+                // 2b. Real `page_gpa == 0` target: physical GPA 0 is a valid target page when `rip`
+                //     (offset >= 4081) maps to frame 0 (`rip_gpa == 0xFF1 != 0`) straddling into
+                //     `hooked_gpa` on the next page.
+                let rip_frame0_va = make_va(0, 0, 1, 10, 0xFF1);
+                tables.map_guest_4k(
+                    shadow_pml4,
+                    guest_pml4_gpa,
+                    rip_frame0_va & PAGE_ALIGN_MASK,
+                    0,
+                );
+                tables.map_guest_4k(
+                    shadow_pml4,
+                    guest_pml4_gpa,
+                    (rip_frame0_va & PAGE_ALIGN_MASK) + PAGE_SIZE as u64,
+                    hooked_gpa,
+                );
                 let nx_target_gpa0 = rich_nx_4k_leaf(0x0000_0000_0456);
                 let (pt_gpa0, idx_gpa0) = tables.map_slat_4k(shadow_pml4, 0, nx_target_gpa0);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(shadow_cr3, 0, &mut state, || rip_va, || guest_cr3);
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    0,
+                    rip_frame0_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(pt_gpa0, idx_gpa0),
                     expected_grant_exec(nx_target_gpa0)
@@ -1728,8 +1976,15 @@ mod tests {
                 let gpa_2m = make_gpa(0, 0, 7, 33, 0);
                 let large_2m = rich_nx_2m_leaf(0x0000_0234);
                 let (pd_2m, pde_idx_2m) = tables.map_slat_2m(shadow_pml4, gpa_2m, large_2m);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, gpa_2m);
                 // SAFETY: Valid synthetic tables with free pages for 2 MiB split.
-                handle_page_split_with(shadow_cr3, gpa_2m, &mut state, || rip_va, || guest_cr3);
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    gpa_2m,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
                 assert_eq!(page::free_count(), free_after_hook - 1);
                 let new_pde = SyntheticTables::read_word(pd_2m, pde_idx_2m);
                 let new_pt_frame = ((new_pde & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
@@ -1750,8 +2005,15 @@ mod tests {
                 let gpa_1g = make_gpa(0, 1, 5, 9, 0);
                 let large_1g = rich_nx_1g_leaf(0x0015);
                 let (pdpt_1g, pdpte_idx_1g) = tables.map_slat_1g(shadow_pml4, gpa_1g, large_1g);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, gpa_1g);
                 // SAFETY: Valid synthetic tables with free pages for 1 GiB -> 2 MiB -> 4 KiB split.
-                handle_page_split_with(shadow_cr3, gpa_1g, &mut state, || rip_va, || guest_cr3);
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    gpa_1g,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
                 assert_eq!(page::free_count(), free_after_hook - 3);
                 let new_pdpte = SyntheticTables::read_word(pdpt_1g, pdpte_idx_1g);
                 let new_pd_frame = ((new_pdpte & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
@@ -1806,26 +2068,27 @@ mod tests {
                 SyntheticTables::write_word(np_pml4_pt, 3, np_pml4_leaf);
                 let np_pml4_entry = non_present_slat_table_entry(np_pml4_pdpt as u64);
                 SyntheticTables::write_word(shadow_pml4, 7, np_pml4_entry);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, np_pml4_gpa);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     np_pml4_gpa,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(np_pml4_pt, 3), np_pml4_leaf);
                 assert_eq!(page::free_count(), free_before_unmapped);
 
                 SyntheticTables::write_word(shadow_pml4, 7, np_pml4_entry | SLAT_PRESENT_BIT_ONLY);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     np_pml4_gpa,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(np_pml4_pt, 3),
                     expected_grant_exec(np_pml4_leaf)
@@ -1851,14 +2114,15 @@ mod tests {
                 SyntheticTables::write_word(np_pdpt_pt, 4, np_pdpt_leaf);
                 let np_pdpt_entry = non_present_slat_table_entry(np_pdpt_pd as u64);
                 SyntheticTables::write_word(np_pdpt_table, 2, np_pdpt_entry);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, np_pdpt_gpa);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     np_pdpt_gpa,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(np_pdpt_pt, 4), np_pdpt_leaf);
                 assert_eq!(page::free_count(), free_before_unmapped);
 
@@ -1868,13 +2132,13 @@ mod tests {
                     np_pdpt_entry | SLAT_PRESENT_BIT_ONLY,
                 );
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     np_pdpt_gpa,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(np_pdpt_pt, 4),
                     expected_grant_exec(np_pdpt_leaf)
@@ -1900,26 +2164,27 @@ mod tests {
                 );
                 let np_pd_entry = non_present_slat_table_entry(0);
                 SyntheticTables::write_word(np_pd_table, 4, np_pd_entry);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, np_pd_gpa);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(!handle_page_split_with(
                     shadow_cr3,
                     np_pd_gpa,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(SyntheticTables::read_word(0, 5), np_pd_leaf);
                 assert_eq!(page::free_count(), free_before_unmapped);
 
                 SyntheticTables::write_word(np_pd_table, 4, np_pd_entry | SLAT_PRESENT_BIT_ONLY);
                 // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     np_pd_gpa,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(0, 5),
                     expected_grant_exec(np_pd_leaf)
@@ -1933,17 +2198,18 @@ mod tests {
                 let large_2m_oom = rich_nx_2m_leaf(0x0000_0567);
                 let (pd_oom, pde_oom_idx) =
                     tables.map_slat_2m(shadow_pml4, gpa_2m_oom, large_2m_oom);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, gpa_2m_oom);
                 {
                     let _drain = TempRunGuard::alloc(page::free_count());
                     assert_eq!(page::free_count(), 0);
                     // SAFETY: Valid synthetic tables; allocator cleanly returns None on OOM.
-                    handle_page_split_with(
+                    assert!(!handle_page_split_with(
                         shadow_cr3,
                         gpa_2m_oom,
+                        rip_va,
                         &mut state,
-                        || rip_va,
                         || guest_cr3,
-                    );
+                    ));
                     assert_eq!(
                         SyntheticTables::read_word(pd_oom, pde_oom_idx),
                         large_2m_oom
@@ -1954,13 +2220,13 @@ mod tests {
 
                 // Retry 2 MiB split after releasing drain: succeeds with exact split PTEs.
                 // SAFETY: Valid synthetic tables with restored free pages.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     gpa_2m_oom,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(page::free_count(), free_before_unmapped - 1);
                 let retried_2m_pde = SyntheticTables::read_word(pd_oom, pde_oom_idx);
                 let retried_2m_pt = ((retried_2m_pde & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
@@ -1991,6 +2257,7 @@ mod tests {
                 let large_1g_partial = rich_nx_1g_leaf(0x0023);
                 let (pdpt_part, pdpte_part_idx) =
                     tables.map_slat_1g(shadow_pml4, gpa_1g_partial, large_1g_partial);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, gpa_1g_partial);
                 assert_eq!(page::free_count(), free_before_partial);
 
                 // 7a. Zero-free-page 1 GiB OOM: original large PDPTE stays untouched.
@@ -1998,13 +2265,13 @@ mod tests {
                     let _drain_all = TempRunGuard::alloc(free_before_partial);
                     assert_eq!(page::free_count(), 0);
                     // SAFETY: Valid synthetic tables; initial 1 GiB split allocation hits OOM cleanly.
-                    handle_page_split_with(
+                    assert!(!handle_page_split_with(
                         shadow_cr3,
                         gpa_1g_partial,
+                        rip_va,
                         &mut state,
-                        || rip_va,
                         || guest_cr3,
-                    );
+                    ));
                     assert_eq!(
                         SyntheticTables::read_word(pdpt_part, pdpte_part_idx),
                         large_1g_partial
@@ -2020,13 +2287,13 @@ mod tests {
                     let _leave_one = TempRunGuard::alloc(free_before_partial - 1);
                     assert_eq!(page::free_count(), 1);
                     // SAFETY: Valid synthetic tables; second split allocation hits OOM cleanly.
-                    handle_page_split_with(
+                    assert!(!handle_page_split_with(
                         shadow_cr3,
                         gpa_1g_partial,
+                        rip_va,
                         &mut state,
-                        || rip_va,
                         || guest_cr3,
-                    );
+                    ));
                     assert_eq!(page::free_count(), 0);
                     published_pdpte = SyntheticTables::read_word(pdpt_part, pdpte_part_idx);
                     published_pd_frame =
@@ -2047,13 +2314,13 @@ mod tests {
                 // Retry partial 1 GiB split after drain released: reuses published PD, allocates
                 // only 1 PT page, preserves all 511 sibling PDEs, and grants execute on PTE 22.
                 // SAFETY: Valid synthetic tables with restored free pages.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3,
                     gpa_1g_partial,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3,
-                );
+                ));
                 assert_eq!(page::free_count(), free_before_partial - 2);
                 assert_eq!(
                     SyntheticTables::read_word(pdpt_part, pdpte_part_idx),
@@ -2097,18 +2364,19 @@ mod tests {
                 };
                 let (guest_pml4_f0_gpa, _) = tables.alloc_guest_table(0);
                 let guest_cr3_f0 = make_guest_cr3(guest_pml4_f0_gpa, 0);
-                tables.map_guest_4k(0, guest_pml4_f0_gpa, rip_va & PAGE_ALIGN_MASK, hooked_gpa);
                 let gpa_root_f0 = make_gpa(0, 0, 12, 3, 0);
+                tables.map_guest_4k(0, guest_pml4_f0_gpa, rip_va & PAGE_ALIGN_MASK, hooked_gpa);
+                tables.map_guest_4k(0, guest_pml4_f0_gpa, next_va, gpa_root_f0);
                 let nx_root_f0 = rich_nx_4k_leaf(0x0000_0000_0888);
                 let (pt_root_f0, idx_root_f0) = tables.map_slat_4k(0, gpa_root_f0, nx_root_f0);
                 // SAFETY: Valid frame-0 SLAT root and guest tables under active `with_identity_map`.
-                handle_page_split_with(
+                assert!(handle_page_split_with(
                     shadow_cr3_f0,
                     gpa_root_f0,
+                    rip_va,
                     &mut state,
-                    || rip_va,
                     || guest_cr3_f0,
-                );
+                ));
                 assert_eq!(
                     SyntheticTables::read_word(pt_root_f0, idx_root_f0),
                     expected_grant_exec(nx_root_f0)
@@ -2141,6 +2409,12 @@ mod tests {
                     rip_va & PAGE_ALIGN_MASK,
                     hooked_gpa,
                 );
+                tables.map_guest_4k(
+                    shadow_pml4,
+                    guest_pml4_gpa,
+                    (rip_va & PAGE_ALIGN_MASK) + PAGE_SIZE as u64,
+                    target_gpa,
+                );
                 let nx_word = rich_nx_4k_leaf(0x9999);
                 let (pt, idx) = tables.map_slat_4k(shadow_pml4, target_gpa, nx_word);
 
@@ -2160,12 +2434,19 @@ mod tests {
                     );
 
                     // SAFETY: Valid synthetic tables under active `with_identity_map`.
-                    handle_page_split_with(
+                    assert!(handle_page_split_with(
                         shadow_cr3,
                         target_gpa,
+                        rip_va,
                         &mut state,
-                        || rip_va,
                         || guest_cr3,
+                    ));
+                    assert_eq!(
+                        state.split_exec_grants.as_slice(),
+                        &[SplitExecGrant {
+                            hook_gpa: hooked_gpa,
+                            page_gpa: target_gpa,
+                        }]
                     );
                 }
 
@@ -2174,6 +2455,114 @@ mod tests {
                     SyntheticTables::read_word(pt, idx),
                     expected_grant_exec(nx_word)
                 );
+            });
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_target_gpa_already_hooked_target_and_tracking_oom() {
+        // SAFETY: Serialized single-threaded test; all allocations and pointers stay within the
+        // closure and drop before arena teardown.
+        unsafe {
+            with_page_split_arena(16, |_base, reserved| {
+                let mut tables = SyntheticTables::new(reserved);
+                let shadow_pml4 = tables.alloc_frame();
+                let shadow_cr3 = make_cr3(shadow_pml4, 0x005E);
+                let (guest_pml4_gpa, _) = tables.alloc_guest_table(shadow_pml4);
+                let guest_cr3 = make_guest_cr3(guest_pml4_gpa, 0);
+
+                let rip_va = make_va(0, 0, 2, 0, 0xFF5);
+                let next_va = (rip_va & PAGE_ALIGN_MASK) + PAGE_SIZE as u64;
+                let hooked_gpa = make_gpa(0, 0, 2, 0, 0);
+                let valid_neighbor_gpa = make_gpa(0, 0, 2, 1, 0);
+                let unrelated_gpa = make_gpa(0, 0, 2, 2, 0);
+
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, rip_va & PAGE_ALIGN_MASK, hooked_gpa);
+                tables.map_guest_4k(shadow_pml4, guest_pml4_gpa, next_va, valid_neighbor_gpa);
+
+                let nx_neighbor = rich_nx_4k_leaf(0x1111);
+                let nx_unrelated = rich_nx_4k_leaf(0x2222);
+                let nx_hooked = rich_nx_4k_leaf(0x3333);
+                let (pt_n, idx_n) = tables.map_slat_4k(shadow_pml4, valid_neighbor_gpa, nx_neighbor);
+                let (pt_u, idx_u) = tables.map_slat_4k(shadow_pml4, unrelated_gpa, nx_unrelated);
+                let (pt_h, idx_h) = tables.map_slat_4k(shadow_pml4, hooked_gpa, nx_hooked);
+
+                let mut state = HookState::new();
+                assert_eq!(
+                    state.list.push_front(HookInfo {
+                        gpa: hooked_gpa,
+                        original_hpa: 0x10_0000,
+                        shadow_hpa: 0x20_0000,
+                    }),
+                    Ok(())
+                );
+
+                // 1. Unrelated `target_gpa` (matches neither `rip_page` nor `next_page`) -> rejected.
+                assert!(!handle_page_split_with(
+                    shadow_cr3,
+                    unrelated_gpa,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
+                assert_eq!(SyntheticTables::read_word(pt_u, idx_u), nx_unrelated);
+                assert!(state.split_exec_grants.is_empty());
+
+                // 2. `target_gpa` is itself an active hook -> rejected without calling `guest_cr3`.
+                assert!(!handle_page_split_with(
+                    shadow_cr3,
+                    hooked_gpa,
+                    rip_va,
+                    &mut state,
+                    || panic!("already-hooked target must reject before guest_cr3 walk"),
+                ));
+                assert_eq!(SyntheticTables::read_word(pt_h, idx_h), nx_hooked);
+                assert!(state.split_exec_grants.is_empty());
+
+                // 3. Tracking reservation OOM (0 free pages before first grant) -> fails closed
+                //    leaving PTE NX and `split_exec_grants` empty.
+                {
+                    let _drain = TempRunGuard::alloc(page::free_count());
+                    assert_eq!(page::free_count(), 0);
+                    assert!(!handle_page_split_with(
+                        shadow_cr3,
+                        valid_neighbor_gpa,
+                        rip_va,
+                        &mut state,
+                        || guest_cr3,
+                    ));
+                    assert_eq!(SyntheticTables::read_word(pt_n, idx_n), nx_neighbor);
+                    assert!(state.split_exec_grants.is_empty());
+                }
+
+                // 4. After memory returns, valid neighbor succeeds, records grant, and repeat call
+                //    returns `false` (already executable) without duplicating the grant.
+                assert!(handle_page_split_with(
+                    shadow_cr3,
+                    valid_neighbor_gpa,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
+                assert_eq!(
+                    SyntheticTables::read_word(pt_n, idx_n),
+                    expected_grant_exec(nx_neighbor)
+                );
+                assert_eq!(
+                    state.split_exec_grants.as_slice(),
+                    &[SplitExecGrant {
+                        hook_gpa: hooked_gpa,
+                        page_gpa: valid_neighbor_gpa,
+                    }]
+                );
+                assert!(!handle_page_split_with(
+                    shadow_cr3,
+                    valid_neighbor_gpa,
+                    rip_va,
+                    &mut state,
+                    || guest_cr3,
+                ));
+                assert_eq!(state.split_exec_grants.len(), 1);
             });
         }
     }

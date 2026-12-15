@@ -374,7 +374,7 @@ impl Drop for VirtualAllocBuf {
 }
 
 #[cfg(test)]
-mod test_backend {
+pub(crate) mod test_backend {
     use core::cell::{Cell, RefCell};
     use core::ffi::c_void;
     use core::ptr::NonNull;
@@ -406,7 +406,7 @@ mod test_backend {
     ///   [`Self::virtual_free`] is called for that base pointer or ownership is
     ///   relinquished via `VirtualAllocBuf::release` (including after the
     ///   installing TLS scope exits).
-    pub(super) unsafe trait AllocBackend {
+    pub(crate) unsafe trait AllocBackend {
         unsafe fn virtual_alloc(
             &self,
             address: *const c_void,
@@ -420,13 +420,13 @@ mod test_backend {
         unsafe fn virtual_free(&self, address: *mut c_void, size: usize, free_type: u32) -> BOOL;
     }
 
-    pub(super) type BackendHandle = Rc<dyn AllocBackend>;
+    pub(crate) type BackendHandle = Rc<dyn AllocBackend>;
 
     /// `(dropped_scope_id, observed_tls_after_restore, was_panicking)` where
     /// `Ok(None)` = TLS cleanly restored to empty, `Ok(Some(id))` = restored to `id`,
     /// `Err(())` = TLS still mutably borrowed during context drop.
-    pub(super) type DropObservation = (u64, Result<Option<u64>, ()>, bool);
-    pub(super) type DropRecords = Rc<RefCell<Vec<DropObservation>>>;
+    pub(crate) type DropObservation = (u64, Result<Option<u64>, ()>, bool);
+    pub(crate) type DropRecords = Rc<RefCell<Vec<DropObservation>>>;
 
     struct DropStateRecorder {
         scope_id: u64,
@@ -543,7 +543,7 @@ mod test_backend {
     /// Selects the explicit transport for `alloc_is_zeroed_and_writable`:
     /// real Windows `VirtualAlloc`/`VirtualFree` on native runs, and initialized
     /// synthetic storage under Miri.
-    pub(super) fn with_default_alloc_transport<R>(f: impl FnOnce() -> R) -> R {
+    pub(crate) fn with_default_alloc_transport<R>(f: impl FnOnce() -> R) -> R {
         #[cfg(not(miri))]
         {
             with_native_backend(f)
@@ -564,7 +564,7 @@ mod test_backend {
     /// `backend` must uphold every validity, initialization, provenance,
     /// non-wrapping, and lifetime invariant documented on [`AllocBackend`],
     /// including for any `VirtualAllocBuf` that escapes `f`.
-    pub(super) unsafe fn with_custom_backend<R>(
+    pub(crate) unsafe fn with_custom_backend<R>(
         scope_id: u64,
         drop_records: Option<DropRecords>,
         backend: BackendHandle,
@@ -718,7 +718,7 @@ mod test_backend {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(super) enum ModelEvent {
+    pub(crate) enum ModelEvent {
         Alloc {
             id: Option<u64>,
             address_is_null: bool,
@@ -762,12 +762,12 @@ mod test_backend {
     }
 
     #[derive(Clone)]
-    pub(super) struct SyntheticModel {
+    pub(crate) struct SyntheticModel {
         state: Rc<RefCell<SyntheticState>>,
     }
 
     impl SyntheticModel {
-        pub(super) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 state: Rc::new(RefCell::new(SyntheticState {
                     next_id: 1,
@@ -787,7 +787,7 @@ mod test_backend {
             }
         }
 
-        pub(super) fn set_force_alloc_null(&self, fail: bool) {
+        pub(crate) fn set_force_alloc_null(&self, fail: bool) {
             self.state.borrow_mut().force_alloc_null = fail;
         }
 
@@ -795,7 +795,7 @@ mod test_backend {
             self.state.borrow_mut().tail_sentinel = sentinel;
         }
 
-        pub(super) fn push_lock_result(&self, result: BOOL) {
+        pub(crate) fn push_lock_result(&self, result: BOOL) {
             self.state.borrow_mut().lock_results.push_back(result);
         }
 
@@ -834,11 +834,11 @@ mod test_backend {
                 .push(ModelEvent::Marker(label));
         }
 
-        pub(super) fn events(&self) -> Vec<ModelEvent> {
+        pub(crate) fn events(&self) -> Vec<ModelEvent> {
             self.state.borrow().events.clone()
         }
 
-        pub(super) fn live_count(&self) -> usize {
+        pub(crate) fn live_count(&self) -> usize {
             self.state.borrow().live.len()
         }
 
@@ -1022,7 +1022,7 @@ mod test_backend {
         }
     }
 
-    pub(super) fn with_synthetic_backend<R>(
+    pub(crate) fn with_synthetic_backend<R>(
         scope_id: u64,
         drop_records: Option<DropRecords>,
         model: &SyntheticModel,

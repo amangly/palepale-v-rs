@@ -19,6 +19,7 @@ use crate::efi::status::EfiStatus;
 
 pub mod heap;
 pub mod page_tables;
+pub mod ram_map;
 pub mod range;
 
 /// Single-core / externally synchronized interior-mutable static wrapper
@@ -112,6 +113,7 @@ mod test_sync {
             unsafe {
                 super::heap::reset_for_test();
                 super::page_tables::reset_for_test();
+                super::ram_map::reset_for_test();
             }
             Self { _lock: lock }
         }
@@ -122,6 +124,7 @@ mod test_sync {
             // SAFETY: `self._lock` remains held until after `Drop::drop`
             // finishes and fields are subsequently dropped.
             unsafe {
+                super::ram_map::reset_for_test();
                 super::page_tables::reset_for_test();
                 super::heap::reset_for_test();
             }

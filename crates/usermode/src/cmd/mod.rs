@@ -7,6 +7,8 @@ pub mod alias;
 pub mod bridge_output;
 pub mod bridge_protocol;
 pub mod display;
+pub mod lifecycle;
+pub mod session;
 
 use std::any::Any;
 use std::fmt;
@@ -18,7 +20,28 @@ use shared::log::{LogEntry, RING_CAPACITY};
 use crate::arch::PAGE_SIZE;
 use crate::hook::HookManager;
 use crate::hook::arena::HookArena;
+use crate::nt::launch::LaunchSpec;
+use crate::nt::process::ProcessModule;
 use crate::sys::kernel::KernelState;
+use crate::sys::lifecycle::{
+    AttachTarget, LifecycleController, LifecycleEvent, LifecyclePhase, LifecyclePolicy,
+    LifecycleSnapshot, LifecycleTeardownReport, LoadedModuleReady, ModuleLoadSpec,
+    format_sha256_hex,
+};
+use crate::sys::session::{
+    InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionError, SessionManager, SessionStatus,
+    TargetSession, TeardownReport,
+};
+
+use self::lifecycle::{
+    format_lifecycle_event, format_lifecycle_phase, format_wait_outcome, parse_lcattach,
+    parse_lclaunch, parse_lcload,
+};
+use self::session::{
+    MAX_CLI_MEM_OP_SIZE, SessionListKind, SessionOpenTarget, SessionWriteSource,
+    format_hex_compact, format_hex_dump, format_page_protect, parse_module_invoke, parse_salloc,
+    parse_sexp, parse_slist, parse_smod, parse_sopen, parse_sprot, parse_sread, parse_swrite,
+};
 
 #[repr(C, align(8))]
 struct AlignedU64(u64);
@@ -55,6 +78,62 @@ pub trait CommandBackend {
     fn dump_to_disk(&mut self, path: &Path, mod_va: u64) -> bool;
     fn script_compile(&mut self, src: &str, aliases: &alias::AliasMap) -> Vec<u8>;
     fn script_compile_file(&mut self, path: &Path, aliases: &alias::AliasMap) -> Vec<u8>;
+    fn resolve_process_name(&mut self, name: &str) -> Result<u32, String>;
+    fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String>;
+    fn session_close(&mut self) -> TeardownReport;
+    fn session_status(&self) -> Option<SessionStatus>;
+    fn session_modules(&self) -> Result<Vec<ProcessModule>, String>;
+    fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String>;
+    fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String>;
+    fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String>;
+    fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String>;
+    fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String>;
+    fn session_alloc_region(
+        &mut self,
+        preferred_base: u64,
+        size: usize,
+        protect: u32,
+    ) -> Result<u64, String>;
+    fn session_protect_region(
+        &mut self,
+        base: u64,
+        offset: usize,
+        len: Option<usize>,
+        new_protect: u32,
+    ) -> Result<u32, String>;
+    fn session_free_region(&mut self, base: u64) -> Result<(), String>;
+    fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String>;
+    fn session_load_module(
+        &mut self,
+        path: &str,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<LoadedModuleRecord, String>;
+    fn session_unload_module(
+        &mut self,
+        name: &str,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<LoadedModuleRecord, String>;
+    fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String>;
+    fn lifecycle_launch(
+        &mut self,
+        spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LifecycleSnapshot, String>;
+    fn lifecycle_attach(
+        &mut self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<LifecycleSnapshot, String>;
+    fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String>;
+    fn lifecycle_snapshot(&self) -> LifecycleSnapshot;
+    fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent>;
+    fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport;
+    fn lifecycle_cancel(&mut self) -> Result<(), String>;
+    fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String>;
+    fn write_file_bytes(&mut self, path: &Path, data: &[u8]) -> Result<(), String>;
     fn write_stdout(&mut self, bytes: &[u8]);
     fn flush_stdout(&mut self);
     fn flush_all_streams(&mut self);
@@ -63,23 +142,50 @@ pub trait CommandBackend {
 struct NativeBackend<'a> {
     hooks: &'a mut HookManager,
     arena: &'a mut HookArena,
+    sessions: &'a mut SessionManager,
+    lifecycle: &'a mut LifecycleController,
     kernel: &'a mut KernelState,
 }
 
 impl<'a> NativeBackend<'a> {
     /// # Safety
     /// Caller must ensure the compatible `hyperv-attachment` hypervisor is active
-    /// and that `hooks`, `arena`, and `kernel` satisfy all hypercall, memory-residency,
-    /// aliasing, and lifetime contracts for commands dispatched through this backend.
+    /// and that `hooks`, `arena`, `sessions`, `lifecycle`, and `kernel` satisfy all hypercall,
+    /// memory-residency, aliasing, and lifetime contracts for commands dispatched
+    /// through this backend.
     unsafe fn new(
         hooks: &'a mut HookManager,
         arena: &'a mut HookArena,
+        sessions: &'a mut SessionManager,
+        lifecycle: &'a mut LifecycleController,
         kernel: &'a mut KernelState,
     ) -> Self {
         Self {
             hooks,
             arena,
+            sessions,
+            lifecycle,
             kernel,
+        }
+    }
+
+    fn active_session(&self) -> Option<&TargetSession> {
+        if let Some(session) = self.sessions.active() {
+            Some(session)
+        } else if self.lifecycle.phase() != LifecyclePhase::TargetExited {
+            self.lifecycle.session()
+        } else {
+            None
+        }
+    }
+
+    fn active_session_mut(&mut self) -> Option<&mut TargetSession> {
+        if self.sessions.is_open() {
+            self.sessions.active_mut()
+        } else if self.lifecycle.phase() != LifecyclePhase::TargetExited {
+            self.lifecycle.session_mut()
+        } else {
+            None
         }
     }
 }
@@ -173,6 +279,208 @@ impl CommandBackend for NativeBackend<'_> {
 
     fn script_compile_file(&mut self, path: &Path, aliases: &alias::AliasMap) -> Vec<u8> {
         crate::script::compile_file(path, aliases)
+    }
+
+    fn resolve_process_name(&mut self, name: &str) -> Result<u32, String> {
+        crate::nt::process::find_pid_by_name(name).map_err(|e| e.to_string())
+    }
+
+    fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String> {
+        self.sessions
+            .open(self.kernel, pid)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_close(&mut self) -> TeardownReport {
+        self.sessions.close()
+    }
+
+    fn session_status(&self) -> Option<SessionStatus> {
+        self.active_session().map(TargetSession::status)
+    }
+
+    fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.modules().to_vec())
+    }
+
+    fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .refresh_modules()
+            .map(|m| m.to_vec())
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .resolve_module(name)
+            .cloned()
+            .ok_or_else(|| SessionError::ModuleNotFound { name: name.to_owned() }.to_string())
+    }
+
+    fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .resolve_export(module, symbol)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session.read_memory(addr, out).map_err(|e| e.to_string())
+    }
+
+    fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session.write_memory(addr, data).map_err(|e| e.to_string())
+    }
+
+    fn session_alloc_region(
+        &mut self,
+        preferred_base: u64,
+        size: usize,
+        protect: u32,
+    ) -> Result<u64, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .alloc_region_at(preferred_base, size, protect)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_protect_region(
+        &mut self,
+        base: u64,
+        offset: usize,
+        len: Option<usize>,
+        new_protect: u32,
+    ) -> Result<u32, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .protect_region(base, offset, len, new_protect)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_free_region(&mut self, base: u64) -> Result<(), String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session.free_region(base).map_err(|e| e.to_string())
+    }
+
+    fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.region_snapshots())
+    }
+
+    fn session_load_module(
+        &mut self,
+        path: &str,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<LoadedModuleRecord, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .load_module_with(path, mode, timeout_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_unload_module(
+        &mut self,
+        name: &str,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<LoadedModuleRecord, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .unload_module_with(name, mode, timeout_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.loaded_modules().to_vec())
+    }
+
+    fn lifecycle_launch(
+        &mut self,
+        spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LifecycleSnapshot, String> {
+        let _ = self.lifecycle.reset_if_closed();
+        self.lifecycle
+            .launch_and_establish(self.kernel, spec, policy, attach_timeout_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    fn lifecycle_attach(
+        &mut self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<LifecycleSnapshot, String> {
+        let _ = self.lifecycle.reset_if_closed();
+        self.lifecycle
+            .attach_and_establish(self.kernel, target, attach_timeout_ms)
+            .map_err(|e| e.to_string())
+    }
+
+    fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String> {
+        self.lifecycle
+            .load_and_await_ready(spec)
+            .map_err(|e| e.to_string())
+    }
+
+    fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+        self.lifecycle.snapshot()
+    }
+
+    fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+        self.lifecycle.poll_events()
+    }
+
+    fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+        self.lifecycle.teardown()
+    }
+
+    fn lifecycle_cancel(&mut self) -> Result<(), String> {
+        let Some(handle) = self.lifecycle.cancel_handle() else {
+            return Err("no active lifecycle to cancel".to_string());
+        };
+        handle.cancel().map_err(|e| e.to_string())
+    }
+
+    fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+        std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+    }
+
+    fn write_file_bytes(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
+        std::fs::write(path, data).map_err(|e| format!("failed to write '{}': {e}", path.display()))
     }
 
     fn write_stdout(&mut self, bytes: &[u8]) {
@@ -290,7 +598,7 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
 }
 
 /// Parses an unsigned 64-bit integer accepting `0x`/`0X`, `0b`/`0B`, `0o`/`0O`, and decimal.
-fn parse_u64_radix(s: &str) -> Option<u64> {
+pub(super) fn parse_u64_radix(s: &str) -> Option<u64> {
     if s.is_empty() {
         return None;
     }
@@ -329,7 +637,7 @@ fn parse_u8_radix(s: &str) -> Option<u8> {
 /// Resolves a `TREQ` token case-insensitively against `aliases` (preferring an exact match,
 /// then breaking ASCII-case collisions deterministically by lexicographically smallest key),
 /// falling back to [`parse_u64_radix`].
-fn parse_treq_u64(token: &str, aliases: &alias::AliasMap) -> Option<u64> {
+pub(super) fn parse_treq_u64(token: &str, aliases: &alias::AliasMap) -> Option<u64> {
     let target = token.as_bytes();
     if let Some(&val) = aliases.get(target) {
         return Some(val);
@@ -352,7 +660,7 @@ fn parse_size_0_to_8(sub: &str, token: &str) -> Result<u64, String> {
     Ok(size)
 }
 
-fn is_help_flag(token: &str) -> bool {
+pub(super) fn is_help_flag(token: &str) -> bool {
     token.eq_ignore_ascii_case("-h") || token.eq_ignore_ascii_case("--help")
 }
 
@@ -374,10 +682,32 @@ enum SubcommandKind {
     Lkm,
     Kme,
     Dkm,
+    Session,
+    Sopen,
+    Sclose,
+    Sstatus,
+    Smod,
+    Sexp,
+    Sread,
+    Swrite,
+    Salloc,
+    Sprot,
+    Sfree,
+    Sload,
+    Sunload,
+    Slist,
+    Lifecycle,
+    LcLaunch,
+    LcAttach,
+    LcLoad,
+    LcPhase,
+    LcEvents,
+    LcTeardown,
+    LcCancel,
 }
 
 impl SubcommandKind {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 38] = [
         Self::Rgpm,
         Self::Wgpm,
         Self::Cgpm,
@@ -394,6 +724,54 @@ impl SubcommandKind {
         Self::Lkm,
         Self::Kme,
         Self::Dkm,
+        Self::Session,
+        Self::Sopen,
+        Self::Sclose,
+        Self::Sstatus,
+        Self::Smod,
+        Self::Sexp,
+        Self::Sread,
+        Self::Swrite,
+        Self::Salloc,
+        Self::Sprot,
+        Self::Sfree,
+        Self::Sload,
+        Self::Sunload,
+        Self::Slist,
+        Self::Lifecycle,
+        Self::LcLaunch,
+        Self::LcAttach,
+        Self::LcLoad,
+        Self::LcPhase,
+        Self::LcEvents,
+        Self::LcTeardown,
+        Self::LcCancel,
+    ];
+
+    const SESSION_ALL: [Self; 13] = [
+        Self::Sopen,
+        Self::Sclose,
+        Self::Sstatus,
+        Self::Smod,
+        Self::Sexp,
+        Self::Sread,
+        Self::Swrite,
+        Self::Salloc,
+        Self::Sprot,
+        Self::Sfree,
+        Self::Sload,
+        Self::Sunload,
+        Self::Slist,
+    ];
+
+    const LIFECYCLE_ALL: [Self; 7] = [
+        Self::LcLaunch,
+        Self::LcAttach,
+        Self::LcLoad,
+        Self::LcPhase,
+        Self::LcEvents,
+        Self::LcTeardown,
+        Self::LcCancel,
     ];
 
     fn from_str_ignore_case(s: &str) -> Option<Self> {
@@ -429,6 +807,69 @@ impl SubcommandKind {
             Some(Self::Kme)
         } else if s.eq_ignore_ascii_case("dkm") {
             Some(Self::Dkm)
+        } else if s.eq_ignore_ascii_case("session") || s.eq_ignore_ascii_case("sess") {
+            Some(Self::Session)
+        } else if s.eq_ignore_ascii_case("sopen")
+            || s.eq_ignore_ascii_case("so")
+            || s.eq_ignore_ascii_case("attach")
+        {
+            Some(Self::Sopen)
+        } else if s.eq_ignore_ascii_case("sclose")
+            || s.eq_ignore_ascii_case("sc")
+            || s.eq_ignore_ascii_case("detach")
+        {
+            Some(Self::Sclose)
+        } else if s.eq_ignore_ascii_case("sstatus")
+            || s.eq_ignore_ascii_case("ss")
+            || s.eq_ignore_ascii_case("sinfo")
+        {
+            Some(Self::Sstatus)
+        } else if s.eq_ignore_ascii_case("smod") || s.eq_ignore_ascii_case("sm") {
+            Some(Self::Smod)
+        } else if s.eq_ignore_ascii_case("sexp") || s.eq_ignore_ascii_case("se") {
+            Some(Self::Sexp)
+        } else if s.eq_ignore_ascii_case("sread") || s.eq_ignore_ascii_case("sr") {
+            Some(Self::Sread)
+        } else if s.eq_ignore_ascii_case("swrite") || s.eq_ignore_ascii_case("sw") {
+            Some(Self::Swrite)
+        } else if s.eq_ignore_ascii_case("salloc") || s.eq_ignore_ascii_case("sa") {
+            Some(Self::Salloc)
+        } else if s.eq_ignore_ascii_case("sprot") || s.eq_ignore_ascii_case("sp") {
+            Some(Self::Sprot)
+        } else if s.eq_ignore_ascii_case("sfree") || s.eq_ignore_ascii_case("sf") {
+            Some(Self::Sfree)
+        } else if s.eq_ignore_ascii_case("sload") || s.eq_ignore_ascii_case("sl") {
+            Some(Self::Sload)
+        } else if s.eq_ignore_ascii_case("sunload") || s.eq_ignore_ascii_case("su") {
+            Some(Self::Sunload)
+        } else if s.eq_ignore_ascii_case("slist") || s.eq_ignore_ascii_case("sls") {
+            Some(Self::Slist)
+        } else if s.eq_ignore_ascii_case("lifecycle") || s.eq_ignore_ascii_case("lc") {
+            Some(Self::Lifecycle)
+        } else if s.eq_ignore_ascii_case("lclaunch") || s.eq_ignore_ascii_case("launch") {
+            Some(Self::LcLaunch)
+        } else if s.eq_ignore_ascii_case("lcattach") {
+            Some(Self::LcAttach)
+        } else if s.eq_ignore_ascii_case("lcload") {
+            Some(Self::LcLoad)
+        } else if s.eq_ignore_ascii_case("lcphase")
+            || s.eq_ignore_ascii_case("lcstatus")
+            || s.eq_ignore_ascii_case("lcsnapshot")
+            || s.eq_ignore_ascii_case("lcinfo")
+        {
+            Some(Self::LcPhase)
+        } else if s.eq_ignore_ascii_case("lcevents")
+            || s.eq_ignore_ascii_case("lcpoll")
+            || s.eq_ignore_ascii_case("lcev")
+        {
+            Some(Self::LcEvents)
+        } else if s.eq_ignore_ascii_case("lcteardown")
+            || s.eq_ignore_ascii_case("teardown")
+            || s.eq_ignore_ascii_case("lcclose")
+        {
+            Some(Self::LcTeardown)
+        } else if s.eq_ignore_ascii_case("lccancel") {
+            Some(Self::LcCancel)
         } else {
             None
         }
@@ -452,6 +893,28 @@ impl SubcommandKind {
             Self::Lkm => "lkm",
             Self::Kme => "kme",
             Self::Dkm => "dkm",
+            Self::Session => "session",
+            Self::Sopen => "sopen",
+            Self::Sclose => "sclose",
+            Self::Sstatus => "sstatus",
+            Self::Smod => "smod",
+            Self::Sexp => "sexp",
+            Self::Sread => "sread",
+            Self::Swrite => "swrite",
+            Self::Salloc => "salloc",
+            Self::Sprot => "sprot",
+            Self::Sfree => "sfree",
+            Self::Sload => "sload",
+            Self::Sunload => "sunload",
+            Self::Slist => "slist",
+            Self::Lifecycle => "lifecycle",
+            Self::LcLaunch => "lclaunch",
+            Self::LcAttach => "lcattach",
+            Self::LcLoad => "lcload",
+            Self::LcPhase => "lcphase",
+            Self::LcEvents => "lcevents",
+            Self::LcTeardown => "lcteardown",
+            Self::LcCancel => "lccancel",
         }
     }
 
@@ -487,6 +950,28 @@ impl SubcommandKind {
             Self::Lkm => "print list of loaded kernel modules",
             Self::Kme => "list the exports of a loaded kernel module (when given the name)",
             Self::Dkm => "dump kernel module to a file on disk",
+            Self::Session => "grouped target-process session commands (alias: sess)",
+            Self::Sopen => "open a target-process session by pid or process name (aliases: so, attach)",
+            Self::Sclose => "close the active target-process session idempotently (aliases: sc, detach)",
+            Self::Sstatus => "show active target-process session status (aliases: ss, sinfo)",
+            Self::Smod => "resolve or list modules in the active target session (alias: sm)",
+            Self::Sexp => "resolve a PE32+ export VA in a target session module (alias: se)",
+            Self::Sread => "read memory from the active target session as hex or to a file (alias: sr)",
+            Self::Swrite => "write memory to the active target session from hex or a file (alias: sw)",
+            Self::Salloc => "allocate a tracked remote memory region in the active session (alias: sa)",
+            Self::Sprot => "change page protection on a tracked remote region or subrange (alias: sp)",
+            Self::Sfree => "free a tracked remote memory region in the active session (alias: sf)",
+            Self::Sload => "load a DLL into the active target session via LoadLibraryW (alias: sl)",
+            Self::Sunload => "unload a session-loaded DLL via FreeLibrary (alias: su)",
+            Self::Slist => "list active session, allocations, modules, or loaded DLLs (aliases: sls, sallocs)",
+            Self::Lifecycle => "grouped target lifecycle controller commands (alias: lc)",
+            Self::LcLaunch => "launch a target process and establish a lifecycle session (alias: launch)",
+            Self::LcAttach => "attach lifecycle controller to a running target by pid or name",
+            Self::LcLoad => "validate, load a DLL into the lifecycle session, and wait for readiness",
+            Self::LcPhase => "show current lifecycle phase and status snapshot (aliases: lcstatus, lcsnapshot, lcinfo)",
+            Self::LcEvents => "drain and display pending lifecycle events (aliases: lcpoll, lcev)",
+            Self::LcTeardown => "tear down lifecycle controller and report results idempotently (aliases: teardown, lcclose)",
+            Self::LcCancel => "cancel a pending lifecycle module-readiness wait",
         }
     }
 
@@ -512,6 +997,44 @@ impl SubcommandKind {
             Self::Lkm => "lkm",
             Self::Kme => "kme <module_name>",
             Self::Dkm => "dkm <module_name> <output_directory>",
+            Self::Session => {
+                "session <open|close|status|mod|exp|read|write|alloc|protect|free|load|unload|list|allocs> [args...]"
+            }
+            Self::Sopen => "sopen <pid|process_name> | sopen --name <process_name>",
+            Self::Sclose => "sclose",
+            Self::Sstatus => "sstatus",
+            Self::Smod => "smod [module_name] [--refresh|-r]",
+            Self::Sexp => "sexp <module> <symbol> | sexp <module>!<symbol>",
+            Self::Sread => {
+                "sread <address> <size> [--out <path> | --file <path> | -o <path>] [--compact|--hex]"
+            }
+            Self::Swrite => {
+                "swrite <address> (--hex <bytes...> | -x <bytes...> | --file <path> | -f <path> | <hex_bytes...>)"
+            }
+            Self::Salloc => "salloc <size> [protect] [--base <preferred_va>] [--protect|-p <protect>]",
+            Self::Sprot => {
+                "sprot <base> <protect> [--offset <off>] [--size <len>] | sprot <base> <offset> <size> <protect>"
+            }
+            Self::Sfree => "sfree <base>",
+            Self::Sload => "sload <dll_path> [--timeout <ms>] [--hijack <tid>]",
+            Self::Sunload => "sunload <module_name_or_path> [--timeout <ms>] [--hijack <tid>]",
+            Self::Slist => "slist [sessions|allocs|regions|modules|loaded|all]",
+            Self::Lifecycle => {
+                "lifecycle <launch|attach|load|phase|status|events|teardown|cancel> [args...]"
+            }
+            Self::LcLaunch => {
+                "lclaunch <exe_path> [args...] [--timeout <ms>] [--cwd <dir>] [--stop-timeout <ms>] [--exit-code <code>] [--terminate-on-close | --detach-on-close] [--no-job] [--new-console] [-- <child_args...>]"
+            }
+            Self::LcAttach => {
+                "lcattach <pid|process_name> [--timeout <ms>] | lcattach --name <process_name> [--timeout <ms>] | lcattach --pid <pid> [--timeout <ms>]"
+            }
+            Self::LcLoad => {
+                "lcload <dll_path> [--sha256 <hex64>] [--ready-timeout <ms> | --timeout <ms>] [--load-timeout <ms>] [--ready-event <name>] [--stop-event <name>] [--hijack <tid>]"
+            }
+            Self::LcPhase => "lcphase",
+            Self::LcEvents => "lcevents",
+            Self::LcTeardown => "lcteardown",
+            Self::LcCancel => "lccancel",
         }
     }
 }
@@ -582,6 +1105,72 @@ enum ParsedCommand {
         module_name: String,
         output_directory: String,
     },
+    Sopen {
+        target: SessionOpenTarget,
+    },
+    Sclose,
+    Sstatus,
+    Smod {
+        module_name: Option<String>,
+        refresh: bool,
+    },
+    Sexp {
+        module: String,
+        symbol: String,
+    },
+    Sread {
+        addr: u64,
+        size: usize,
+        out_path: Option<String>,
+        compact: bool,
+    },
+    Swrite {
+        addr: u64,
+        source: SessionWriteSource,
+    },
+    Salloc {
+        preferred_base: u64,
+        size: usize,
+        protect: u32,
+    },
+    Sprot {
+        base: u64,
+        offset: usize,
+        len: Option<usize>,
+        protect: u32,
+    },
+    Sfree {
+        base: u64,
+    },
+    Sload {
+        path: String,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    },
+    Sunload {
+        name: String,
+        mode: InvokeMode,
+        timeout_ms: u32,
+    },
+    Slist {
+        kind: SessionListKind,
+    },
+    LcLaunch {
+        spec: LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    },
+    LcAttach {
+        target: AttachTarget,
+        attach_timeout_ms: u32,
+    },
+    LcLoad {
+        spec: ModuleLoadSpec,
+    },
+    LcPhase,
+    LcEvents,
+    LcTeardown,
+    LcCancel,
 }
 
 fn extract_positionals<'a>(sub: &str, args: &'a [String]) -> Result<Option<Vec<&'a str>>, String> {
@@ -781,21 +1370,11 @@ fn parse_akh(args: &[String], aliases: &alias::AliasMap) -> Result<ParsedCommand
     })
 }
 
-fn parse_command(command: &str, aliases: &alias::AliasMap) -> Result<ParsedCommand, String> {
-    let tokens = tokenize(command)?;
-    let Some(first) = tokens.first() else {
-        return Err("A subcommand is required".to_string());
-    };
-
-    if is_help_flag(first) {
-        return Ok(ParsedCommand::Help(None));
-    }
-
-    let Some(kind) = SubcommandKind::from_str_ignore_case(first) else {
-        return Err(format!("unknown subcommand: '{first}'"));
-    };
-
-    let args = &tokens[1..];
+fn parse_subcommand_kind(
+    kind: SubcommandKind,
+    args: &[String],
+    aliases: &alias::AliasMap,
+) -> Result<ParsedCommand, String> {
     match kind {
         SubcommandKind::Rgpm => {
             let Some(pos) = require_exact_positionals("rgpm", args, 2)? else {
@@ -952,7 +1531,254 @@ fn parse_command(command: &str, aliases: &alias::AliasMap) -> Result<ParsedComma
                 output_directory: pos[1].to_string(),
             })
         }
+        SubcommandKind::Session => {
+            let Some(action) = args.first() else {
+                return Ok(ParsedCommand::Help(Some(SubcommandKind::Session)));
+            };
+            if is_help_flag(action) {
+                return Ok(ParsedCommand::Help(Some(SubcommandKind::Session)));
+            }
+            let rest = &args[1..];
+            if action.eq_ignore_ascii_case("open") || action.eq_ignore_ascii_case("attach") {
+                parse_subcommand_kind(SubcommandKind::Sopen, rest, aliases)
+            } else if action.eq_ignore_ascii_case("close") || action.eq_ignore_ascii_case("detach")
+            {
+                parse_subcommand_kind(SubcommandKind::Sclose, rest, aliases)
+            } else if action.eq_ignore_ascii_case("status") || action.eq_ignore_ascii_case("info")
+            {
+                parse_subcommand_kind(SubcommandKind::Sstatus, rest, aliases)
+            } else if action.eq_ignore_ascii_case("mod")
+                || action.eq_ignore_ascii_case("module")
+                || action.eq_ignore_ascii_case("modules")
+            {
+                parse_subcommand_kind(SubcommandKind::Smod, rest, aliases)
+            } else if action.eq_ignore_ascii_case("exp") || action.eq_ignore_ascii_case("export") {
+                parse_subcommand_kind(SubcommandKind::Sexp, rest, aliases)
+            } else if action.eq_ignore_ascii_case("read") {
+                parse_subcommand_kind(SubcommandKind::Sread, rest, aliases)
+            } else if action.eq_ignore_ascii_case("write") {
+                parse_subcommand_kind(SubcommandKind::Swrite, rest, aliases)
+            } else if action.eq_ignore_ascii_case("alloc") {
+                parse_subcommand_kind(SubcommandKind::Salloc, rest, aliases)
+            } else if action.eq_ignore_ascii_case("prot") || action.eq_ignore_ascii_case("protect")
+            {
+                parse_subcommand_kind(SubcommandKind::Sprot, rest, aliases)
+            } else if action.eq_ignore_ascii_case("free") {
+                parse_subcommand_kind(SubcommandKind::Sfree, rest, aliases)
+            } else if action.eq_ignore_ascii_case("load") {
+                parse_subcommand_kind(SubcommandKind::Sload, rest, aliases)
+            } else if action.eq_ignore_ascii_case("unload") {
+                parse_subcommand_kind(SubcommandKind::Sunload, rest, aliases)
+            } else if action.eq_ignore_ascii_case("list") || action.eq_ignore_ascii_case("ls") {
+                parse_subcommand_kind(SubcommandKind::Slist, rest, aliases)
+            } else if action.eq_ignore_ascii_case("allocs")
+                || action.eq_ignore_ascii_case("allocations")
+                || action.eq_ignore_ascii_case("regions")
+            {
+                if require_exact_positionals("session allocs", rest, 0)?.is_none() {
+                    return Ok(ParsedCommand::Help(Some(SubcommandKind::Slist)));
+                }
+                Ok(ParsedCommand::Slist {
+                    kind: SessionListKind::Allocs,
+                })
+            } else {
+                Err(format!("session: unknown action: '{action}'"))
+            }
+        }
+        SubcommandKind::Sopen => match parse_sopen(args)? {
+            Some(target) => Ok(ParsedCommand::Sopen { target }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sclose => {
+            if require_exact_positionals("sclose", args, 0)?.is_none() {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            }
+            Ok(ParsedCommand::Sclose)
+        }
+        SubcommandKind::Sstatus => {
+            if require_exact_positionals("sstatus", args, 0)?.is_none() {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            }
+            Ok(ParsedCommand::Sstatus)
+        }
+        SubcommandKind::Smod => match parse_smod(args)? {
+            Some((module_name, refresh)) => Ok(ParsedCommand::Smod {
+                module_name,
+                refresh,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sexp => match parse_sexp(args)? {
+            Some((module, symbol)) => Ok(ParsedCommand::Sexp { module, symbol }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sread => match parse_sread(args, aliases)? {
+            Some(parsed) => Ok(ParsedCommand::Sread {
+                addr: parsed.addr,
+                size: parsed.size,
+                out_path: parsed.out_path,
+                compact: parsed.compact,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Swrite => match parse_swrite(args, aliases)? {
+            Some((addr, source)) => Ok(ParsedCommand::Swrite { addr, source }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Salloc => match parse_salloc(args, aliases)? {
+            Some((preferred_base, size, protect)) => Ok(ParsedCommand::Salloc {
+                preferred_base,
+                size,
+                protect,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sprot => match parse_sprot(args, aliases)? {
+            Some(parsed) => Ok(ParsedCommand::Sprot {
+                base: parsed.base,
+                offset: parsed.offset,
+                len: parsed.len,
+                protect: parsed.protect,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sfree => {
+            let Some(pos) = require_exact_positionals("sfree", args, 1)? else {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            };
+            let base = parse_treq_u64(pos[0], aliases)
+                .ok_or_else(|| format!("sfree: invalid base address: '{}'", pos[0]))?;
+            Ok(ParsedCommand::Sfree { base })
+        }
+        SubcommandKind::Sload => match parse_module_invoke("sload", "dll_path", args)? {
+            Some((path, mode, timeout_ms)) => Ok(ParsedCommand::Sload {
+                path,
+                mode,
+                timeout_ms,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sunload => {
+            match parse_module_invoke("sunload", "module_name_or_path", args)? {
+                Some((name, mode, timeout_ms)) => Ok(ParsedCommand::Sunload {
+                    name,
+                    mode,
+                    timeout_ms,
+                }),
+                None => Ok(ParsedCommand::Help(Some(kind))),
+            }
+        }
+        SubcommandKind::Slist => match parse_slist(args)? {
+            Some(list_kind) => Ok(ParsedCommand::Slist { kind: list_kind }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Lifecycle => {
+            let Some(action) = args.first() else {
+                return Ok(ParsedCommand::Help(Some(SubcommandKind::Lifecycle)));
+            };
+            if is_help_flag(action) {
+                return Ok(ParsedCommand::Help(Some(SubcommandKind::Lifecycle)));
+            }
+            let rest = &args[1..];
+            if action.eq_ignore_ascii_case("launch") {
+                parse_subcommand_kind(SubcommandKind::LcLaunch, rest, aliases)
+            } else if action.eq_ignore_ascii_case("attach") {
+                parse_subcommand_kind(SubcommandKind::LcAttach, rest, aliases)
+            } else if action.eq_ignore_ascii_case("load") {
+                parse_subcommand_kind(SubcommandKind::LcLoad, rest, aliases)
+            } else if action.eq_ignore_ascii_case("phase")
+                || action.eq_ignore_ascii_case("status")
+                || action.eq_ignore_ascii_case("snapshot")
+                || action.eq_ignore_ascii_case("info")
+            {
+                parse_subcommand_kind(SubcommandKind::LcPhase, rest, aliases)
+            } else if action.eq_ignore_ascii_case("events")
+                || action.eq_ignore_ascii_case("poll")
+                || action.eq_ignore_ascii_case("ev")
+            {
+                parse_subcommand_kind(SubcommandKind::LcEvents, rest, aliases)
+            } else if action.eq_ignore_ascii_case("teardown")
+                || action.eq_ignore_ascii_case("close")
+                || action.eq_ignore_ascii_case("stop")
+            {
+                parse_subcommand_kind(SubcommandKind::LcTeardown, rest, aliases)
+            } else if action.eq_ignore_ascii_case("cancel") {
+                parse_subcommand_kind(SubcommandKind::LcCancel, rest, aliases)
+            } else {
+                Err(format!("lifecycle: unknown action: '{action}'"))
+            }
+        }
+        SubcommandKind::LcLaunch => match parse_lclaunch(args)? {
+            Some(parsed) => Ok(ParsedCommand::LcLaunch {
+                spec: parsed.spec,
+                policy: parsed.policy,
+                attach_timeout_ms: parsed.attach_timeout_ms,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::LcAttach => match parse_lcattach(args)? {
+            Some(parsed) => Ok(ParsedCommand::LcAttach {
+                target: parsed.target,
+                attach_timeout_ms: parsed.attach_timeout_ms,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::LcLoad => match parse_lcload(args)? {
+            Some(parsed) => Ok(ParsedCommand::LcLoad { spec: parsed.spec }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::LcPhase => {
+            if require_exact_positionals("lcphase", args, 0)?.is_none() {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            }
+            Ok(ParsedCommand::LcPhase)
+        }
+        SubcommandKind::LcEvents => {
+            if require_exact_positionals("lcevents", args, 0)?.is_none() {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            }
+            Ok(ParsedCommand::LcEvents)
+        }
+        SubcommandKind::LcTeardown => {
+            if require_exact_positionals("lcteardown", args, 0)?.is_none() {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            }
+            Ok(ParsedCommand::LcTeardown)
+        }
+        SubcommandKind::LcCancel => {
+            if require_exact_positionals("lccancel", args, 0)?.is_none() {
+                return Ok(ParsedCommand::Help(Some(kind)));
+            }
+            Ok(ParsedCommand::LcCancel)
+        }
     }
+}
+
+fn parse_command(command: &str, aliases: &alias::AliasMap) -> Result<ParsedCommand, String> {
+    let tokens = tokenize(command)?;
+    let Some(first) = tokens.first() else {
+        return Err("A subcommand is required".to_string());
+    };
+
+    if is_help_flag(first) {
+        return Ok(ParsedCommand::Help(None));
+    }
+
+    let args = &tokens[1..];
+    if first.eq_ignore_ascii_case("sallocs") {
+        if require_exact_positionals("sallocs", args, 0)?.is_none() {
+            return Ok(ParsedCommand::Help(Some(SubcommandKind::Slist)));
+        }
+        return Ok(ParsedCommand::Slist {
+            kind: SessionListKind::Allocs,
+        });
+    }
+
+    let Some(kind) = SubcommandKind::from_str_ignore_case(first) else {
+        return Err(format!("unknown subcommand: '{first}'"));
+    };
+
+    parse_subcommand_kind(kind, args, aliases)
 }
 
 fn emit_help<B: CommandBackend + ?Sized>(backend: &mut B, sub: Option<SubcommandKind>) {
@@ -962,7 +1788,38 @@ fn emit_help<B: CommandBackend + ?Sized>(backend: &mut B, sub: Option<Subcommand
             for kind in SubcommandKind::ALL {
                 emit_log_line(
                     backend,
-                    format_args!("  {:6} {}", kind.name(), kind.description()),
+                    format_args!("  {:10} {}", kind.name(), kind.description()),
+                );
+            }
+        }
+        Some(SubcommandKind::Session) => {
+            emit_log_line(backend, format_args!("{}", SubcommandKind::Session.description()));
+            emit_log_line(
+                backend,
+                format_args!("Usage: {}", SubcommandKind::Session.usage()),
+            );
+            emit_log_line(backend, format_args!("Session subcommands:"));
+            for kind in SubcommandKind::SESSION_ALL {
+                emit_log_line(
+                    backend,
+                    format_args!("  {:10} {}", kind.name(), kind.usage()),
+                );
+            }
+        }
+        Some(SubcommandKind::Lifecycle) => {
+            emit_log_line(
+                backend,
+                format_args!("{}", SubcommandKind::Lifecycle.description()),
+            );
+            emit_log_line(
+                backend,
+                format_args!("Usage: {}", SubcommandKind::Lifecycle.usage()),
+            );
+            emit_log_line(backend, format_args!("Lifecycle subcommands:"));
+            for kind in SubcommandKind::LIFECYCLE_ALL {
+                emit_log_line(
+                    backend,
+                    format_args!("  {:10} {}", kind.name(), kind.usage()),
                 );
             }
         }
@@ -1133,18 +1990,735 @@ fn process_dkm<B: CommandBackend + ?Sized>(
     }
 }
 
+fn emit_session_status_lines<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    status: &SessionStatus,
+) {
+    emit_log_line(
+        backend,
+        format_args!(
+            "session: active pid={} cr3=0x{:016x} eprocess=0x{:016x} creation_time=0x{:016x}",
+            status.pid, status.cr3, status.eprocess, status.creation_time
+        ),
+    );
+    emit_log_line(
+        backend,
+        format_args!(
+            "main_module: '{}' base=0x{:016X} size=0x{:X} path='{}'",
+            status.main_module.name,
+            status.main_module.base,
+            status.main_module.size,
+            status.main_module.path
+        ),
+    );
+    let thread_desc = match status.suspended_tid {
+        Some(tid) => format!("tid={tid}"),
+        None => "none".to_string(),
+    };
+    emit_log_line(
+        backend,
+        format_args!(
+            "counts: modules={} regions={} loaded_modules={} thread_guard={}",
+            status.module_count, status.region_count, status.loaded_module_count, thread_desc
+        ),
+    );
+}
+
+fn process_sopen<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    target: &SessionOpenTarget,
+) -> i32 {
+    let pid = match target {
+        SessionOpenTarget::Pid(pid) => *pid,
+        SessionOpenTarget::Name(name) => match backend.resolve_process_name(name) {
+            Ok(pid) => pid,
+            Err(err) => {
+                emit_log_line(backend, format_args!("sopen: {err}"));
+                return 1;
+            }
+        },
+    };
+
+    match backend.session_open(pid) {
+        Ok(status) => {
+            emit_log_line(
+                backend,
+                format_args!(
+                    "session opened: pid={} cr3=0x{:016x} eprocess=0x{:016x} main='{}' base=0x{:016X} modules={}",
+                    status.pid,
+                    status.cr3,
+                    status.eprocess,
+                    status.main_module.name,
+                    status.main_module.base,
+                    status.module_count
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sopen: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sclose<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
+    let report = backend.session_close();
+    if report.already_closed {
+        emit_log_line(backend, format_args!("session already closed"));
+        return 0;
+    }
+
+    emit_log_line(
+        backend,
+        format_args!(
+            "session closed: process_alive={} skipped_remote_ops={} thread_restored={} unloaded_modules={} freed_regions={}",
+            report.process_alive,
+            report.skipped_remote_ops,
+            report.thread_restored,
+            report.unloaded_modules.len(),
+            report.freed_regions.len()
+        ),
+    );
+    if !report.errors.is_empty() {
+        for err in &report.errors {
+            emit_log_line(backend, format_args!("sclose: error: {err}"));
+        }
+        return 1;
+    }
+    0
+}
+
+fn process_sstatus<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
+    match backend.session_status() {
+        Some(status) => {
+            emit_session_status_lines(backend, &status);
+            0
+        }
+        None => {
+            emit_log_line(backend, format_args!("session: none (closed)"));
+            0
+        }
+    }
+}
+
+fn process_smod<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    module_name: Option<&str>,
+    refresh: bool,
+) -> i32 {
+    if refresh
+        && let Err(err) = backend.session_refresh_modules()
+    {
+        emit_log_line(backend, format_args!("smod: {err}"));
+        return 1;
+    }
+
+    if let Some(name) = module_name {
+        match backend.session_resolve_module(name) {
+            Ok(m) => {
+                emit_log_line(
+                    backend,
+                    format_args!(
+                        "'{}' base=0x{:016X} size=0x{:X} path='{}'",
+                        m.name, m.base, m.size, m.path
+                    ),
+                );
+                0
+            }
+            Err(err) => {
+                emit_log_line(backend, format_args!("smod: {err}"));
+                1
+            }
+        }
+    } else {
+        match backend.session_modules() {
+            Ok(mods) => {
+                for m in &mods {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "'{}' base=0x{:016X} size=0x{:X} path='{}'",
+                            m.name, m.base, m.size, m.path
+                        ),
+                    );
+                }
+                emit_log_line(backend, format_args!("module count: {}", mods.len()));
+                0
+            }
+            Err(err) => {
+                emit_log_line(backend, format_args!("smod: {err}"));
+                1
+            }
+        }
+    }
+}
+
+fn process_sexp<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    module: &str,
+    symbol: &str,
+) -> i32 {
+    match backend.session_resolve_export(module, symbol) {
+        Ok(va) => {
+            emit_log_line(backend, format_args!("{module}!{symbol} = 0x{va:016X}"));
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sexp: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sread<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    addr: u64,
+    size: usize,
+    out_path: Option<&str>,
+    compact: bool,
+) -> i32 {
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(size).is_err() {
+        emit_log_line(
+            backend,
+            format_args!("sread: failed to allocate local buffer ({size} bytes)"),
+        );
+        return 1;
+    }
+    buf.resize(size, 0u8);
+
+    if let Err(err) = backend.session_read_memory(addr, &mut buf) {
+        emit_log_line(backend, format_args!("sread: {err}"));
+        return 1;
+    }
+
+    if let Some(path) = out_path {
+        if let Err(err) = backend.write_file_bytes(Path::new(path), &buf) {
+            emit_log_line(backend, format_args!("sread: {err}"));
+            return 1;
+        }
+        emit_log_line(
+            backend,
+            format_args!("read {} byte(s) from 0x{addr:016x} -> '{path}'", buf.len()),
+        );
+        return 0;
+    }
+
+    if compact {
+        let hex = format_hex_compact(&buf);
+        emit_log_line(backend, format_args!("hex: {hex}"));
+    } else {
+        for line in format_hex_dump(addr, &buf) {
+            emit_log_line(backend, format_args!("{line}"));
+        }
+    }
+    0
+}
+
+fn process_swrite<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    addr: u64,
+    source: &SessionWriteSource,
+) -> i32 {
+    let owned_file_bytes;
+    let payload: &[u8] = match source {
+        SessionWriteSource::Hex(bytes) => bytes.as_slice(),
+        SessionWriteSource::File(path) => match backend.read_file_bytes(Path::new(path)) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    emit_log_line(backend, format_args!("swrite: input file '{path}' is empty"));
+                    return 1;
+                }
+                if bytes.len() > MAX_CLI_MEM_OP_SIZE {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "swrite: input file '{path}' size {} exceeds maximum of {MAX_CLI_MEM_OP_SIZE} bytes",
+                            bytes.len()
+                        ),
+                    );
+                    return 1;
+                }
+                owned_file_bytes = bytes;
+                owned_file_bytes.as_slice()
+            }
+            Err(err) => {
+                emit_log_line(backend, format_args!("swrite: {err}"));
+                return 1;
+            }
+        },
+    };
+
+    match backend.session_write_memory(addr, payload) {
+        Ok(()) => {
+            emit_log_line(
+                backend,
+                format_args!("wrote {} byte(s) to 0x{addr:016x}", payload.len()),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("swrite: {err}"));
+            1
+        }
+    }
+}
+
+fn process_salloc<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    preferred_base: u64,
+    size: usize,
+    protect: u32,
+) -> i32 {
+    match backend.session_alloc_region(preferred_base, size, protect) {
+        Ok(base) => {
+            let prot_str = format_page_protect(protect);
+            emit_log_line(
+                backend,
+                format_args!(
+                    "allocated region: base=0x{base:016x} size=0x{size:x} protect={prot_str}"
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("salloc: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sprot<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    base: u64,
+    offset: usize,
+    len: Option<usize>,
+    protect: u32,
+) -> i32 {
+    match backend.session_protect_region(base, offset, len, protect) {
+        Ok(old_protect) => {
+            let old_str = format_page_protect(old_protect);
+            let new_str = format_page_protect(protect);
+            emit_log_line(
+                backend,
+                format_args!(
+                    "protected region: base=0x{base:016x} old={old_str} new={new_str}"
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sprot: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sfree<B: CommandBackend + ?Sized>(backend: &mut B, base: u64) -> i32 {
+    match backend.session_free_region(base) {
+        Ok(()) => {
+            emit_log_line(backend, format_args!("freed region: base=0x{base:016x}"));
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sfree: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sload<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    path: &str,
+    mode: InvokeMode,
+    timeout_ms: u32,
+) -> i32 {
+    match backend.session_load_module(path, mode, timeout_ms) {
+        Ok(rec) => {
+            emit_log_line(
+                backend,
+                format_args!(
+                    "loaded module: '{}' handle=0x{:016x} path='{}'",
+                    rec.name, rec.handle, rec.path
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sload: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sunload<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    name: &str,
+    mode: InvokeMode,
+    timeout_ms: u32,
+) -> i32 {
+    match backend.session_unload_module(name, mode, timeout_ms) {
+        Ok(rec) => {
+            emit_log_line(
+                backend,
+                format_args!(
+                    "unloaded module: '{}' handle=0x{:016x}",
+                    rec.name, rec.handle
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sunload: {err}"));
+            1
+        }
+    }
+}
+
+fn emit_allocs_list<B: CommandBackend + ?Sized>(backend: &mut B, regions: &[RegionSnapshot]) {
+    if regions.is_empty() {
+        emit_log_line(backend, format_args!("allocations: none"));
+        return;
+    }
+    emit_log_line(backend, format_args!("allocations ({}):", regions.len()));
+    for (idx, r) in regions.iter().enumerate() {
+        let prot_str = format_page_protect(r.protect);
+        emit_log_line(
+            backend,
+            format_args!(
+                "  [{idx}] base=0x{:016x} size=0x{:x} protect={prot_str}",
+                r.base, r.size
+            ),
+        );
+    }
+}
+
+fn emit_loaded_list<B: CommandBackend + ?Sized>(backend: &mut B, loaded: &[LoadedModuleRecord]) {
+    if loaded.is_empty() {
+        emit_log_line(backend, format_args!("loaded modules: none"));
+        return;
+    }
+    emit_log_line(backend, format_args!("loaded modules ({}):", loaded.len()));
+    for (idx, m) in loaded.iter().enumerate() {
+        emit_log_line(
+            backend,
+            format_args!(
+                "  [{idx}] '{}' handle=0x{:016x} path='{}'",
+                m.name, m.handle, m.path
+            ),
+        );
+    }
+}
+
+fn process_slist<B: CommandBackend + ?Sized>(backend: &mut B, kind: SessionListKind) -> i32 {
+    match kind {
+        SessionListKind::Sessions => {
+            match backend.session_status() {
+                Some(status) => {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "sessions (1): pid={} cr3=0x{:016x} main='{}' regions={} loaded={}",
+                            status.pid,
+                            status.cr3,
+                            status.main_module.name,
+                            status.region_count,
+                            status.loaded_module_count
+                        ),
+                    );
+                }
+                None => emit_log_line(backend, format_args!("sessions: none")),
+            }
+            0
+        }
+        SessionListKind::Allocs => match backend.session_regions() {
+            Ok(regions) => {
+                emit_allocs_list(backend, &regions);
+                0
+            }
+            Err(err) => {
+                emit_log_line(backend, format_args!("slist: {err}"));
+                1
+            }
+        },
+        SessionListKind::Modules => process_smod(backend, None, false),
+        SessionListKind::Loaded => match backend.session_loaded_modules() {
+            Ok(loaded) => {
+                emit_loaded_list(backend, &loaded);
+                0
+            }
+            Err(err) => {
+                emit_log_line(backend, format_args!("slist: {err}"));
+                1
+            }
+        },
+        SessionListKind::All => {
+            let Some(status) = backend.session_status() else {
+                emit_log_line(backend, format_args!("sessions: none"));
+                return 0;
+            };
+            emit_session_status_lines(backend, &status);
+            match backend.session_regions() {
+                Ok(regions) => emit_allocs_list(backend, &regions),
+                Err(err) => {
+                    emit_log_line(backend, format_args!("slist: {err}"));
+                    return 1;
+                }
+            }
+            match backend.session_loaded_modules() {
+                Ok(loaded) => emit_loaded_list(backend, &loaded),
+                Err(err) => {
+                    emit_log_line(backend, format_args!("slist: {err}"));
+                    return 1;
+                }
+            }
+            0
+        }
+    }
+}
+
+fn process_lclaunch<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    spec: &LaunchSpec,
+    policy: LifecyclePolicy,
+    attach_timeout_ms: u32,
+) -> i32 {
+    match backend.lifecycle_launch(spec, policy, attach_timeout_ms) {
+        Ok(snap) => {
+            let phase = format_lifecycle_phase(snap.phase);
+            let pid = snap.pid.unwrap_or(0);
+            let tid = snap.primary_tid.unwrap_or(0);
+            let (cr3, main_name) = snap
+                .session
+                .as_ref()
+                .map_or((0u64, "<none>"), |s| (s.cr3, s.main_module.name.as_str()));
+            emit_log_line(
+                backend,
+                format_args!(
+                    "lifecycle launched: phase={phase} pid={pid} primary_tid={tid} cr3=0x{cr3:016x} main='{main_name}' terminate_on_close={} job={}",
+                    policy.terminate_on_close, spec.kill_on_close_job
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("lclaunch: {err}"));
+            1
+        }
+    }
+}
+
+fn process_lcattach<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    target: &AttachTarget,
+    attach_timeout_ms: u32,
+) -> i32 {
+    match backend.lifecycle_attach(target, attach_timeout_ms) {
+        Ok(snap) => {
+            let phase = format_lifecycle_phase(snap.phase);
+            let pid = snap.pid.unwrap_or(0);
+            let (cr3, main_name) = snap
+                .session
+                .as_ref()
+                .map_or((0u64, "<none>"), |s| (s.cr3, s.main_module.name.as_str()));
+            emit_log_line(
+                backend,
+                format_args!(
+                    "lifecycle attached: phase={phase} pid={pid} cr3=0x{cr3:016x} main='{main_name}'"
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("lcattach: {err}"));
+            1
+        }
+    }
+}
+
+fn process_lcload<B: CommandBackend + ?Sized>(backend: &mut B, spec: &ModuleLoadSpec) -> i32 {
+    match backend.lifecycle_load(spec) {
+        Ok(ready) => {
+            let sha_hex = format_sha256_hex(&ready.sha256);
+            emit_log_line(
+                backend,
+                format_args!(
+                    "lifecycle module ready: '{}' handle=0x{:016x} ready_event='{}' stop_event='{}' sha256={sha_hex}",
+                    ready.record.name, ready.record.handle, ready.ready_event_name, ready.stop_event_name
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("lcload: {err}"));
+            1
+        }
+    }
+}
+
+fn process_lcphase<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
+    let snap = backend.lifecycle_snapshot();
+    let phase = format_lifecycle_phase(snap.phase);
+    let pid_desc = snap
+        .pid
+        .map_or_else(|| "none".to_string(), |p| p.to_string());
+    let tid_desc = snap
+        .primary_tid
+        .map_or_else(|| "none".to_string(), |t| t.to_string());
+    let ct_desc = snap
+        .creation_time
+        .map_or_else(|| "none".to_string(), |c| format!("0x{c:016x}"));
+    let exit_desc = snap
+        .exit_code
+        .map_or_else(|| "none".to_string(), |c| format!("0x{c:x}"));
+    emit_log_line(
+        backend,
+        format_args!(
+            "lifecycle: phase={phase} launched={} pid={pid_desc} primary_tid={tid_desc} creation_time={ct_desc} tainted={} exit_code={exit_desc}",
+            snap.launched_by_controller, snap.tainted
+        ),
+    );
+    if let Some(ref reason) = snap.taint_reason {
+        emit_log_line(backend, format_args!("taint_reason: {reason}"));
+    }
+    if let Some(ref status) = snap.session {
+        emit_session_status_lines(backend, status);
+    } else {
+        emit_log_line(backend, format_args!("session: none"));
+    }
+    if snap.ready_events.is_empty() {
+        emit_log_line(backend, format_args!("ready_events: none"));
+    } else {
+        emit_log_line(
+            backend,
+            format_args!(
+                "ready_events ({}): {}",
+                snap.ready_events.len(),
+                snap.ready_events.join(", ")
+            ),
+        );
+    }
+    if snap.stop_events.is_empty() {
+        emit_log_line(backend, format_args!("stop_events: none"));
+    } else {
+        emit_log_line(
+            backend,
+            format_args!(
+                "stop_events ({}): {}",
+                snap.stop_events.len(),
+                snap.stop_events.join(", ")
+            ),
+        );
+    }
+    0
+}
+
+fn process_lcevents<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
+    let events = backend.lifecycle_poll_events();
+    if events.is_empty() {
+        emit_log_line(backend, format_args!("lifecycle events: none"));
+        return 0;
+    }
+    emit_log_line(backend, format_args!("lifecycle events ({}):", events.len()));
+    for (idx, event) in events.iter().enumerate() {
+        let formatted = format_lifecycle_event(event);
+        emit_log_line(backend, format_args!("  [{idx}] {formatted}"));
+    }
+    0
+}
+
+fn process_lcteardown<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
+    let report = backend.lifecycle_teardown();
+    if report.already_closed {
+        emit_log_line(backend, format_args!("lifecycle already closed"));
+        return 0;
+    }
+
+    let wait_desc = report
+        .stop_wait_outcome
+        .map_or_else(|| "none".to_string(), format_wait_outcome);
+    emit_log_line(
+        backend,
+        format_args!(
+            "lifecycle teardown: monitor_joined={} target_alive={} stop_signaled={} stop_wait={wait_desc} terminated_target={} job_closed={}",
+            report.monitor_joined,
+            report.target_alive,
+            report.stop_signaled,
+            report.terminated_target,
+            report.job_closed
+        ),
+    );
+    if let Some(ref sess) = report.session_report {
+        emit_log_line(
+            backend,
+            format_args!(
+                "session closed: process_alive={} skipped_remote_ops={} tainted={} skipped_tainted={} thread_restored={} unloaded_modules={} freed_regions={}",
+                sess.process_alive,
+                sess.skipped_remote_ops,
+                sess.tainted,
+                sess.skipped_tainted,
+                sess.thread_restored,
+                sess.unloaded_modules.len(),
+                sess.freed_regions.len()
+            ),
+        );
+    }
+
+    let mut had_error = false;
+    for err in &report.errors {
+        emit_log_line(backend, format_args!("lcteardown: error: {err}"));
+        had_error = true;
+    }
+    if let Some(ref sess) = report.session_report {
+        for err in &sess.errors {
+            emit_log_line(backend, format_args!("lcteardown: session error: {err}"));
+            had_error = true;
+        }
+    }
+    if had_error { 1 } else { 0 }
+}
+
+fn process_lccancel<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
+    match backend.lifecycle_cancel() {
+        Ok(()) => {
+            emit_log_line(backend, format_args!("lifecycle wait cancel signaled"));
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("lccancel: {err}"));
+            1
+        }
+    }
+}
+
 /// Dispatches a single debugger command line through an injectable [`CommandBackend`].
 ///
 /// Mirrors `cmd.cpp::process`: empty strings return `0` without refreshing kernel modules;
 /// legacy handlers report operation results through stdout and return `0` once dispatch
-/// completes, returning nonzero on parse errors or failed `akh` hook-subsystem initialization.
+/// completes, returning nonzero on parse errors, failed `akh` hook-subsystem initialization,
+/// or any session or lifecycle subcommand error.
 pub fn process_with<B: CommandBackend + ?Sized>(backend: &mut B, command: &str) -> i32 {
     if command.is_empty() {
         return 0;
     }
 
     backend.parse_modules();
-    let aliases = compile_aliases(backend.kernel_state());
+    let mut aliases = compile_aliases(backend.kernel_state());
+    if let Some(status) = backend.session_status() {
+        aliases.entry(b"session_cr3".to_vec()).or_insert(status.cr3);
+        aliases
+            .entry(b"session_eprocess".to_vec())
+            .or_insert(status.eprocess);
+        aliases
+            .entry(b"session_base".to_vec())
+            .or_insert(status.main_module.base);
+        if let Ok(mods) = backend.session_modules() {
+            for m in mods {
+                aliases.entry(m.name.into_bytes()).or_insert(m.base);
+            }
+        }
+    }
 
     let parsed = match parse_command(command, &aliases) {
         Ok(cmd) => cmd,
@@ -1299,6 +2873,58 @@ pub fn process_with<B: CommandBackend + ?Sized>(backend: &mut B, command: &str) 
             process_dkm(backend, &module_name, &output_directory);
             0
         }
+        ParsedCommand::Sopen { target } => process_sopen(backend, &target),
+        ParsedCommand::Sclose => process_sclose(backend),
+        ParsedCommand::Sstatus => process_sstatus(backend),
+        ParsedCommand::Smod {
+            module_name,
+            refresh,
+        } => process_smod(backend, module_name.as_deref(), refresh),
+        ParsedCommand::Sexp { module, symbol } => process_sexp(backend, &module, &symbol),
+        ParsedCommand::Sread {
+            addr,
+            size,
+            out_path,
+            compact,
+        } => process_sread(backend, addr, size, out_path.as_deref(), compact),
+        ParsedCommand::Swrite { addr, source } => process_swrite(backend, addr, &source),
+        ParsedCommand::Salloc {
+            preferred_base,
+            size,
+            protect,
+        } => process_salloc(backend, preferred_base, size, protect),
+        ParsedCommand::Sprot {
+            base,
+            offset,
+            len,
+            protect,
+        } => process_sprot(backend, base, offset, len, protect),
+        ParsedCommand::Sfree { base } => process_sfree(backend, base),
+        ParsedCommand::Sload {
+            path,
+            mode,
+            timeout_ms,
+        } => process_sload(backend, &path, mode, timeout_ms),
+        ParsedCommand::Sunload {
+            name,
+            mode,
+            timeout_ms,
+        } => process_sunload(backend, &name, mode, timeout_ms),
+        ParsedCommand::Slist { kind } => process_slist(backend, kind),
+        ParsedCommand::LcLaunch {
+            spec,
+            policy,
+            attach_timeout_ms,
+        } => process_lclaunch(backend, &spec, policy, attach_timeout_ms),
+        ParsedCommand::LcAttach {
+            target,
+            attach_timeout_ms,
+        } => process_lcattach(backend, &target, attach_timeout_ms),
+        ParsedCommand::LcLoad { spec } => process_lcload(backend, &spec),
+        ParsedCommand::LcPhase => process_lcphase(backend),
+        ParsedCommand::LcEvents => process_lcevents(backend),
+        ParsedCommand::LcTeardown => process_lcteardown(backend),
+        ParsedCommand::LcCancel => process_lccancel(backend),
     }
 }
 
@@ -1448,16 +3074,18 @@ pub fn run_bridge_with<R: Read + ?Sized, B: CommandBackend + ?Sized>(
 ///
 /// # Safety
 /// Caller must ensure the compatible `hyperv-attachment` hypervisor is active and that
-/// `hooks`, `arena`, and `kernel` satisfy all hypercall, kernel-memory, aliasing, and
-/// lifetime contracts for `command`.
+/// `hooks`, `arena`, `sessions`, `lifecycle`, and `kernel` satisfy all hypercall,
+/// kernel-memory, aliasing, and lifetime contracts for `command`.
 pub unsafe fn process(
     hooks: &mut HookManager,
     arena: &mut HookArena,
+    sessions: &mut SessionManager,
+    lifecycle: &mut LifecycleController,
     kernel: &mut KernelState,
     command: &str,
 ) -> i32 {
     // SAFETY: Forwarded from caller contract.
-    let mut backend = unsafe { NativeBackend::new(hooks, arena, kernel) };
+    let mut backend = unsafe { NativeBackend::new(hooks, arena, sessions, lifecycle, kernel) };
     process_with(&mut backend, command)
 }
 
@@ -1465,15 +3093,17 @@ pub unsafe fn process(
 ///
 /// # Safety
 /// Caller must ensure the compatible `hyperv-attachment` hypervisor is active and that
-/// `hooks`, `arena`, and `kernel` satisfy all hypercall, kernel-memory, aliasing, and
-/// lifetime contracts for any command entered interactively.
+/// `hooks`, `arena`, `sessions`, `lifecycle`, and `kernel` satisfy all hypercall,
+/// kernel-memory, aliasing, and lifetime contracts for any command entered interactively.
 pub unsafe fn run(
     hooks: &mut HookManager,
     arena: &mut HookArena,
+    sessions: &mut SessionManager,
+    lifecycle: &mut LifecycleController,
     kernel: &mut KernelState,
 ) {
     // SAFETY: Forwarded from caller contract.
-    let mut backend = unsafe { NativeBackend::new(hooks, arena, kernel) };
+    let mut backend = unsafe { NativeBackend::new(hooks, arena, sessions, lifecycle, kernel) };
     let stdin = io::stdin();
     let mut input = stdin.lock();
     run_with(&mut input, &mut backend);
@@ -1483,15 +3113,17 @@ pub unsafe fn run(
 ///
 /// # Safety
 /// Caller must ensure the compatible `hyperv-attachment` hypervisor is active and that
-/// `hooks`, `arena`, and `kernel` satisfy all hypercall, kernel-memory, aliasing, and
-/// lifetime contracts for any framed command received on `stdin`.
+/// `hooks`, `arena`, `sessions`, `lifecycle`, and `kernel` satisfy all hypercall,
+/// kernel-memory, aliasing, and lifetime contracts for any framed command received on `stdin`.
 pub unsafe fn run_bridge(
     hooks: &mut HookManager,
     arena: &mut HookArena,
+    sessions: &mut SessionManager,
+    lifecycle: &mut LifecycleController,
     kernel: &mut KernelState,
 ) -> i32 {
     // SAFETY: Forwarded from caller contract.
-    let mut backend = unsafe { NativeBackend::new(hooks, arena, kernel) };
+    let mut backend = unsafe { NativeBackend::new(hooks, arena, sessions, lifecycle, kernel) };
     let stdin = io::stdin();
     let mut input = stdin.lock();
     run_bridge_with(&mut input, &mut backend)
@@ -1499,14 +3131,24 @@ pub unsafe fn run_bridge(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::io::{self, Cursor, ErrorKind, Read};
     use std::path::{Path, PathBuf};
 
     use shared::guest_regs::GuestRegs;
     use shared::log::{LogEntry, RING_CAPACITY};
 
+    use crate::nt::launch::LaunchSpec;
+    use crate::nt::process::ProcessModule;
+    use crate::nt::sync::WaitOutcome;
     use crate::sys::kernel::{KernelModule, KernelState};
+    use crate::sys::lifecycle::{
+        AttachTarget, LifecycleEvent, LifecyclePhase, LifecyclePolicy, LifecycleSnapshot,
+        LifecycleTeardownReport, LoadedModuleReady, ModuleLoadSpec,
+    };
+    use crate::sys::session::{
+        InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionState, SessionStatus, TeardownReport,
+    };
 
     use super::{
         CommandBackend, parse_u8_radix, parse_u64_radix, process_with, run_bridge_with, run_with,
@@ -1560,6 +3202,56 @@ mod tests {
             path: PathBuf,
             mod_va: u64,
         },
+        ResolveProcessName(String),
+        SessionOpen(u32),
+        SessionClose,
+        SessionRefreshModules,
+        SessionWrite {
+            addr: u64,
+            data: Vec<u8>,
+        },
+        SessionAlloc {
+            preferred_base: u64,
+            size: usize,
+            protect: u32,
+        },
+        SessionProtect {
+            base: u64,
+            offset: usize,
+            len: Option<usize>,
+            new_protect: u32,
+        },
+        SessionFree(u64),
+        SessionLoadModule {
+            path: String,
+            mode: InvokeMode,
+            timeout_ms: u32,
+        },
+        SessionUnloadModule {
+            name: String,
+            mode: InvokeMode,
+            timeout_ms: u32,
+        },
+        LifecycleLaunch {
+            spec: LaunchSpec,
+            policy: LifecyclePolicy,
+            attach_timeout_ms: u32,
+        },
+        LifecycleAttach {
+            target: AttachTarget,
+            attach_timeout_ms: u32,
+        },
+        LifecycleLoad {
+            spec: ModuleLoadSpec,
+        },
+        LifecyclePollEvents,
+        LifecycleTeardown,
+        LifecycleCancel,
+        ReadFile(PathBuf),
+        WriteFile {
+            path: PathBuf,
+            len: usize,
+        },
         FlushStdout,
         FlushAll,
     }
@@ -1586,6 +3278,46 @@ mod tests {
         mock_script_bytes: Vec<u8>,
         mock_script_file_bytes: Vec<u8>,
         panic_on_hide_page: Option<&'static str>,
+        // Mock session state for pure CLI unit tests:
+        process_names: HashMap<String, Result<u32, String>>,
+        session_active: Option<SessionStatus>,
+        session_open_err: Option<String>,
+        session_close_errors: Vec<String>,
+        session_modules: Vec<ProcessModule>,
+        session_exports: HashMap<(String, String), u64>,
+        session_mem: BTreeMap<u64, u8>,
+        session_read_err: Option<String>,
+        session_write_err: Option<String>,
+        session_regions: Vec<RegionSnapshot>,
+        next_alloc_base: u64,
+        session_alloc_err: Option<String>,
+        session_loaded: Vec<LoadedModuleRecord>,
+        next_loaded_handle: u64,
+        session_load_err: Option<String>,
+        session_unload_err: Option<String>,
+        // Mock lifecycle state for pure CLI unit tests:
+        lifecycle_phase: LifecyclePhase,
+        lifecycle_launched: bool,
+        lifecycle_policy: LifecyclePolicy,
+        lifecycle_job: bool,
+        lifecycle_pid: Option<u32>,
+        lifecycle_primary_tid: Option<u32>,
+        lifecycle_creation_time: Option<u64>,
+        lifecycle_session: Option<SessionStatus>,
+        lifecycle_tainted: bool,
+        lifecycle_taint_reason: Option<String>,
+        lifecycle_exit_code: Option<u32>,
+        lifecycle_ready_events: Vec<String>,
+        lifecycle_stop_events: Vec<String>,
+        lifecycle_events: Vec<LifecycleEvent>,
+        lifecycle_launch_err: Option<String>,
+        lifecycle_attach_err: Option<String>,
+        lifecycle_load_err: Option<String>,
+        lifecycle_cancel_err: Option<String>,
+        lifecycle_teardown_errors: Vec<String>,
+        lifecycle_teardown_session_errors: Vec<String>,
+        lifecycle_canceled: bool,
+        mock_fs: Option<HashMap<PathBuf, Vec<u8>>>,
         stdout: Vec<u8>,
         events: Vec<Event>,
     }
@@ -1638,6 +3370,44 @@ mod tests {
                 mock_script_bytes: Vec::new(),
                 mock_script_file_bytes: Vec::new(),
                 panic_on_hide_page: None,
+                process_names: HashMap::new(),
+                session_active: None,
+                session_open_err: None,
+                session_close_errors: Vec::new(),
+                session_modules: Vec::new(),
+                session_exports: HashMap::new(),
+                session_mem: BTreeMap::new(),
+                session_read_err: None,
+                session_write_err: None,
+                session_regions: Vec::new(),
+                next_alloc_base: 0x0000_0200_0000_0000,
+                session_alloc_err: None,
+                session_loaded: Vec::new(),
+                next_loaded_handle: 0x0000_7FF9_1000_0000,
+                session_load_err: None,
+                session_unload_err: None,
+                lifecycle_phase: LifecyclePhase::Idle,
+                lifecycle_launched: false,
+                lifecycle_policy: LifecyclePolicy::detach_on_close(),
+                lifecycle_job: false,
+                lifecycle_pid: None,
+                lifecycle_primary_tid: None,
+                lifecycle_creation_time: None,
+                lifecycle_session: None,
+                lifecycle_tainted: false,
+                lifecycle_taint_reason: None,
+                lifecycle_exit_code: None,
+                lifecycle_ready_events: Vec::new(),
+                lifecycle_stop_events: Vec::new(),
+                lifecycle_events: Vec::new(),
+                lifecycle_launch_err: None,
+                lifecycle_attach_err: None,
+                lifecycle_load_err: None,
+                lifecycle_cancel_err: None,
+                lifecycle_teardown_errors: Vec::new(),
+                lifecycle_teardown_session_errors: Vec::new(),
+                lifecycle_canceled: false,
+                mock_fs: None,
                 stdout: Vec::new(),
                 events: Vec::new(),
             }
@@ -1846,6 +3616,674 @@ mod tests {
                 path: path.to_path_buf(),
             });
             self.mock_script_file_bytes.clone()
+        }
+
+        fn resolve_process_name(&mut self, name: &str) -> Result<u32, String> {
+            self.events.push(Event::ResolveProcessName(name.to_string()));
+            if let Some(res) = self.process_names.get(&name.to_ascii_lowercase()) {
+                return res.clone();
+            }
+            Err(format!("no running process found matching '{name}'"))
+        }
+
+        fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String> {
+            self.events.push(Event::SessionOpen(pid));
+            if let Some(err) = self.session_open_err.clone() {
+                return Err(err);
+            }
+            if pid == 0 {
+                return Err("process error: invalid target process id: 0".to_string());
+            }
+            if let Some(active) = self.session_active.as_ref() {
+                return Err(format!(
+                    "target session already active for pid={}",
+                    active.pid
+                ));
+            }
+            if self.session_modules.is_empty() {
+                self.session_modules = vec![
+                    ProcessModule {
+                        base: 0x0000_7FF6_1000_0000,
+                        size: 0x3000,
+                        name: "target.exe".to_string(),
+                        path: r"C:\Apps\target.exe".to_string(),
+                    },
+                    ProcessModule {
+                        base: 0x0000_7FF8_2000_0000,
+                        size: 0x3000,
+                        name: "kernel32.dll".to_string(),
+                        path: r"C:\Windows\System32\kernel32.dll".to_string(),
+                    },
+                ];
+            }
+            let status = SessionStatus {
+                pid,
+                creation_time: 0x01DB_0000_0000_0001,
+                cr3: 0x0000_0001_4242_0000,
+                eprocess: 0xFFFF_B400_1234_0000,
+                main_module: self.session_modules[0].clone(),
+                module_count: self.session_modules.len(),
+                region_count: self.session_regions.len(),
+                loaded_module_count: self.session_loaded.len(),
+                suspended_tid: None,
+                state: SessionState::Active,
+            };
+            self.session_active = Some(status.clone());
+            Ok(status)
+        }
+
+        fn session_close(&mut self) -> TeardownReport {
+            self.events.push(Event::SessionClose);
+            let Some(_) = self.session_active.take() else {
+                return TeardownReport {
+                    already_closed: true,
+                    ..TeardownReport::default()
+                };
+            };
+            let unloaded_modules: Vec<LoadedModuleRecord> =
+                self.session_loaded.drain(..).rev().collect();
+            let freed_regions: Vec<u64> = self
+                .session_regions
+                .drain(..)
+                .rev()
+                .map(|r| r.base)
+                .collect();
+            let errors = core::mem::take(&mut self.session_close_errors);
+            TeardownReport {
+                already_closed: false,
+                process_alive: true,
+                skipped_remote_ops: false,
+                tainted: false,
+                skipped_tainted: false,
+                thread_restored: false,
+                unloaded_modules,
+                freed_regions,
+                errors,
+            }
+        }
+
+        fn session_status(&self) -> Option<SessionStatus> {
+            self.session_active.as_ref().map(|s| {
+                let mut copy = s.clone();
+                copy.module_count = self.session_modules.len();
+                copy.region_count = self.session_regions.len();
+                copy.loaded_module_count = self.session_loaded.len();
+                copy
+            })
+        }
+
+        fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            Ok(self.session_modules.clone())
+        }
+
+        fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+            self.events.push(Event::SessionRefreshModules);
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            Ok(self.session_modules.clone())
+        }
+
+        fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            self.session_modules
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(name))
+                .cloned()
+                .ok_or_else(|| format!("module not found in snapshot: {name}"))
+        }
+
+        fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            let key = (module.to_ascii_lowercase(), symbol.to_string());
+            self.session_exports
+                .get(&key)
+                .copied()
+                .ok_or_else(|| format!("export {symbol} not found in module {module}"))
+        }
+
+        fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_read_err.clone() {
+                return Err(err);
+            }
+            for (i, slot) in out.iter_mut().enumerate() {
+                let Some(byte_addr) = addr.checked_add(i as u64) else {
+                    return Err(format!("target address span overflow: addr=0x{addr:016x}"));
+                };
+                *slot = self.session_mem.get(&byte_addr).copied().unwrap_or(0);
+            }
+            Ok(())
+        }
+
+        fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+            self.events.push(Event::SessionWrite {
+                addr,
+                data: data.to_vec(),
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_write_err.clone() {
+                return Err(err);
+            }
+            for (i, &b) in data.iter().enumerate() {
+                let Some(byte_addr) = addr.checked_add(i as u64) else {
+                    return Err(format!("target address span overflow: addr=0x{addr:016x}"));
+                };
+                self.session_mem.insert(byte_addr, b);
+            }
+            Ok(())
+        }
+
+        fn session_alloc_region(
+            &mut self,
+            preferred_base: u64,
+            size: usize,
+            protect: u32,
+        ) -> Result<u64, String> {
+            self.events.push(Event::SessionAlloc {
+                preferred_base,
+                size,
+                protect,
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_alloc_err.clone() {
+                return Err(err);
+            }
+            let base = if preferred_base != 0 {
+                preferred_base
+            } else {
+                let b = self.next_alloc_base;
+                self.next_alloc_base += ((size as u64).max(0x1000)).next_multiple_of(0x10000);
+                b
+            };
+            self.session_regions.push(RegionSnapshot {
+                base,
+                size,
+                protect,
+            });
+            Ok(base)
+        }
+
+        fn session_protect_region(
+            &mut self,
+            base: u64,
+            offset: usize,
+            len: Option<usize>,
+            new_protect: u32,
+        ) -> Result<u32, String> {
+            self.events.push(Event::SessionProtect {
+                base,
+                offset,
+                len,
+                new_protect,
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            let Some(region) = self.session_regions.iter_mut().find(|r| r.base == base) else {
+                return Err(format!(
+                    "remote region 0x{base:016x} is not recorded in this session"
+                ));
+            };
+            let eff_len = len.unwrap_or_else(|| region.size.saturating_sub(offset));
+            if eff_len == 0 || offset.checked_add(eff_len).is_none_or(|end| end > region.size) {
+                return Err(format!(
+                    "remote subrange [0x{offset:x}..+0x{eff_len:x}) exceeds region size 0x{:x}",
+                    region.size
+                ));
+            }
+            let old = region.protect;
+            if offset == 0 && eff_len == region.size {
+                region.protect = new_protect;
+            }
+            Ok(old)
+        }
+
+        fn session_free_region(&mut self, base: u64) -> Result<(), String> {
+            self.events.push(Event::SessionFree(base));
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            let Some(pos) = self.session_regions.iter().position(|r| r.base == base) else {
+                return Err(format!(
+                    "remote region 0x{base:016x} is not recorded in this session"
+                ));
+            };
+            self.session_regions.remove(pos);
+            Ok(())
+        }
+
+        fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            Ok(self.session_regions.clone())
+        }
+
+        fn session_load_module(
+            &mut self,
+            path: &str,
+            mode: InvokeMode,
+            timeout_ms: u32,
+        ) -> Result<LoadedModuleRecord, String> {
+            self.events.push(Event::SessionLoadModule {
+                path: path.to_string(),
+                mode,
+                timeout_ms,
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_load_err.clone() {
+                return Err(err);
+            }
+            let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+            let handle = self.next_loaded_handle;
+            self.next_loaded_handle += 0x10000;
+            let rec = LoadedModuleRecord {
+                path: path.to_string(),
+                name,
+                handle,
+            };
+            self.session_loaded.push(rec.clone());
+            Ok(rec)
+        }
+
+        fn session_unload_module(
+            &mut self,
+            name: &str,
+            mode: InvokeMode,
+            timeout_ms: u32,
+        ) -> Result<LoadedModuleRecord, String> {
+            self.events.push(Event::SessionUnloadModule {
+                name: name.to_string(),
+                mode,
+                timeout_ms,
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_unload_err.clone() {
+                return Err(err);
+            }
+            let Some(pos) = self.session_loaded.iter().rposition(|m| {
+                m.name.eq_ignore_ascii_case(name) || m.path.eq_ignore_ascii_case(name)
+            }) else {
+                return Err(format!(
+                    "module {name} is not recorded as loaded by this session"
+                ));
+            };
+            Ok(self.session_loaded.remove(pos))
+        }
+
+        fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            Ok(self.session_loaded.clone())
+        }
+
+        fn lifecycle_launch(
+            &mut self,
+            spec: &LaunchSpec,
+            policy: LifecyclePolicy,
+            attach_timeout_ms: u32,
+        ) -> Result<LifecycleSnapshot, String> {
+            self.events.push(Event::LifecycleLaunch {
+                spec: spec.clone(),
+                policy,
+                attach_timeout_ms,
+            });
+            if self.lifecycle_phase == LifecyclePhase::Closed {
+                self.lifecycle_phase = LifecyclePhase::Idle;
+                self.lifecycle_pid = None;
+                self.lifecycle_primary_tid = None;
+                self.lifecycle_creation_time = None;
+                self.lifecycle_session = None;
+                self.lifecycle_tainted = false;
+                self.lifecycle_taint_reason = None;
+                self.lifecycle_exit_code = None;
+                self.lifecycle_ready_events.clear();
+                self.lifecycle_stop_events.clear();
+                self.lifecycle_events.clear();
+                self.lifecycle_canceled = false;
+            }
+            if self.lifecycle_phase != LifecyclePhase::Idle {
+                return Err(format!(
+                    "invalid lifecycle phase: expected Idle, got {:?}",
+                    self.lifecycle_phase
+                ));
+            }
+            if let Some(err) = self.lifecycle_launch_err.clone() {
+                self.lifecycle_phase = LifecyclePhase::Faulted;
+                self.lifecycle_events.push(LifecycleEvent::Faulted {
+                    reason: err.clone(),
+                });
+                return Err(err);
+            }
+            let pid = 6060;
+            let tid = 6061;
+            let ct = 0x01DB_6060_1234_5678;
+            let main_name = spec
+                .executable
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&spec.executable)
+                .to_string();
+            let sess = SessionStatus {
+                pid,
+                creation_time: ct,
+                cr3: 0x0000_0001_6060_0000,
+                eprocess: 0xFFFF_B400_6060_0000,
+                main_module: ProcessModule {
+                    base: 0x0000_7FF6_1000_0000,
+                    size: 0x3000,
+                    name: main_name.clone(),
+                    path: spec.executable.clone(),
+                },
+                module_count: 2,
+                region_count: 0,
+                loaded_module_count: 0,
+                suspended_tid: None,
+                state: SessionState::Active,
+            };
+            self.lifecycle_phase = LifecyclePhase::SessionReady;
+            self.lifecycle_launched = true;
+            self.lifecycle_policy = policy;
+            self.lifecycle_job = spec.kill_on_close_job;
+            self.lifecycle_pid = Some(pid);
+            self.lifecycle_primary_tid = Some(tid);
+            self.lifecycle_creation_time = Some(ct);
+            self.lifecycle_session = Some(sess.clone());
+            self.lifecycle_events.push(LifecycleEvent::ProcessLaunched {
+                pid,
+                primary_tid: tid,
+                creation_time: ct,
+            });
+            self.lifecycle_events.push(LifecycleEvent::SessionEstablished {
+                pid,
+                cr3: sess.cr3,
+                main_module: main_name,
+            });
+            Ok(self.lifecycle_snapshot())
+        }
+
+        fn lifecycle_attach(
+            &mut self,
+            target: &AttachTarget,
+            attach_timeout_ms: u32,
+        ) -> Result<LifecycleSnapshot, String> {
+            self.events.push(Event::LifecycleAttach {
+                target: target.clone(),
+                attach_timeout_ms,
+            });
+            if self.lifecycle_phase == LifecyclePhase::Closed {
+                self.lifecycle_phase = LifecyclePhase::Idle;
+                self.lifecycle_pid = None;
+                self.lifecycle_primary_tid = None;
+                self.lifecycle_creation_time = None;
+                self.lifecycle_session = None;
+                self.lifecycle_tainted = false;
+                self.lifecycle_taint_reason = None;
+                self.lifecycle_exit_code = None;
+                self.lifecycle_ready_events.clear();
+                self.lifecycle_stop_events.clear();
+                self.lifecycle_events.clear();
+                self.lifecycle_canceled = false;
+            }
+            if self.lifecycle_phase != LifecyclePhase::Idle {
+                return Err(format!(
+                    "invalid lifecycle phase: expected Idle, got {:?}",
+                    self.lifecycle_phase
+                ));
+            }
+            if let Some(err) = self.lifecycle_attach_err.clone() {
+                self.lifecycle_phase = LifecyclePhase::Faulted;
+                self.lifecycle_events.push(LifecycleEvent::Faulted {
+                    reason: err.clone(),
+                });
+                return Err(err);
+            }
+            let pid = match target {
+                AttachTarget::Pid(p) => *p,
+                AttachTarget::Name(n) => {
+                    match self.process_names.get(&n.to_ascii_lowercase()) {
+                        Some(Ok(p)) => *p,
+                        Some(Err(e)) => {
+                            self.lifecycle_phase = LifecyclePhase::Faulted;
+                            return Err(e.clone());
+                        }
+                        None => {
+                            self.lifecycle_phase = LifecyclePhase::Faulted;
+                            return Err(format!("no running process found matching '{n}'"));
+                        }
+                    }
+                }
+            };
+            let ct = 0x01DB_7070_0000_0001;
+            let sess = SessionStatus {
+                pid,
+                creation_time: ct,
+                cr3: 0x0000_0001_7070_0000,
+                eprocess: 0xFFFF_B400_7070_0000,
+                main_module: ProcessModule {
+                    base: 0x0000_7FF6_2000_0000,
+                    size: 0x3000,
+                    name: "target.exe".to_string(),
+                    path: r"C:\Apps\target.exe".to_string(),
+                },
+                module_count: 2,
+                region_count: 0,
+                loaded_module_count: 0,
+                suspended_tid: None,
+                state: SessionState::Active,
+            };
+            self.lifecycle_phase = LifecyclePhase::SessionReady;
+            self.lifecycle_launched = false;
+            self.lifecycle_policy = LifecyclePolicy::detach_on_close();
+            self.lifecycle_job = false;
+            self.lifecycle_pid = Some(pid);
+            self.lifecycle_primary_tid = None;
+            self.lifecycle_creation_time = Some(ct);
+            self.lifecycle_session = Some(sess.clone());
+            self.lifecycle_events.push(LifecycleEvent::SessionEstablished {
+                pid,
+                cr3: sess.cr3,
+                main_module: "target.exe".to_string(),
+            });
+            Ok(self.lifecycle_snapshot())
+        }
+
+        fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String> {
+            self.events.push(Event::LifecycleLoad { spec: spec.clone() });
+            if !matches!(
+                self.lifecycle_phase,
+                LifecyclePhase::SessionReady | LifecyclePhase::Active
+            ) {
+                return Err(format!(
+                    "invalid lifecycle phase: expected SessionReady or Active, got {:?}",
+                    self.lifecycle_phase
+                ));
+            }
+            if let Some(err) = self.lifecycle_load_err.clone() {
+                return Err(err);
+            }
+            if self.lifecycle_canceled {
+                self.lifecycle_tainted = true;
+                self.lifecycle_taint_reason = Some("module ready wait canceled".to_string());
+                self.lifecycle_phase = LifecyclePhase::Faulted;
+                self.lifecycle_events.push(LifecycleEvent::Tainted {
+                    reason: "module ready wait canceled".to_string(),
+                });
+                return Err("module ready wait canceled (session tainted)".to_string());
+            }
+            let name = spec
+                .path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&spec.path)
+                .to_string();
+            let handle = self.next_loaded_handle;
+            self.next_loaded_handle += 0x10000;
+            let pid = self.lifecycle_pid.unwrap_or(0);
+            let idx = self.lifecycle_ready_events.len() + 1;
+            let ready_ev = spec
+                .ready_event_name
+                .clone()
+                .unwrap_or_else(|| format!("Local\\palepale_ready_{pid}_{idx}"));
+            let stop_ev = spec
+                .stop_event_name
+                .clone()
+                .unwrap_or_else(|| format!("Local\\palepale_stop_{pid}_{idx}"));
+            let sha = spec.expected_sha256.unwrap_or([0x42; 32]);
+            let record = LoadedModuleRecord {
+                path: spec.path.clone(),
+                name: name.clone(),
+                handle,
+            };
+            self.lifecycle_ready_events.push(ready_ev.clone());
+            self.lifecycle_stop_events.push(stop_ev.clone());
+            self.lifecycle_phase = LifecyclePhase::Active;
+            if let Some(sess) = self.lifecycle_session.as_mut() {
+                sess.loaded_module_count += 1;
+            }
+            self.lifecycle_events.push(LifecycleEvent::ModuleReady {
+                name,
+                handle,
+                ready_event: ready_ev.clone(),
+                stop_event: stop_ev.clone(),
+            });
+            Ok(LoadedModuleReady {
+                record,
+                ready_event_name: ready_ev,
+                stop_event_name: stop_ev,
+                sha256: sha,
+            })
+        }
+
+        fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+            LifecycleSnapshot {
+                phase: self.lifecycle_phase,
+                launched_by_controller: self.lifecycle_launched,
+                pid: self.lifecycle_pid,
+                primary_tid: self.lifecycle_primary_tid,
+                creation_time: self.lifecycle_creation_time,
+                session: self.lifecycle_session.clone(),
+                tainted: self.lifecycle_tainted,
+                taint_reason: self.lifecycle_taint_reason.clone(),
+                exit_code: self.lifecycle_exit_code,
+                ready_events: self.lifecycle_ready_events.clone(),
+                stop_events: self.lifecycle_stop_events.clone(),
+            }
+        }
+
+        fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+            self.events.push(Event::LifecyclePollEvents);
+            core::mem::take(&mut self.lifecycle_events)
+        }
+
+        fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+            self.events.push(Event::LifecycleTeardown);
+            if self.lifecycle_phase == LifecyclePhase::Closed {
+                return LifecycleTeardownReport {
+                    already_closed: true,
+                    ..LifecycleTeardownReport::default()
+                };
+            }
+            let had_session = self.lifecycle_session.take().is_some();
+            let target_alive = had_session && self.lifecycle_phase != LifecyclePhase::TargetExited;
+            let stop_signaled =
+                target_alive && !self.lifecycle_tainted && !self.lifecycle_stop_events.is_empty();
+            let stop_wait_outcome = (stop_signaled && self.lifecycle_policy.stop_timeout_ms > 0)
+                .then_some(WaitOutcome::Timeout);
+            let terminated_target =
+                target_alive && self.lifecycle_launched && self.lifecycle_policy.terminate_on_close;
+            let job_closed =
+                self.lifecycle_launched && self.lifecycle_policy.terminate_on_close && self.lifecycle_job;
+            let sess_errors = core::mem::take(&mut self.lifecycle_teardown_session_errors);
+            let errors = core::mem::take(&mut self.lifecycle_teardown_errors);
+            let session_report = had_session.then(|| TeardownReport {
+                already_closed: false,
+                process_alive: target_alive,
+                skipped_remote_ops: !target_alive,
+                tainted: self.lifecycle_tainted,
+                skipped_tainted: target_alive && self.lifecycle_tainted,
+                thread_restored: false,
+                unloaded_modules: Vec::new(),
+                freed_regions: Vec::new(),
+                errors: sess_errors,
+            });
+            self.lifecycle_ready_events.clear();
+            self.lifecycle_stop_events.clear();
+            self.lifecycle_phase = LifecyclePhase::Closed;
+            let report = LifecycleTeardownReport {
+                already_closed: false,
+                monitor_joined: had_session,
+                target_alive,
+                stop_signaled,
+                stop_wait_outcome,
+                session_report,
+                terminated_target,
+                job_closed,
+                errors,
+            };
+            self.lifecycle_events
+                .push(LifecycleEvent::TeardownCompleted {
+                    report: report.clone(),
+                });
+            report
+        }
+
+        fn lifecycle_cancel(&mut self) -> Result<(), String> {
+            self.events.push(Event::LifecycleCancel);
+            if let Some(err) = self.lifecycle_cancel_err.clone() {
+                return Err(err);
+            }
+            if matches!(
+                self.lifecycle_phase,
+                LifecyclePhase::Idle | LifecyclePhase::Closed
+            ) {
+                return Err("no active lifecycle to cancel".to_string());
+            }
+            self.lifecycle_canceled = true;
+            Ok(())
+        }
+
+        fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+            self.events.push(Event::ReadFile(path.to_path_buf()));
+            if let Some(fs) = self.mock_fs.as_ref() {
+                return fs
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| format!("failed to read '{}': not found", path.display()));
+            }
+            std::fs::read(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))
+        }
+
+        fn write_file_bytes(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
+            self.events.push(Event::WriteFile {
+                path: path.to_path_buf(),
+                len: data.len(),
+            });
+            if let Some(fs) = self.mock_fs.as_mut() {
+                fs.insert(path.to_path_buf(), data.to_vec());
+                return Ok(());
+            }
+            std::fs::write(path, data)
+                .map_err(|e| format!("failed to write '{}': {e}", path.display()))
         }
 
         fn write_stdout(&mut self, bytes: &[u8]) {
@@ -2802,5 +5240,3544 @@ mod tests {
             assert_eq!(process_with(&mut backend, "gva NTOSKRNL.EXE!SYM"), 0);
             assert_eq!(backend.stdout_str(), "alias value: 0xFFFFF80000001111\n");
         }
+    }
+
+    #[test]
+    fn session_command_parsing_aliases_help_and_errors() {
+        let mut backend = MockBackend::new();
+        backend.mock_fs = Some(HashMap::from([(
+            PathBuf::from(r"C:\payload.bin"),
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+        )]));
+        backend
+            .process_names
+            .insert("target.exe".to_string(), Ok(4242));
+        backend
+            .process_names
+            .insert("1234".to_string(), Ok(4243));
+        backend.session_exports.insert(
+            ("kernel32.dll".to_string(), "LoadLibraryW".to_string()),
+            0x0000_7FF8_2000_1200,
+        );
+
+        // 1. Top-level `--help` and grouped `session` / `sess` / subcommand `-h` help paths.
+        assert_eq!(process_with(&mut backend, "--help"), 0);
+        for sub in [
+            "session", "sopen", "sclose", "sstatus", "smod", "sexp", "sread", "swrite", "salloc",
+            "sprot", "sfree", "sload", "sunload", "slist",
+        ] {
+            assert!(
+                backend.stdout_str().contains(sub),
+                "top-level help missing {sub}"
+            );
+        }
+
+        for help_cmd in [
+            "session",
+            "sess",
+            "session -h",
+            "session --help",
+            "session open -h",
+            "session allocs -h",
+            "sopen -h",
+            "sclose --help",
+            "sstatus -h",
+            "smod -h",
+            "sexp -h",
+            "sread -h",
+            "swrite -h",
+            "salloc -h",
+            "sprot -h",
+            "sfree -h",
+            "sload -h",
+            "sunload -h",
+            "slist -h",
+            "sallocs -h",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, help_cmd), 0, "help_cmd={help_cmd}");
+            assert!(
+                backend.stdout_str().contains("Usage:"),
+                "help_cmd={help_cmd} output={:?}",
+                backend.stdout_str()
+            );
+        }
+
+        // 2. Parse-error matrix: every invalid command MUST return exit code 1 with error output.
+        for bad in [
+            "session bogus",
+            "session allocs extra",
+            "sopen",
+            "sopen 1 2",
+            "sopen -1",
+            "sopen 4294967296",
+            "sopen --name",
+            r#"sopen --name """#,
+            "sopen --name a --name b",
+            "sopen --name a extra",
+            "sopen --unknown",
+            "sclose extra",
+            "sstatus extra",
+            "smod a b",
+            r#"smod """#,
+            "smod --unknown",
+            "sexp",
+            "sexp onlymod",
+            "sexp !sym",
+            "sexp mod!",
+            "sexp a b c",
+            r#"sexp "" sym"#,
+            "sexp --bad mod sym",
+            "sread",
+            "sread 0x1000",
+            "sread 0x1000 0",
+            "sread 0x1000 0x4000001",
+            "sread 0x1000 16 --compact --out x.bin",
+            "sread 0x1000 16 --hex --file x.bin",
+            r#"sread 0x1000 16 -o """#,
+            "sread 0x1000 16 -o a.bin -o b.bin",
+            "sread not_an_addr 16",
+            "sread 0x1000 16 extra",
+            "swrite",
+            "swrite 0x1000",
+            "swrite 0x1000 --hex",
+            "swrite 0x1000 -x",
+            "swrite 0x1000 abc",
+            "swrite 0x1000 0x123",
+            "swrite 0x1000 zz",
+            r#"swrite 0x1000 --hex """#,
+            "swrite 0x1000 --file a.bin --hex 90",
+            "swrite 0x1000 --file a.bin 90",
+            r#"swrite 0x1000 -f """#,
+            "swrite 0x1000 -f a.bin --in b.bin",
+            "salloc",
+            "salloc 0",
+            "salloc 0x1000 bogus_prot",
+            "salloc 0x1000 rw --protect rx",
+            "salloc 0x1000 --base bad_va",
+            "salloc 0x1000 --protect 0",
+            "salloc 0x1000 rw extra",
+            "salloc 0x1000 --base 0x1000 --base 0x2000",
+            "sprot",
+            "sprot 0x1000",
+            "sprot 0x1000 0 0x100",
+            "sprot 0x1000 0 0 rx",
+            "sprot 0x1000 0 0x100 rx --offset 0",
+            "sprot 0x1000 rx --size 0",
+            "sprot 0x1000 bogus_prot",
+            "sprot 0x1000 0 0x100 rx extra",
+            "sfree",
+            "sfree not_an_addr",
+            "sfree 0x1000 0x2000",
+            "sload",
+            r#"sload """#,
+            "sload a.dll --timeout 0xFFFFFFFF",
+            "sload a.dll --hijack 0",
+            "sload a.dll --timeout 10 --timeout 20",
+            "sload a.dll --hijack 1 --hijack 2",
+            "sload a.dll extra",
+            "sunload",
+            "sunload a.dll --timeout 0xFFFFFFFF",
+            "sunload a.dll --hijack 0",
+            "slist bogus",
+            "slist allocs extra",
+            "sallocs extra",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, bad), 1, "expected error for: {bad}");
+            assert!(
+                !backend.stdout.is_empty(),
+                "expected clear error text for: {bad}"
+            );
+            assert_eq!(
+                backend.events,
+                vec![Event::ParseModules],
+                "parse error must not invoke backend for: {bad}"
+            );
+        }
+
+        // 3. Aliases and grouped forms dispatch identically.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "attach 0x1092"), 0);
+        assert!(backend.events.contains(&Event::SessionOpen(0x1092)));
+        assert!(backend.stdout_str().contains("session opened: pid=4242"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "detach"), 0);
+        assert!(backend.events.contains(&Event::SessionClose));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sess open --name=1234"), 0);
+        assert!(backend.events.contains(&Event::ResolveProcessName("1234".to_string())));
+        assert!(backend.events.contains(&Event::SessionOpen(4243)));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sc"), 0);
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "so target.exe"), 0);
+        assert!(backend.events.contains(&Event::ResolveProcessName("target.exe".to_string())));
+        assert!(backend.events.contains(&Event::SessionOpen(4242)));
+
+        // Aliases: ss / sinfo / session status, sm / session mod, se / session exp.
+        for cmd in ["ss", "sinfo", "session info", "session status"] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, cmd), 0, "cmd={cmd}");
+            assert!(backend.stdout_str().contains("session: active pid=4242"));
+        }
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sm kernel32.dll -r"), 0);
+        assert!(backend.events.contains(&Event::SessionRefreshModules));
+        assert!(backend.stdout_str().contains("'kernel32.dll'"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "se kernel32.dll!LoadLibraryW"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "kernel32.dll!LoadLibraryW = 0x00007FF820001200\n"
+        );
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "session export kernel32.dll LoadLibraryW"),
+            0
+        );
+        assert_eq!(
+            backend.stdout_str(),
+            "kernel32.dll!LoadLibraryW = 0x00007FF820001200\n"
+        );
+
+        // Alloc / protect / write / read / list / load / unload / free aliases.
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "sa 0x2000 --base 0x20000000 -p rw"),
+            0
+        );
+        assert!(backend.events.contains(&Event::SessionAlloc {
+            preferred_base: 0x2000_0000,
+            size: 0x2000,
+            protect: 0x04,
+        }));
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "sp 0x20000000 rx --offset 0x1000 --size 0x1000"),
+            0
+        );
+        assert!(backend.events.contains(&Event::SessionProtect {
+            base: 0x2000_0000,
+            offset: 0x1000,
+            len: Some(0x1000),
+            new_protect: 0x20,
+        }));
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "sw 0x20000000 -x 0x5 90c3"),
+            0
+        );
+        assert!(backend.events.contains(&Event::SessionWrite {
+            addr: 0x2000_0000,
+            data: vec![0x05, 0x90, 0xC3],
+        }));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sr 0x20000000 3 --compact"), 0);
+        assert_eq!(backend.stdout_str(), "hex: 0590c3\n");
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, r"session write 0x20000010 -f C:\payload.bin"),
+            0
+        );
+        assert!(backend.events.contains(&Event::SessionWrite {
+            addr: 0x2000_0010,
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        }));
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, r"sr 0x20000010 4 -o C:\readback.bin"),
+            0
+        );
+        assert_eq!(
+            backend
+                .mock_fs
+                .as_ref()
+                .unwrap()
+                .get(Path::new(r"C:\readback.bin"))
+                .map(Vec::as_slice),
+            Some([0xDE, 0xAD, 0xBE, 0xEF].as_slice())
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sallocs"), 0);
+        assert!(backend.stdout_str().contains("allocations (1):"));
+        assert!(backend.stdout_str().contains("0x0000000020000000"));
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, r"sl C:\mods\probe.dll --timeout 1500 --hijack 777"),
+            0
+        );
+        assert!(backend.events.contains(&Event::SessionLoadModule {
+            path: r"C:\mods\probe.dll".to_string(),
+            mode: InvokeMode::ThreadHijack { tid: 777 },
+            timeout_ms: 1500,
+        }));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sls loaded"), 0);
+        assert!(backend.stdout_str().contains("'probe.dll'"));
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "su probe.dll --timeout 1500"),
+            0
+        );
+        assert!(backend.events.contains(&Event::SessionUnloadModule {
+            name: "probe.dll".to_string(),
+            mode: InvokeMode::RemoteThread,
+            timeout_ms: 1500,
+        }));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sf 0x20000000"), 0);
+        assert!(backend.events.contains(&Event::SessionFree(0x2000_0000)));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "session allocs"), 0);
+        assert_eq!(backend.stdout_str(), "allocations: none\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "session close"), 0);
+        assert!(backend.stdout_str().contains("session closed:"));
+    }
+
+    #[test]
+    fn session_dispatch_error_returns_and_idempotent_close() {
+        let mut backend = MockBackend::new();
+        backend.mock_fs = Some(HashMap::from([
+            (PathBuf::from(r"C:\empty.bin"), Vec::new()),
+            (
+                PathBuf::from(r"C:\huge.bin"),
+                vec![0u8; super::MAX_CLI_MEM_OP_SIZE + 1],
+            ),
+        ]));
+        backend.process_names.insert(
+            "ambig.exe".to_string(),
+            Err("ambiguous process name 'ambig.exe': matched pids 100, 200; pass an explicit pid"
+                .to_string()),
+        );
+
+        // 1. Closed-state queries and idempotent close return 0.
+        assert_eq!(process_with(&mut backend, "sstatus"), 0);
+        assert_eq!(backend.stdout_str(), "session: none (closed)\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "slist"), 0);
+        assert_eq!(backend.stdout_str(), "sessions: none\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "slist sessions"), 0);
+        assert_eq!(backend.stdout_str(), "sessions: none\n");
+
+        for _ in 0..2 {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, "sclose"), 0);
+            assert_eq!(backend.stdout_str(), "session already closed\n");
+        }
+
+        // 2. Every operation requiring an active session returns 1 when closed.
+        for cmd in [
+            "smod",
+            "smod kernel32.dll",
+            "smod -r",
+            "sexp kernel32.dll LoadLibraryW",
+            "sread 0x1000 4",
+            "swrite 0x1000 90",
+            "salloc 0x1000",
+            "sprot 0x1000 rx",
+            "sfree 0x1000",
+            r"sload C:\a.dll",
+            "sunload a.dll",
+            "slist allocs",
+            "sallocs",
+            "slist modules",
+            "slist loaded",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, cmd), 1, "cmd={cmd}");
+            assert!(
+                backend.stdout_str().contains("no active target session"),
+                "cmd={cmd} stdout={:?}",
+                backend.stdout_str()
+            );
+        }
+
+        // 3. Open failures: pid 0, unknown name, ambiguous name, backend error.
+        for (cmd, expected_substr) in [
+            ("sopen 0", "invalid target process id"),
+            ("sopen missing.exe", "no running process found"),
+            ("sopen ambig.exe", "ambiguous process name"),
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, cmd), 1, "cmd={cmd}");
+            assert!(
+                backend.stdout_str().contains(expected_substr),
+                "cmd={cmd} stdout={:?}",
+                backend.stdout_str()
+            );
+        }
+
+        // 4. Open succeeds; second open while active fails with exit 1.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sopen 4242"), 0);
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sopen 9999"), 1);
+        assert!(backend.stdout_str().contains("already active"));
+
+        // 5. Active-session backend errors all return exit 1 with clear diagnostics.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "smod missing.dll"), 1);
+        assert!(backend.stdout_str().contains("module not found"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sexp kernel32.dll MissingFn"), 1);
+        assert!(backend.stdout_str().contains("export MissingFn not found"));
+
+        backend.clear_trace();
+        backend.session_read_err = Some("hypercall read fault".to_string());
+        assert_eq!(process_with(&mut backend, "sread 0x1000 8"), 1);
+        assert!(backend.stdout_str().contains("hypercall read fault"));
+        backend.session_read_err = None;
+
+        backend.clear_trace();
+        backend.session_write_err = Some("page not present".to_string());
+        assert_eq!(process_with(&mut backend, "swrite 0x1000 90"), 1);
+        assert!(backend.stdout_str().contains("page not present"));
+        backend.session_write_err = None;
+
+        for (cmd, expected) in [
+            (r"swrite 0x1000 --file C:\missing.bin", "not found"),
+            (r"swrite 0x1000 --file C:\empty.bin", "is empty"),
+            (r"swrite 0x1000 --file C:\huge.bin", "exceeds maximum"),
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, cmd), 1, "cmd={cmd}");
+            assert!(
+                backend.stdout_str().contains(expected),
+                "cmd={cmd} stdout={:?}",
+                backend.stdout_str()
+            );
+        }
+
+        backend.clear_trace();
+        backend.session_alloc_err = Some("VirtualAllocEx failed".to_string());
+        assert_eq!(process_with(&mut backend, "salloc 0x1000"), 1);
+        assert!(backend.stdout_str().contains("VirtualAllocEx failed"));
+        backend.session_alloc_err = None;
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sprot 0xDEAD0000 rx"), 1);
+        assert!(backend.stdout_str().contains("not recorded"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sfree 0xDEAD0000"), 1);
+        assert!(backend.stdout_str().contains("not recorded"));
+
+        backend.clear_trace();
+        backend.session_load_err = Some("LoadLibraryW failed".to_string());
+        assert_eq!(process_with(&mut backend, r"sload C:\bad.dll"), 1);
+        assert!(backend.stdout_str().contains("LoadLibraryW failed"));
+        backend.session_load_err = None;
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sunload notloaded.dll"), 1);
+        assert!(backend.stdout_str().contains("not recorded as loaded"));
+
+        // 6. Teardown errors during `sclose` report errors and exit 1; subsequent `sclose` is idempotent (0).
+        backend.clear_trace();
+        backend.session_close_errors = vec!["free region 0x20000000: win32_error=5".to_string()];
+        assert_eq!(process_with(&mut backend, "sclose"), 1);
+        assert!(backend.stdout_str().contains("session closed:"));
+        assert!(
+            backend
+                .stdout_str()
+                .contains("sclose: error: free region 0x20000000: win32_error=5")
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sclose"), 0);
+        assert_eq!(backend.stdout_str(), "session already closed\n");
+    }
+
+    #[test]
+    fn session_repl_and_bridge_mode_framed_output() {
+        // 1. Interactive REPL flow with session commands.
+        let mut repl_backend = MockBackend::new();
+        repl_backend
+            .process_names
+            .insert("target.exe".to_string(), Ok(4242));
+        repl_backend.session_exports.insert(
+            ("kernel32.dll".to_string(), "LoadLibraryW".to_string()),
+            0x0000_7FF8_2000_1200,
+        );
+        let repl_input = concat!(
+            "sopen target.exe\n",
+            "smod kernel32.dll\n",
+            "sexp kernel32.dll!LoadLibraryW\n",
+            "salloc 0x1000 rw\n",
+            "swrite 0x20000000000 48 83 ec 20\n",
+            "sread 0x20000000000 4 --compact\n",
+            "sclose\n",
+            "sclose\n",
+            "exit\n",
+        );
+        let mut repl_cursor = Cursor::new(repl_input.as_bytes());
+        run_with(&mut repl_cursor, &mut repl_backend);
+        let repl_out = repl_backend.stdout_str();
+        assert!(repl_out.contains("> session opened: pid=4242"));
+        assert!(repl_out.contains("'kernel32.dll' base=0x00007FF820000000"));
+        assert!(repl_out.contains("kernel32.dll!LoadLibraryW = 0x00007FF820001200"));
+        assert!(repl_out.contains("allocated region: base=0x0000020000000000"));
+        assert!(repl_out.contains("wrote 4 byte(s) to 0x0000020000000000"));
+        assert!(repl_out.contains("hex: 4883ec20"));
+        assert!(repl_out.contains("session closed: process_alive=true"));
+        assert!(repl_out.contains("session already closed"));
+
+        // 2. Framed bridge mode flow: both success (`:0`) and error (`:1`) requests preserve exact framing.
+        let mut bridge_backend = MockBackend::new();
+        bridge_backend
+            .process_names
+            .insert("target.exe".to_string(), Ok(4242));
+        bridge_backend.session_exports.insert(
+            ("kernel32.dll".to_string(), "LoadLibraryW".to_string()),
+            0x0000_7FF8_2000_1200,
+        );
+        let bridge_stream = concat!(
+            "b1\tsopen target.exe\n",
+            "b2\tsstatus\n",
+            "b3\tsalloc 0x1000 rw\n",
+            "b4\tswrite 0x20000000000 deadbeef\n",
+            "b5\tsread 0x20000000000 4 --compact\n",
+            "b6\tslist allocs\n",
+            "b7\tsclose\n",
+            "b8\tsclose\n",
+            "b9\tsread 0x20000000000 4\n",
+            "b10\texit\n",
+        );
+        let mut bridge_reader = Cursor::new(bridge_stream.as_bytes());
+        assert_eq!(run_bridge_with(&mut bridge_reader, &mut bridge_backend), 0);
+
+        let out = bridge_backend.stdout_str();
+        for expected in [
+            "@hyperrev:begin:b1\nsession opened: pid=4242",
+            "@hyperrev:end:b1:0\n",
+            "@hyperrev:begin:b2\nsession: active pid=4242",
+            "@hyperrev:end:b2:0\n",
+            "@hyperrev:begin:b3\nallocated region: base=0x0000020000000000 size=0x1000 protect=rw (0x04)\n@hyperrev:end:b3:0\n",
+            "@hyperrev:begin:b4\nwrote 4 byte(s) to 0x0000020000000000\n@hyperrev:end:b4:0\n",
+            "@hyperrev:begin:b5\nhex: deadbeef\n@hyperrev:end:b5:0\n",
+            "@hyperrev:begin:b6\nallocations (1):\n  [0] base=0x0000020000000000 size=0x1000 protect=rw (0x04)\n@hyperrev:end:b6:0\n",
+            "@hyperrev:begin:b7\nsession closed: process_alive=true skipped_remote_ops=false thread_restored=false unloaded_modules=0 freed_regions=1\n@hyperrev:end:b7:0\n",
+            "@hyperrev:begin:b8\nsession already closed\n@hyperrev:end:b8:0\n",
+            "@hyperrev:begin:b9\nsread: no active target session\n@hyperrev:end:b9:1\n",
+            "@hyperrev:begin:b10\n@hyperrev:end:b10:0\n",
+        ] {
+            assert!(
+                out.contains(expected),
+                "bridge output missing {expected:?}\nfull output:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_mock_end_to_end_real_session_manager_cli_flow() {
+        use core::cell::RefCell;
+        use std::rc::Rc;
+
+        use shared::hypercall::{HcMemStatus, MemOpResponse};
+        use windows_sys::Win32::Foundation::{
+            ERROR_NO_MORE_FILES, FILETIME, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ, PAGE_READWRITE,
+        };
+        use windows_sys::core::BOOL;
+
+        use crate::hypercall::{MemOpError, MemOpErrorKind};
+        use crate::nt::process::ProcessBackend;
+        use crate::nt::remote_alloc::{RemoteAllocBackend, RemoteMemoryInfo};
+        use crate::nt::thread::{AlignedContext, ThreadBackend};
+        use crate::sys::process::{ProcessResolveError, ResolvedProcess};
+        use crate::sys::session::{
+            SessionBackend, SessionManager, test_backend::with_mock,
+        };
+
+        const TARGET_PID: u32 = 4242;
+        const TARGET_CR3: u64 = 0x0000_0001_4242_0000;
+        const WRITER_CR3: u64 = 0x0000_0001_1111_0000;
+        const TARGET_EPROCESS: u64 = 0xFFFF_B400_1234_0000;
+        const MAIN_BASE: u64 = 0x0000_7FF6_1000_0000;
+        const KERNEL32_BASE: u64 = 0x0000_7FF8_2000_0000;
+        const LOAD_LIBRARY_W_RVA: u32 = 0x1200;
+        const FREE_LIBRARY_RVA: u32 = 0x1300;
+        const TARGET_API_RVA: u32 = 0x1450;
+        const PROC_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x1010);
+        const MOD_SNAP_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x2020);
+        const PROC_SNAP_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x2030);
+        const PAGE_SZ: usize = 0x1000;
+
+        fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn write_i32(buf: &mut [u8], off: usize, v: i32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn copy_wide(dst: &mut [u16], s: &str) {
+            dst.fill(0);
+            for (slot, unit) in dst.iter_mut().zip(s.encode_utf16()) {
+                *slot = unit;
+            }
+        }
+        fn build_pe64(exports: &[(&[u8], u32)]) -> Vec<u8> {
+            let mut img = vec![0u8; 0x3000];
+            write_u16(&mut img, 0x00, 0x5A4D);
+            let lfanew = 0x80usize;
+            write_i32(&mut img, 0x3C, lfanew as i32);
+            write_u32(&mut img, lfanew, 0x0000_4550);
+            write_u16(&mut img, lfanew + 0x04, 0x8664);
+            write_u16(&mut img, lfanew + 0x06, 2);
+            write_u16(&mut img, lfanew + 0x14, 0x00F0);
+            write_u16(&mut img, lfanew + 0x16, 0x0022);
+            let opt = lfanew + 0x18;
+            write_u16(&mut img, opt, 0x020B);
+            write_u32(&mut img, opt + 0x38, 0x3000);
+            write_u32(&mut img, opt + 0x3C, 0x0400);
+            write_u32(&mut img, opt + 0x6C, 16);
+            let sec0 = opt + 0x00F0;
+            img[sec0..sec0 + 8].copy_from_slice(b".text\0\0\0");
+            write_u32(&mut img, sec0 + 0x08, 0x1000);
+            write_u32(&mut img, sec0 + 0x0C, 0x1000);
+            write_u32(&mut img, sec0 + 0x24, 0x6000_0020);
+            let sec1 = sec0 + 40;
+            img[sec1..sec1 + 8].copy_from_slice(b".rdata\0\0");
+            write_u32(&mut img, sec1 + 0x08, 0x1000);
+            write_u32(&mut img, sec1 + 0x0C, 0x2000);
+            write_u32(&mut img, sec1 + 0x24, 0x4000_0040);
+            if !exports.is_empty() {
+                let exp_rva = 0x2000usize;
+                write_u32(&mut img, opt + 0x70, exp_rva as u32);
+                write_u32(&mut img, opt + 0x74, 0x0800);
+                let count = exports.len();
+                let funcs_rva = exp_rva + 0x40;
+                let names_rva = funcs_rva + count * 4;
+                let ords_rva = names_rva + count * 4;
+                let mut str_cur = ords_rva + count * 2;
+                write_u32(&mut img, exp_rva + 0x10, 1);
+                write_u32(&mut img, exp_rva + 0x14, count as u32);
+                write_u32(&mut img, exp_rva + 0x18, count as u32);
+                write_u32(&mut img, exp_rva + 0x1C, funcs_rva as u32);
+                write_u32(&mut img, exp_rva + 0x20, names_rva as u32);
+                write_u32(&mut img, exp_rva + 0x24, ords_rva as u32);
+                for (idx, (name, rva)) in exports.iter().enumerate() {
+                    write_u32(&mut img, funcs_rva + idx * 4, *rva);
+                    write_u32(&mut img, names_rva + idx * 4, str_cur as u32);
+                    write_u16(&mut img, ords_rva + idx * 2, idx as u16);
+                    img[str_cur..str_cur + name.len()].copy_from_slice(name);
+                    img[str_cur + name.len()] = 0;
+                    str_cur += name.len() + 1;
+                }
+            }
+            img
+        }
+
+        struct E2eHostState {
+            last_error: u32,
+            processes: Vec<(u32, String)>,
+            proc_cursor: usize,
+            modules: Vec<ProcessModule>,
+            mod_cursor: usize,
+            pages: BTreeMap<u64, [u8; PAGE_SZ]>,
+            next_alloc_base: u64,
+            regions: HashMap<u64, (usize, u32)>,
+            next_dll_base: u64,
+            next_thread_handle: usize,
+            thread_exits: HashMap<usize, u32>,
+            closed_proc_handles: usize,
+            freed_bases: Vec<u64>,
+            loaded_dlls: Vec<String>,
+            freed_dll_handles: Vec<u64>,
+        }
+
+        impl E2eHostState {
+            fn new() -> Self {
+                let mut st = Self {
+                    last_error: 0,
+                    processes: vec![
+                        (100, "explorer.exe".to_string()),
+                        (TARGET_PID, "TargetApp.exe".to_string()),
+                    ],
+                    proc_cursor: 0,
+                    modules: vec![
+                        ProcessModule {
+                            base: MAIN_BASE,
+                            size: 0x3000,
+                            name: "TargetApp.exe".to_string(),
+                            path: r"C:\Apps\TargetApp.exe".to_string(),
+                        },
+                        ProcessModule {
+                            base: KERNEL32_BASE,
+                            size: 0x3000,
+                            name: "kernel32.dll".to_string(),
+                            path: r"C:\Windows\System32\kernel32.dll".to_string(),
+                        },
+                    ],
+                    mod_cursor: 0,
+                    pages: BTreeMap::new(),
+                    next_alloc_base: 0x0000_0200_0000_0000,
+                    regions: HashMap::new(),
+                    next_dll_base: 0x0000_7FF9_1000_0000,
+                    next_thread_handle: 0x5000,
+                    thread_exits: HashMap::new(),
+                    closed_proc_handles: 0,
+                    freed_bases: Vec::new(),
+                    loaded_dlls: Vec::new(),
+                    freed_dll_handles: Vec::new(),
+                };
+                st.map_image(MAIN_BASE, &build_pe64(&[]));
+                st.map_image(
+                    KERNEL32_BASE,
+                    &build_pe64(&[
+                        (b"LoadLibraryW", LOAD_LIBRARY_W_RVA),
+                        (b"FreeLibrary", FREE_LIBRARY_RVA),
+                        (b"TargetApi", TARGET_API_RVA),
+                    ]),
+                );
+                st
+            }
+
+            fn map_image(&mut self, base: u64, bytes: &[u8]) {
+                for (i, chunk) in bytes.chunks(PAGE_SZ).enumerate() {
+                    let mut page = [0u8; PAGE_SZ];
+                    page[..chunk.len()].copy_from_slice(chunk);
+                    self.pages.insert(base + (i as u64) * PAGE_SZ as u64, page);
+                }
+            }
+
+            fn read_wide_z(&self, addr: u64) -> String {
+                let mut units = Vec::new();
+                for idx in 0..260u64 {
+                    let a = addr + idx * 2;
+                    let p0 = a & !(PAGE_SZ as u64 - 1);
+                    let o0 = (a as usize) & (PAGE_SZ - 1);
+                    let p1 = (a + 1) & !(PAGE_SZ as u64 - 1);
+                    let o1 = ((a + 1) as usize) & (PAGE_SZ - 1);
+                    let (Some(b0), Some(b1)) = (self.pages.get(&p0), self.pages.get(&p1)) else {
+                        break;
+                    };
+                    let u = u16::from_le_bytes([b0[o0], b1[o1]]);
+                    if u == 0 {
+                        break;
+                    }
+                    units.push(u);
+                }
+                String::from_utf16_lossy(&units)
+            }
+        }
+
+        #[derive(Clone)]
+        struct E2eHostBackend(Rc<RefCell<E2eHostState>>);
+
+        impl ProcessBackend for E2eHostBackend {
+            fn open_process(&self, _access: u32, _inherit: bool, pid: u32) -> HANDLE {
+                if pid == TARGET_PID {
+                    PROC_HANDLE
+                } else {
+                    self.0.borrow_mut().last_error = 87;
+                    core::ptr::null_mut()
+                }
+            }
+
+            unsafe fn close_handle(&self, handle: HANDLE) -> BOOL {
+                if handle == PROC_HANDLE {
+                    self.0.borrow_mut().closed_proc_handles += 1;
+                }
+                1
+            }
+
+            unsafe fn get_exit_code_process(&self, _handle: HANDLE, exit_code: &mut u32) -> BOOL {
+                *exit_code = STILL_ACTIVE as u32;
+                1
+            }
+
+            unsafe fn wait_for_single_object(&self, _handle: HANDLE, _timeout_ms: u32) -> u32 {
+                WAIT_TIMEOUT
+            }
+
+            unsafe fn get_process_times(
+                &self,
+                _handle: HANDLE,
+                creation: &mut FILETIME,
+                _exit: &mut FILETIME,
+                _kernel: &mut FILETIME,
+                _user: &mut FILETIME,
+            ) -> BOOL {
+                creation.dwLowDateTime = 0x1122_3344;
+                creation.dwHighDateTime = 0x01DB_0000;
+                1
+            }
+
+            unsafe fn is_wow64_process(&self, _handle: HANDLE, is_wow64: &mut BOOL) -> BOOL {
+                *is_wow64 = 0;
+                1
+            }
+
+            fn get_current_process_id(&self) -> u32 {
+                1000
+            }
+
+            fn create_toolhelp32_snapshot(&self, flags: u32, _pid: u32) -> HANDLE {
+                let mut st = self.0.borrow_mut();
+                if flags == TH32CS_SNAPPROCESS {
+                    st.proc_cursor = 0;
+                    PROC_SNAP_HANDLE
+                } else {
+                    st.mod_cursor = 0;
+                    MOD_SNAP_HANDLE
+                }
+            }
+
+            unsafe fn module32_first_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut MODULEENTRY32W,
+            ) -> BOOL {
+                if snapshot != MOD_SNAP_HANDLE {
+                    return 0;
+                }
+                self.0.borrow_mut().mod_cursor = 0;
+                // SAFETY: Forwarded to `module32_next_w` within the same mock.
+                unsafe { self.module32_next_w(snapshot, entry) }
+            }
+
+            unsafe fn module32_next_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut MODULEENTRY32W,
+            ) -> BOOL {
+                if snapshot != MOD_SNAP_HANDLE {
+                    return 0;
+                }
+                let mut st = self.0.borrow_mut();
+                if st.mod_cursor >= st.modules.len() {
+                    st.last_error = ERROR_NO_MORE_FILES;
+                    return 0;
+                }
+                let m = st.modules[st.mod_cursor].clone();
+                st.mod_cursor += 1;
+                entry.modBaseAddr = core::ptr::without_provenance_mut(m.base as usize);
+                entry.modBaseSize = m.size;
+                copy_wide(&mut entry.szModule, &m.name);
+                copy_wide(&mut entry.szExePath, &m.path);
+                1
+            }
+
+            unsafe fn process32_first_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut PROCESSENTRY32W,
+            ) -> BOOL {
+                if snapshot != PROC_SNAP_HANDLE {
+                    return 0;
+                }
+                self.0.borrow_mut().proc_cursor = 0;
+                // SAFETY: Forwarded to `process32_next_w` within the same mock.
+                unsafe { self.process32_next_w(snapshot, entry) }
+            }
+
+            unsafe fn process32_next_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut PROCESSENTRY32W,
+            ) -> BOOL {
+                if snapshot != PROC_SNAP_HANDLE {
+                    return 0;
+                }
+                let mut st = self.0.borrow_mut();
+                if st.proc_cursor >= st.processes.len() {
+                    st.last_error = ERROR_NO_MORE_FILES;
+                    return 0;
+                }
+                let (pid, name) = st.processes[st.proc_cursor].clone();
+                st.proc_cursor += 1;
+                entry.th32ProcessID = pid;
+                entry.th32ParentProcessID = 4;
+                copy_wide(&mut entry.szExeFile, &name);
+                1
+            }
+
+            fn get_last_error(&self) -> u32 {
+                self.0.borrow().last_error
+            }
+        }
+
+        impl RemoteAllocBackend for E2eHostBackend {
+            unsafe fn virtual_alloc_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                size: usize,
+                _alloc_type: u32,
+                protect: u32,
+            ) -> Result<u64, u32> {
+                let mut st = self.0.borrow_mut();
+                let base = if address != 0 {
+                    address
+                } else {
+                    let b = st.next_alloc_base;
+                    st.next_alloc_base += ((size as u64).max(0x1000)).next_multiple_of(0x10000);
+                    b
+                };
+                // Demand-zero committed region (pages fault into `st.pages` upon OS read/write).
+                st.regions.insert(base, (size, protect));
+                Ok(base)
+            }
+
+            unsafe fn virtual_protect_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                _size: usize,
+                new_protect: u32,
+            ) -> Result<u32, u32> {
+                let mut st = self.0.borrow_mut();
+                let region = st
+                    .regions
+                    .iter_mut()
+                    .find(|&(&b, &mut (sz, _))| address >= b && address < b + sz as u64);
+                let Some((_, (_, prot))) = region else {
+                    return Err(487);
+                };
+                let old = *prot;
+                *prot = new_protect;
+                Ok(old)
+            }
+
+            unsafe fn virtual_query_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+            ) -> Result<RemoteMemoryInfo, u32> {
+                let st = self.0.borrow();
+                let Some((&base, &(size, protect))) = st
+                    .regions
+                    .iter()
+                    .find(|&(&b, &(sz, _))| address >= b && address < b + sz as u64)
+                else {
+                    return Err(87);
+                };
+                Ok(RemoteMemoryInfo {
+                    base_address: base,
+                    allocation_base: base,
+                    allocation_protect: protect,
+                    region_size: size,
+                    state: MEM_COMMIT,
+                    protect,
+                    mem_type: MEM_PRIVATE,
+                })
+            }
+
+            unsafe fn virtual_free_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                _size: usize,
+                _free_type: u32,
+            ) -> Result<(), u32> {
+                let mut st = self.0.borrow_mut();
+                let Some((size, _)) = st.regions.remove(&address) else {
+                    return Err(487);
+                };
+                let pages = size.div_ceil(PAGE_SZ);
+                for p in 0..pages {
+                    st.pages.remove(&(address + (p as u64) * PAGE_SZ as u64));
+                }
+                st.freed_bases.push(address);
+                Ok(())
+            }
+
+            unsafe fn read_process_memory(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                out: &mut [u8],
+            ) -> Result<usize, u32> {
+                let mut st = self.0.borrow_mut();
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = address + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    if let Some(page) = st.pages.get(&page_va) {
+                        *slot = page[off];
+                        continue;
+                    }
+                    let committed = st.regions.iter().find_map(|(&b, &(sz, prot))| {
+                        let rounded = sz.next_multiple_of(PAGE_SZ) as u64;
+                        (va >= b && va < b + rounded).then_some(prot)
+                    });
+                    let Some(prot) = committed else {
+                        return Err(299);
+                    };
+                    if (prot & 0xFF) == 0x01 || (prot & 0x100) != 0 {
+                        return Err(998);
+                    }
+                    let page = st.pages.entry(page_va).or_insert([0u8; PAGE_SZ]);
+                    *slot = page[off];
+                }
+                Ok(out.len())
+            }
+
+            unsafe fn write_process_memory(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                data: &[u8],
+            ) -> Result<usize, u32> {
+                let mut st = self.0.borrow_mut();
+                for (i, &byte) in data.iter().enumerate() {
+                    let va = address + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let committed = st.regions.iter().find_map(|(&b, &(sz, prot))| {
+                        let rounded = sz.next_multiple_of(PAGE_SZ) as u64;
+                        (va >= b && va < b + rounded).then_some(prot)
+                    });
+                    if let Some(prot) = committed {
+                        if (prot & 0x100) != 0 || matches!(prot & 0xFF, 0x01 | 0x02) {
+                            return Err(998);
+                        }
+                        let page = st.pages.entry(page_va).or_insert([0u8; PAGE_SZ]);
+                        page[off] = byte;
+                    } else if let Some(page) = st.pages.get_mut(&page_va) {
+                        page[off] = byte;
+                    } else {
+                        return Err(299);
+                    }
+                }
+                Ok(data.len())
+            }
+        }
+
+        impl ThreadBackend for E2eHostBackend {
+            fn open_thread(&self, _access: u32, _inherit: bool, _tid: u32) -> Result<HANDLE, u32> {
+                Err(5)
+            }
+            unsafe fn close_handle(&self, _handle: HANDLE) -> BOOL {
+                1
+            }
+            unsafe fn suspend_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Err(5)
+            }
+            unsafe fn resume_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Err(5)
+            }
+            unsafe fn get_thread_context(
+                &self,
+                _handle: HANDLE,
+                _ctx: &mut AlignedContext,
+            ) -> Result<(), u32> {
+                Err(5)
+            }
+            unsafe fn set_thread_context(
+                &self,
+                _handle: HANDLE,
+                _ctx: &AlignedContext,
+            ) -> Result<(), u32> {
+                Err(5)
+            }
+            unsafe fn create_remote_thread(
+                &self,
+                _process: HANDLE,
+                _stack_size: usize,
+                start_address: u64,
+                parameter: u64,
+                _creation_flags: u32,
+            ) -> Result<(HANDLE, u32), u32> {
+                let mut st = self.0.borrow_mut();
+                let h = st.next_thread_handle;
+                st.next_thread_handle += 0x10;
+                let exit_code = if start_address == KERNEL32_BASE + u64::from(LOAD_LIBRARY_W_RVA) {
+                    let path = st.read_wide_z(parameter);
+                    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                    let base = st.next_dll_base;
+                    st.next_dll_base += 0x10000;
+                    st.loaded_dlls.push(path.clone());
+                    st.modules.push(ProcessModule {
+                        base,
+                        size: 0x3000,
+                        name,
+                        path,
+                    });
+                    base as u32
+                } else if start_address == KERNEL32_BASE + u64::from(FREE_LIBRARY_RVA) {
+                    st.freed_dll_handles.push(parameter);
+                    st.modules.retain(|m| m.base != parameter);
+                    1
+                } else {
+                    0
+                };
+                st.thread_exits.insert(h, exit_code);
+                Ok((core::ptr::without_provenance_mut(h), 7000 + (h as u32)))
+            }
+            unsafe fn wait_for_single_object(
+                &self,
+                _handle: HANDLE,
+                _timeout_ms: u32,
+            ) -> Result<u32, u32> {
+                Ok(WAIT_OBJECT_0)
+            }
+            unsafe fn get_exit_code_thread(&self, handle: HANDLE) -> Result<u32, u32> {
+                Ok(*self.0.borrow().thread_exits.get(&handle.addr()).unwrap_or(&0))
+            }
+        }
+
+        impl SessionBackend for E2eHostBackend {
+            unsafe fn resolve_process_cr3(
+                &self,
+                _kernel: &KernelState,
+                pid: u32,
+            ) -> Result<ResolvedProcess, ProcessResolveError> {
+                if pid == TARGET_PID {
+                    Ok(ResolvedProcess {
+                        pid,
+                        eprocess: TARGET_EPROCESS,
+                        cr3: TARGET_CR3,
+                        raw_directory_table_base: TARGET_CR3,
+                    })
+                } else {
+                    Err(ProcessResolveError::ProcessNotFound { pid, visited: 0 })
+                }
+            }
+
+            unsafe fn translate_va(&self, cr3: u64, va: u64) -> u64 {
+                if cr3 != TARGET_CR3 {
+                    return 0;
+                }
+                let page_va = va & !(PAGE_SZ as u64 - 1);
+                if self.0.borrow().pages.contains_key(&page_va) {
+                    0x0000_0002_0000_0000 | (va & 0x0FFF_FFFF)
+                } else {
+                    0
+                }
+            }
+
+            unsafe fn mem_read(
+                &self,
+                _writer_cr3: u64,
+                target_cr3: u64,
+                target_addr: u64,
+                out: &mut [u8],
+            ) -> Result<(), MemOpError> {
+                if target_cr3 != TARGET_CR3 {
+                    return Err(MemOpError {
+                        kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+                        status: Some(HcMemStatus::TargetTranslationFailed),
+                        raw_response: MemOpResponse(0),
+                        bytes_transferred: 0,
+                    });
+                }
+                let st = self.0.borrow();
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = target_addr + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let Some(page) = st.pages.get(&page_va) else {
+                        return Err(MemOpError {
+                            kind: MemOpErrorKind::HypervisorStatus(
+                                HcMemStatus::TargetTranslationFailed,
+                            ),
+                            status: Some(HcMemStatus::TargetTranslationFailed),
+                            raw_response: MemOpResponse(0),
+                            bytes_transferred: i,
+                        });
+                    };
+                    *slot = page[off];
+                }
+                Ok(())
+            }
+
+            unsafe fn mem_write(
+                &self,
+                _writer_cr3: u64,
+                target_cr3: u64,
+                target_addr: u64,
+                data: &[u8],
+            ) -> Result<(), MemOpError> {
+                if target_cr3 != TARGET_CR3 {
+                    return Err(MemOpError {
+                        kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+                        status: Some(HcMemStatus::TargetTranslationFailed),
+                        raw_response: MemOpResponse(0),
+                        bytes_transferred: 0,
+                    });
+                }
+                let mut st = self.0.borrow_mut();
+                for (i, &b) in data.iter().enumerate() {
+                    let va = target_addr + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let Some(page) = st.pages.get_mut(&page_va) else {
+                        return Err(MemOpError {
+                            kind: MemOpErrorKind::HypervisorStatus(
+                                HcMemStatus::TargetTranslationFailed,
+                            ),
+                            status: Some(HcMemStatus::TargetTranslationFailed),
+                            raw_response: MemOpResponse(0),
+                            bytes_transferred: i,
+                        });
+                    };
+                    page[off] = b;
+                }
+                Ok(())
+            }
+
+            fn sleep_ms(&self, _ms: u32) {}
+        }
+
+        // CommandBackend delegating every session call directly to the REAL `SessionManager`
+        // and process-name resolution directly to `nt::process::find_pid_by_name`.
+        struct RealSessionCliBackend {
+            sessions: SessionManager,
+            kernel: KernelState,
+            mock_fs: HashMap<PathBuf, Vec<u8>>,
+            stdout: Vec<u8>,
+        }
+
+        impl RealSessionCliBackend {
+            fn new() -> Self {
+                let mut kernel = KernelState::new();
+                kernel.curr_cr3 = WRITER_CR3;
+                Self {
+                    sessions: SessionManager::new(),
+                    kernel,
+                    mock_fs: HashMap::new(),
+                    stdout: Vec::new(),
+                }
+            }
+
+            fn take_stdout(&mut self) -> String {
+                String::from_utf8(core::mem::take(&mut self.stdout))
+                    .expect("CLI stdout must be valid UTF-8")
+            }
+        }
+
+        impl CommandBackend for RealSessionCliBackend {
+            fn curr_cr3(&mut self) -> u64 {
+                WRITER_CR3
+            }
+            fn translate_va(&mut self, _cr3: u64, _va: u64) -> u64 {
+                0
+            }
+            fn phys_copy(&mut self, _s: u64, _d: u64, _n: u64) -> bool {
+                false
+            }
+            fn virt_copy(&mut self, _sc: u64, _sv: u64, _dc: u64, _dv: u64, _n: u64) -> bool {
+                false
+            }
+            fn hide_page(&mut self, _gpa: u64) -> bool {
+                false
+            }
+            fn rem_heap_size(&mut self) -> usize {
+                0
+            }
+            fn flush_logs(&mut self, _out: &mut [LogEntry]) -> usize {
+                0
+            }
+            fn parse_modules(&mut self) {}
+            fn kernel_state(&self) -> &KernelState {
+                &self.kernel
+            }
+            fn ensure_hooks_init(&mut self) -> bool {
+                false
+            }
+            fn hook_install(&mut self, _va: usize, _pre: &[u8], _post: &[u8], _mon: bool) -> bool {
+                false
+            }
+            fn hook_remove(&mut self, _va: usize) -> bool {
+                false
+            }
+            fn dump_to_disk(&mut self, _path: &Path, _mod_va: u64) -> bool {
+                false
+            }
+            fn script_compile(&mut self, _src: &str, _aliases: &super::alias::AliasMap) -> Vec<u8> {
+                Vec::new()
+            }
+            fn script_compile_file(
+                &mut self,
+                _path: &Path,
+                _aliases: &super::alias::AliasMap,
+            ) -> Vec<u8> {
+                Vec::new()
+            }
+            fn resolve_process_name(&mut self, name: &str) -> Result<u32, String> {
+                crate::nt::process::find_pid_by_name(name).map_err(|e| e.to_string())
+            }
+            fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String> {
+                self.sessions
+                    .open(&self.kernel, pid)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_close(&mut self) -> TeardownReport {
+                self.sessions.close()
+            }
+            fn session_status(&self) -> Option<SessionStatus> {
+                self.sessions.status()
+            }
+            fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+                self.sessions
+                    .modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+                self.sessions
+                    .refresh_modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String> {
+                self.sessions
+                    .resolve_module(name)
+                    .cloned()
+                    .map_err(|e| e.to_string())
+            }
+            fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String> {
+                self.sessions
+                    .resolve_export(module, symbol)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+                self.sessions
+                    .read_memory(addr, out)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+                self.sessions
+                    .write_memory(addr, data)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_alloc_region(
+                &mut self,
+                preferred_base: u64,
+                size: usize,
+                protect: u32,
+            ) -> Result<u64, String> {
+                self.sessions
+                    .alloc_region_at(preferred_base, size, protect)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_protect_region(
+                &mut self,
+                base: u64,
+                offset: usize,
+                len: Option<usize>,
+                new_protect: u32,
+            ) -> Result<u32, String> {
+                self.sessions
+                    .protect_region(base, offset, len, new_protect)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_free_region(&mut self, base: u64) -> Result<(), String> {
+                self.sessions.free_region(base).map_err(|e| e.to_string())
+            }
+            fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+                self.sessions.regions().map_err(|e| e.to_string())
+            }
+            fn session_load_module(
+                &mut self,
+                path: &str,
+                mode: InvokeMode,
+                timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                self.sessions
+                    .load_module_with(path, mode, timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_unload_module(
+                &mut self,
+                name: &str,
+                mode: InvokeMode,
+                timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                self.sessions
+                    .unload_module_with(name, mode, timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+                self.sessions
+                    .loaded_modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn lifecycle_launch(
+                &mut self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, String> {
+                Err("lifecycle controller not configured in session-only harness".to_string())
+            }
+            fn lifecycle_attach(
+                &mut self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, String> {
+                Err("lifecycle controller not configured in session-only harness".to_string())
+            }
+            fn lifecycle_load(
+                &mut self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadedModuleReady, String> {
+                Err("lifecycle controller not configured in session-only harness".to_string())
+            }
+            fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+                LifecycleSnapshot {
+                    phase: LifecyclePhase::Idle,
+                    launched_by_controller: false,
+                    pid: None,
+                    primary_tid: None,
+                    creation_time: None,
+                    session: None,
+                    tainted: false,
+                    taint_reason: None,
+                    exit_code: None,
+                    ready_events: Vec::new(),
+                    stop_events: Vec::new(),
+                }
+            }
+            fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+                Vec::new()
+            }
+            fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+                LifecycleTeardownReport {
+                    already_closed: true,
+                    ..LifecycleTeardownReport::default()
+                }
+            }
+            fn lifecycle_cancel(&mut self) -> Result<(), String> {
+                Err("no active lifecycle to cancel".to_string())
+            }
+            fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+                self.mock_fs
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| format!("failed to read '{}': not found", path.display()))
+            }
+            fn write_file_bytes(&mut self, path: &Path, data: &[u8]) -> Result<(), String> {
+                self.mock_fs.insert(path.to_path_buf(), data.to_vec());
+                Ok(())
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+            fn flush_all_streams(&mut self) {}
+        }
+
+        let host_state = Rc::new(RefCell::new(E2eHostState::new()));
+        let host_backend = E2eHostBackend(Rc::clone(&host_state));
+
+        with_mock(host_backend, || {
+            let mut cli = RealSessionCliBackend::new();
+
+            // 1. Open by executable name (auto-appends `.exe` via `nt::process::find_pid_by_name`).
+            assert_eq!(process_with(&mut cli, "sopen TargetApp"), 0);
+            let open_out = cli.take_stdout();
+            assert!(open_out.contains("session opened: pid=4242 cr3=0x0000000142420000"));
+            assert!(open_out.contains("main='TargetApp.exe'"));
+
+            // 2. Module & PE32+ export lookup through real `sys::dump::run` + `pe::ImageRef`.
+            assert_eq!(process_with(&mut cli, "smod kernel32.dll"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("'kernel32.dll' base=0x00007FF820000000 size=0x3000")
+            );
+
+            assert_eq!(process_with(&mut cli, "sexp kernel32.dll!TargetApi"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "kernel32.dll!TargetApi = 0x00007FF820001450\n"
+            );
+
+            // Session aliases are exposed to TREQ commands (`gva`).
+            assert_eq!(process_with(&mut cli, "gva session_cr3"), 0);
+            assert_eq!(cli.take_stdout(), "alias value: 0x142420000\n");
+
+            // 3. Allocate a tracked region, verify listing, protect subrange, write & read hex + file.
+            assert_eq!(process_with(&mut cli, "salloc 0x2000 rw"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("allocated region: base=0x0000020000000000 size=0x2000 protect=rw (0x04)")
+            );
+
+            assert_eq!(process_with(&mut cli, "sallocs"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("[0] base=0x0000020000000000 size=0x2000 protect=rw (0x04)")
+            );
+
+            assert_eq!(
+                process_with(&mut cli, "swrite 0x0000020000000000 48 83 ec 20 c3"),
+                0
+            );
+            assert_eq!(
+                cli.take_stdout(),
+                "wrote 5 byte(s) to 0x0000020000000000\n"
+            );
+
+            assert_eq!(
+                process_with(&mut cli, "sread 0x0000020000000000 5 --compact"),
+                0
+            );
+            assert_eq!(cli.take_stdout(), "hex: 4883ec20c3\n");
+
+            assert_eq!(
+                process_with(&mut cli, r"sread 0x0000020000000000 5 --out C:\dump.bin"),
+                0
+            );
+            assert!(
+                cli.take_stdout()
+                    .contains("read 5 byte(s) from 0x0000020000000000 -> 'C:\\dump.bin'")
+            );
+            assert_eq!(
+                cli.mock_fs.get(Path::new(r"C:\dump.bin")).map(Vec::as_slice),
+                Some([0x48, 0x83, 0xEC, 0x20, 0xC3].as_slice())
+            );
+
+            assert_eq!(
+                process_with(&mut cli, r"swrite 0x0000020000000010 --file C:\dump.bin"),
+                0
+            );
+            assert_eq!(
+                cli.take_stdout(),
+                "wrote 5 byte(s) to 0x0000020000000010\n"
+            );
+
+            assert_eq!(process_with(&mut cli, "sread 0x0000020000000010 5"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "0x0000020000000010: 48 83 ec 20 c3\n"
+            );
+
+            assert_eq!(
+                process_with(&mut cli, "sprot 0x0000020000000000 0 0x1000 rx"),
+                0
+            );
+            assert!(
+                cli.take_stdout()
+                    .contains("protected region: base=0x0000020000000000 old=rw (0x04) new=rx (0x20)")
+            );
+            assert_eq!(
+                host_state.borrow().regions.get(&0x0000_0200_0000_0000),
+                Some(&(0x2000, PAGE_EXECUTE_READ))
+            );
+
+            // 4. Load and unload a DLL via real `LoadLibraryW` / `FreeLibrary` export resolution.
+            assert_eq!(
+                process_with(&mut cli, r"sload C:\plugins\probe.dll --timeout 2000"),
+                0
+            );
+            assert!(
+                cli.take_stdout()
+                    .contains("loaded module: 'probe.dll' handle=0x00007ff910000000")
+            );
+
+            assert_eq!(process_with(&mut cli, "slist loaded"), 0);
+            assert!(cli.take_stdout().contains("loaded modules (1):"));
+
+            assert_eq!(process_with(&mut cli, "sunload probe.dll"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("unloaded module: 'probe.dll' handle=0x00007ff910000000")
+            );
+            assert_eq!(host_state.borrow().freed_dll_handles, vec![0x0000_7FF9_1000_0000]);
+
+            // 5. Free first region explicitly, allocate a second region left open for `sclose`.
+            // Note: `sload` temporarily allocated and freed `0x0000_0200_0001_0000` for the
+            // UTF-16LE DLL path staging buffer, so the second user allocation gets `0x0000_0200_0002_0000`.
+            assert_eq!(process_with(&mut cli, "sfree 0x0000020000000000"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "freed region: base=0x0000020000000000\n"
+            );
+
+            assert_eq!(process_with(&mut cli, "salloc 0x1000 rw"), 0);
+            let alloc2_out = cli.take_stdout();
+            assert!(
+                alloc2_out.contains("base=0x0000020000020000"),
+                "alloc2_out={alloc2_out:?}"
+            );
+            assert_eq!(
+                host_state.borrow().regions.get(&0x0000_0200_0002_0000),
+                Some(&(0x1000, PAGE_READWRITE))
+            );
+
+            // 6. Close frees remaining region deterministically and closes process handle; second close is idempotent.
+            assert_eq!(process_with(&mut cli, "sclose"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "session closed: process_alive=true skipped_remote_ops=false thread_restored=false unloaded_modules=0 freed_regions=1\n"
+            );
+            assert_eq!(
+                host_state.borrow().freed_bases,
+                vec![
+                    0x0000_0200_0001_0000, // sload UTF-16 path staging buffer
+                    0x0000_0200_0000_0000, // explicit sfree
+                    0x0000_0200_0002_0000, // sclose LIFO teardown
+                ]
+            );
+            assert_eq!(host_state.borrow().closed_proc_handles, 1);
+
+            assert_eq!(process_with(&mut cli, "sclose"), 0);
+            assert_eq!(cli.take_stdout(), "session already closed\n");
+
+            assert_eq!(process_with(&mut cli, "sread 0x0000020000020000 4"), 1);
+            assert_eq!(cli.take_stdout(), "sread: no active target session\n");
+
+            // 7. Re-open by numeric PID and complete a framed bridge-mode end-to-end cycle.
+            let bridge_script = concat!(
+                "e1\tsopen 4242\n",
+                "e2\tsmod TargetApp.exe\n",
+                "e3\tsalloc 0x1000 rw\n",
+                "e4\tswrite 0x0000020000030000 cafebabe\n",
+                "e5\tsread 0x0000020000030000 4 --compact\n",
+                "e6\tsclose\n",
+                "e7\texit\n",
+            );
+            let mut reader = Cursor::new(bridge_script.as_bytes());
+            assert_eq!(run_bridge_with(&mut reader, &mut cli), 0);
+            let bridge_out = cli.take_stdout();
+            for expected in [
+                "@hyperrev:begin:e1\nsession opened: pid=4242",
+                "@hyperrev:end:e1:0\n",
+                "@hyperrev:begin:e2\n'TargetApp.exe' base=0x00007FF610000000",
+                "@hyperrev:end:e2:0\n",
+                "@hyperrev:begin:e3\nallocated region: base=0x0000020000030000",
+                "@hyperrev:end:e3:0\n",
+                "@hyperrev:begin:e4\nwrote 4 byte(s) to 0x0000020000030000\n@hyperrev:end:e4:0\n",
+                "@hyperrev:begin:e5\nhex: cafebabe\n@hyperrev:end:e5:0\n",
+                "@hyperrev:begin:e6\nsession closed: process_alive=true skipped_remote_ops=false thread_restored=false unloaded_modules=0 freed_regions=1\n@hyperrev:end:e6:0\n",
+                "@hyperrev:begin:e7\n@hyperrev:end:e7:0\n",
+            ] {
+                assert!(
+                    bridge_out.contains(expected),
+                    "real-session bridge output missing {expected:?}\nfull output:\n{bridge_out}"
+                );
+            }
+            assert_eq!(host_state.borrow().closed_proc_handles, 2);
+            assert!(host_state.borrow().regions.is_empty());
+        });
+    }
+
+    #[test]
+    fn lifecycle_command_help_parse_errors_and_aliases() {
+        let mut backend = MockBackend::new();
+        backend
+            .process_names
+            .insert("target.exe".to_string(), Ok(4242));
+        backend
+            .process_names
+            .insert("1234".to_string(), Ok(4243));
+
+        // 1. Top-level `--help` and grouped `lifecycle` / `lc` / subcommand `-h` help paths.
+        assert_eq!(process_with(&mut backend, "--help"), 0);
+        for sub in [
+            "lifecycle",
+            "lclaunch",
+            "lcattach",
+            "lcload",
+            "lcphase",
+            "lcevents",
+            "lcteardown",
+            "lccancel",
+        ] {
+            assert!(
+                backend.stdout_str().contains(sub),
+                "top-level help missing {sub}"
+            );
+        }
+
+        for help_cmd in [
+            "lifecycle",
+            "lc",
+            "lifecycle -h",
+            "lifecycle --help",
+            "lifecycle launch -h",
+            "lifecycle attach -h",
+            "lifecycle load -h",
+            "lifecycle phase -h",
+            "lifecycle events -h",
+            "lifecycle teardown -h",
+            "lifecycle cancel -h",
+            "lclaunch -h",
+            "launch --help",
+            "lcattach -h",
+            "lcload -h",
+            "lcphase -h",
+            "lcstatus --help",
+            "lcevents -h",
+            "lcteardown -h",
+            "teardown --help",
+            "lccancel -h",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, help_cmd), 0, "help_cmd={help_cmd}");
+            assert!(
+                backend.stdout_str().contains("Usage:"),
+                "help_cmd={help_cmd} output={:?}",
+                backend.stdout_str()
+            );
+        }
+
+        // 2. Parse error cases must return 1 and never invoke lifecycle backend operations.
+        for bad in [
+            "lifecycle bogus",
+            "lc nope",
+            "lclaunch",
+            r#"lclaunch """#,
+            r"lclaunch C:\app.exe --unknown",
+            r"lclaunch C:\app.exe --timeout",
+            r"lclaunch C:\app.exe --timeout nope",
+            r"lclaunch C:\app.exe --timeout 0xffffffff",
+            r"lclaunch C:\app.exe --timeout 100 --timeout 200",
+            r"lclaunch C:\app.exe --stop-timeout 0xffffffff",
+            r"lclaunch C:\app.exe --exit-code nope",
+            r#"lclaunch C:\app.exe --cwd """#,
+            r"lclaunch C:\app.exe --detach-on-close --terminate-on-close",
+            r"lclaunch C:\app.exe --no-job=1",
+            r"lclaunch C:\app.exe --new-console=1",
+            "lcattach",
+            "lcattach 0",
+            "lcattach -5",
+            "lcattach 1 2",
+            "lcattach --pid 0",
+            "lcattach --pid nope",
+            r#"lcattach --name """#,
+            "lcattach --pid 10 --name target.exe",
+            "lcattach --name target.exe extra",
+            "lcattach 4242 --timeout 0xffffffff",
+            "lcattach 4242 --bogus",
+            "lcload",
+            r#"lcload """#,
+            r"lcload C:\a.dll C:\b.dll",
+            r"lcload C:\a.dll --sha256 short",
+            &format!(r"lcload C:\a.dll --sha256 {}", "z".repeat(64)),
+            r"lcload C:\a.dll --ready-timeout 0xffffffff",
+            r"lcload C:\a.dll --timeout 100 --ready-timeout 200",
+            r"lcload C:\a.dll --load-timeout 0xffffffff",
+            r#"lcload C:\a.dll --ready-event """#,
+            r#"lcload C:\a.dll --stop-event """#,
+            r"lcload C:\a.dll --hijack 0",
+            r"lcload C:\a.dll --unknown",
+            "lcphase extra",
+            "lcevents extra",
+            "lcteardown extra",
+            "lccancel extra",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, bad), 1, "bad={bad}");
+            assert_eq!(
+                backend.events,
+                vec![Event::ParseModules],
+                "parse error must not invoke backend for: {bad}"
+            );
+        }
+
+        // 3. Aliases, options, ownership policy flags, and grouped forms dispatch identically.
+        backend.clear_trace();
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"launch C:\Apps\TargetApp.exe --timeout 1200 --cwd C:\Apps --stop-timeout 300 --exit-code 7 --new-console -- --child-flag value"
+            ),
+            0
+        );
+        assert!(backend.events.contains(&Event::LifecycleLaunch {
+            spec: LaunchSpec::new(r"C:\Apps\TargetApp.exe")
+                .with_args(["--child-flag", "value"])
+                .with_working_dir(r"C:\Apps")
+                .with_kill_on_close_job(true)
+                .with_extra_creation_flags(crate::nt::launch::CREATE_NEW_CONSOLE),
+            policy: LifecyclePolicy::terminate_on_close()
+                .with_stop_timeout_ms(300)
+                .with_terminate_exit_code(7),
+            attach_timeout_ms: 1200,
+        }));
+        assert!(
+            backend
+                .stdout_str()
+                .contains("lifecycle launched: phase=SessionReady pid=6060")
+        );
+        assert!(
+            backend
+                .stdout_str()
+                .contains("terminate_on_close=true job=true")
+        );
+
+        // `lcphase` aliases: `lcstatus`, `lcsnapshot`, `lcinfo`, `lifecycle status`, `lc phase`.
+        for cmd in [
+            "lcphase",
+            "lcstatus",
+            "lcsnapshot",
+            "lcinfo",
+            "lifecycle phase",
+            "lifecycle status",
+            "lc snapshot",
+            "lc info",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, cmd), 0, "cmd={cmd}");
+            assert!(backend.stdout_str().contains("phase=SessionReady"));
+            assert!(backend.stdout_str().contains("launched=true pid=6060"));
+        }
+
+        // `lcevents` aliases drain queued events.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcpoll"), 0);
+        assert!(backend.stdout_str().contains("lifecycle events (2):"));
+        assert!(backend.stdout_str().contains("process_launched: pid=6060"));
+        assert!(
+            backend
+                .stdout_str()
+                .contains("session_established: pid=6060")
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lc events"), 0);
+        assert_eq!(backend.stdout_str(), "lifecycle events: none\n");
+
+        // `lifecycle load` with SHA-256, timeouts, custom events, and hijack mode.
+        let sha_hex = "a".repeat(64);
+        let expected_sha = [0xAAu8; 32];
+        backend.clear_trace();
+        assert_eq!(
+            process_with(
+                &mut backend,
+                &format!(
+                    r"lc load C:\mods\agent.dll --sha256 {sha_hex} --ready-timeout 2500 --load-timeout 1500 --ready-event Local\r1 --stop-event Local\s1 --hijack 777"
+                )
+            ),
+            0
+        );
+        assert!(backend.events.contains(&Event::LifecycleLoad {
+            spec: ModuleLoadSpec::new(r"C:\mods\agent.dll")
+                .with_expected_sha256(expected_sha)
+                .with_ready_event_name("Local\\r1")
+                .with_stop_event_name("Local\\s1")
+                .with_invoke_mode(InvokeMode::ThreadHijack { tid: 777 })
+                .with_load_timeout_ms(1500)
+                .with_ready_timeout_ms(2500),
+        }));
+        assert!(backend.stdout_str().contains("lifecycle module ready: 'agent.dll'"));
+        assert!(backend.stdout_str().contains(&format!("sha256={sha_hex}")));
+
+        // `teardown` alias closes launched target with job/terminate policy.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "teardown"), 0);
+        assert!(backend.stdout_str().contains("terminated_target=true job_closed=true"));
+
+        // `lifecycle launch --detach-on-close` sets both `terminate_on_close = false` and `kill_on_close_job = false`.
+        backend.clear_trace();
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"lifecycle launch C:\Apps\TargetApp.exe --detach-on-close arg1 arg2"
+            ),
+            0
+        );
+        assert!(backend.events.contains(&Event::LifecycleLaunch {
+            spec: LaunchSpec::new(r"C:\Apps\TargetApp.exe")
+                .with_args(["arg1", "arg2"])
+                .with_kill_on_close_job(false),
+            policy: LifecyclePolicy::detach_on_close(),
+            attach_timeout_ms: crate::sys::lifecycle::DEFAULT_ATTACH_TIMEOUT_MS,
+        }));
+        assert!(
+            backend
+                .stdout_str()
+                .contains("terminate_on_close=false job=false")
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcclose"), 0);
+        assert!(backend.stdout_str().contains("terminated_target=false job_closed=false"));
+
+        // `lcattach` by PID, hex PID, name, and `--name=1234`.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lc attach 0x1092 --timeout 900"), 0);
+        assert!(backend.events.contains(&Event::LifecycleAttach {
+            target: AttachTarget::Pid(0x1092),
+            attach_timeout_ms: 900,
+        }));
+        assert!(backend.stdout_str().contains("lifecycle attached: phase=SessionReady pid=4242"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lifecycle cancel"), 0);
+        assert_eq!(backend.stdout_str(), "lifecycle wait cancel signaled\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lc stop"), 0);
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcattach --name=1234 -t 750"), 0);
+        assert!(backend.events.contains(&Event::LifecycleAttach {
+            target: AttachTarget::Name("1234".to_string()),
+            attach_timeout_ms: 750,
+        }));
+        assert!(backend.stdout_str().contains("pid=4243"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcteardown"), 0);
+    }
+
+    #[test]
+    fn lifecycle_dispatch_error_cases_and_idempotent_teardown() {
+        let mut backend = MockBackend::new();
+        backend.process_names.insert(
+            "ambig.exe".to_string(),
+            Err("ambiguous process name 'ambig.exe': matched pids 100, 200".to_string()),
+        );
+
+        // 1. Idle queries return 0; operations requiring an active lifecycle return 1.
+        assert_eq!(process_with(&mut backend, "lcphase"), 0);
+        assert!(backend.stdout_str().contains("lifecycle: phase=Idle"));
+        assert!(backend.stdout_str().contains("session: none"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcevents"), 0);
+        assert_eq!(backend.stdout_str(), "lifecycle events: none\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lcload C:\mods\agent.dll"), 1);
+        assert!(backend.stdout_str().contains("invalid lifecycle phase"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lccancel"), 1);
+        assert!(
+            backend
+                .stdout_str()
+                .contains("lccancel: no active lifecycle to cancel")
+        );
+
+        // 2. Teardown on idle closes cleanly, and repeated teardown is idempotent (exit 0).
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcteardown"), 0);
+        assert!(backend.stdout_str().contains("lifecycle teardown:"));
+
+        for _ in 0..2 {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, "lcteardown"), 0);
+            assert_eq!(backend.stdout_str(), "lifecycle already closed\n");
+        }
+
+        // 3. Launch failure faults controller; subsequent launch fails until teardown resets it.
+        backend.lifecycle_launch_err = Some("CreateProcessW failed: win32_error=2".to_string());
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lclaunch C:\missing.exe"), 1);
+        assert!(backend.stdout_str().contains("CreateProcessW failed"));
+        backend.lifecycle_launch_err = None;
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lclaunch C:\Apps\app.exe"), 1);
+        assert!(backend.stdout_str().contains("Faulted"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcteardown"), 0);
+
+        // 4. Attach errors: missing process, ambiguous name.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcattach missing.exe"), 1);
+        assert!(backend.stdout_str().contains("no running process found"));
+        let _ = process_with(&mut backend, "lcteardown");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcattach ambig.exe"), 1);
+        assert!(backend.stdout_str().contains("ambiguous process name"));
+        let _ = process_with(&mut backend, "lcteardown");
+
+        // 5. Successful launch, duplicate launch rejected, load error, cancel -> load canceled/tainted.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lclaunch C:\Apps\app.exe"), 0);
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lclaunch C:\Apps\app2.exe"), 1);
+        assert!(backend.stdout_str().contains("expected Idle"));
+
+        backend.lifecycle_load_err = Some("SHA-256 mismatch".to_string());
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lcload C:\mods\bad.dll"), 1);
+        assert!(backend.stdout_str().contains("lcload: SHA-256 mismatch"));
+        backend.lifecycle_load_err = None;
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lccancel"), 0);
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"lcload C:\mods\agent.dll"), 1);
+        assert!(backend.stdout_str().contains("canceled"));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcphase"), 0);
+        assert!(backend.stdout_str().contains("tainted=true"));
+        assert!(backend.stdout_str().contains("taint_reason:"));
+
+        // 6. Teardown errors (both lifecycle & session) report clear errors and return exit 1;
+        //    subsequent teardown is still idempotent and returns exit 0.
+        backend.lifecycle_teardown_errors = vec!["terminate job: win32_error=5".to_string()];
+        backend.lifecycle_teardown_session_errors =
+            vec!["free region 0x20000000: win32_error=5".to_string()];
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcteardown"), 1);
+        assert!(
+            backend
+                .stdout_str()
+                .contains("lcteardown: error: terminate job: win32_error=5")
+        );
+        assert!(
+            backend
+                .stdout_str()
+                .contains("lcteardown: session error: free region 0x20000000: win32_error=5")
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcteardown"), 0);
+        assert_eq!(backend.stdout_str(), "lifecycle already closed\n");
+    }
+
+    #[test]
+    fn lifecycle_repl_and_bridge_mode_framed_output() {
+        // 1. Interactive REPL flow.
+        let mut repl_backend = MockBackend::new();
+        let repl_input = concat!(
+            "lclaunch C:\\Apps\\TargetApp.exe --timeout 500\n",
+            "lcphase\n",
+            "lcevents\n",
+            "lcload C:\\mods\\agent.dll --timeout 1000\n",
+            "lcphase\n",
+            "lcevents\n",
+            "lcteardown\n",
+            "lcteardown\n",
+            "exit\n",
+        );
+        let mut repl_cursor = Cursor::new(repl_input.as_bytes());
+        run_with(&mut repl_cursor, &mut repl_backend);
+        let repl_out = repl_backend.stdout_str();
+        assert!(repl_out.contains("> lifecycle launched: phase=SessionReady pid=6060"));
+        assert!(repl_out.contains("lifecycle: phase=SessionReady launched=true pid=6060"));
+        assert!(repl_out.contains("process_launched: pid=6060"));
+        assert!(repl_out.contains("lifecycle module ready: 'agent.dll'"));
+        assert!(repl_out.contains("lifecycle: phase=Active launched=true pid=6060"));
+        assert!(repl_out.contains("module_ready: 'agent.dll'"));
+        assert!(repl_out.contains("lifecycle teardown: monitor_joined=true target_alive=true stop_signaled=true"));
+        assert!(repl_out.contains("lifecycle already closed"));
+
+        // 2. Framed bridge mode flow (success `:0` and error `:1` requests).
+        let mut bridge_backend = MockBackend::new();
+        bridge_backend
+            .process_names
+            .insert("target.exe".to_string(), Ok(4242));
+        let bridge_stream = concat!(
+            "l1\tlcattach target.exe --timeout 500\n",
+            "l2\tlcphase\n",
+            "l3\tlcload C:\\mods\\agent.dll --ready-timeout 1000\n",
+            "l4\tlcevents\n",
+            "l5\tlccancel\n",
+            "l6\tlcteardown\n",
+            "l7\tlcteardown\n",
+            "l8\tlcload C:\\mods\\agent.dll\n",
+            "l9\texit\n",
+        );
+        let mut bridge_reader = Cursor::new(bridge_stream.as_bytes());
+        assert_eq!(run_bridge_with(&mut bridge_reader, &mut bridge_backend), 0);
+        let out = bridge_backend.stdout_str();
+        for expected in [
+            "@hyperrev:begin:l1\nlifecycle attached: phase=SessionReady pid=4242",
+            "@hyperrev:end:l1:0\n",
+            "@hyperrev:begin:l2\nlifecycle: phase=SessionReady launched=false pid=4242",
+            "@hyperrev:end:l2:0\n",
+            "@hyperrev:begin:l3\nlifecycle module ready: 'agent.dll'",
+            "@hyperrev:end:l3:0\n",
+            "@hyperrev:begin:l4\nlifecycle events (2):",
+            "@hyperrev:end:l4:0\n",
+            "@hyperrev:begin:l5\nlifecycle wait cancel signaled\n@hyperrev:end:l5:0\n",
+            "@hyperrev:begin:l6\nlifecycle teardown: monitor_joined=true target_alive=true stop_signaled=true",
+            "@hyperrev:end:l6:0\n",
+            "@hyperrev:begin:l7\nlifecycle already closed\n@hyperrev:end:l7:0\n",
+            "@hyperrev:begin:l8\nlcload: invalid lifecycle phase: expected SessionReady or Active, got Closed\n@hyperrev:end:l8:1\n",
+            "@hyperrev:begin:l9\n@hyperrev:end:l9:0\n",
+        ] {
+            assert!(
+                out.contains(expected),
+                "lifecycle bridge output missing {expected:?}\nfull output:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_mock_end_to_end_real_lifecycle_controller_cli_flow() {
+        use std::rc::Rc;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        use shared::hypercall::{HcMemStatus, MemOpResponse};
+        use windows_sys::Win32::Foundation::{
+            ERROR_NO_MORE_FILES, FILETIME, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE,
+        };
+        use windows_sys::core::BOOL;
+
+        use crate::hypercall::{MemOpError, MemOpErrorKind};
+        use crate::nt::launch::{CreatedProcessInfo, LaunchBackend};
+        use crate::nt::process::ProcessBackend;
+        use crate::nt::remote_alloc::{RemoteAllocBackend, RemoteMemoryInfo};
+        use crate::nt::sync::{INFINITE, SyncBackend};
+        use crate::nt::thread::{AlignedContext, ThreadBackend};
+        use crate::sys::lifecycle::{
+            LifecycleBackend, LifecycleController, format_sha256_hex, sha256,
+            test_backend::with_backends,
+        };
+        use crate::sys::process::{ProcessResolveError, ResolvedProcess};
+        use crate::sys::session::{
+            SessionBackend, SessionError, SessionManager, TargetSession, active_session_pid,
+        };
+
+        const TARGET_PID: u32 = 6060;
+        const TARGET_TID: u32 = 6061;
+        const TARGET_CR3: u64 = 0x0000_0001_6060_0000;
+        const WRITER_CR3: u64 = 0x0000_0001_1111_0000;
+        const TARGET_EPROCESS: u64 = 0xFFFF_B400_6060_0000;
+        const TARGET_CREATE_TIME: u64 = 0x01DB_6060_1234_5678;
+        const MAIN_BASE: u64 = 0x0000_7FF6_1000_0000;
+        const KERNEL32_BASE: u64 = 0x0000_7FF8_2000_0000;
+        const LOAD_LIBRARY_W_RVA: u32 = 0x1200;
+        const FREE_LIBRARY_RVA: u32 = 0x1300;
+        const PAGE_SZ: usize = 0x1000;
+
+        const LAUNCH_PROC: HANDLE = core::ptr::without_provenance_mut(0x1010);
+        const ATTACH_PROC: HANDLE = core::ptr::without_provenance_mut(0x1020);
+        const PRIMARY_THREAD: HANDLE = core::ptr::without_provenance_mut(0x2010);
+        const JOB_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x3010);
+        const MOD_SNAP: HANDLE = core::ptr::without_provenance_mut(0x4010);
+        const PROC_SNAP: HANDLE = core::ptr::without_provenance_mut(0x4020);
+
+        fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn write_i32(buf: &mut [u8], off: usize, v: i32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn copy_wide(dst: &mut [u16], s: &str) {
+            dst.fill(0);
+            for (slot, unit) in dst.iter_mut().zip(s.encode_utf16()) {
+                *slot = unit;
+            }
+        }
+        fn build_pe64(machine: u16, exports: &[(&[u8], u32)]) -> Vec<u8> {
+            let mut img = vec![0u8; 0x3000];
+            write_u16(&mut img, 0x00, 0x5A4D);
+            let lfanew = 0x80usize;
+            write_i32(&mut img, 0x3C, lfanew as i32);
+            write_u32(&mut img, lfanew, 0x0000_4550);
+            write_u16(&mut img, lfanew + 0x04, machine);
+            write_u16(&mut img, lfanew + 0x06, 2);
+            write_u16(&mut img, lfanew + 0x14, 0x00F0);
+            write_u16(&mut img, lfanew + 0x16, 0x2022);
+            let opt = lfanew + 0x18;
+            write_u16(&mut img, opt, 0x020B);
+            write_u32(&mut img, opt + 0x38, 0x3000);
+            write_u32(&mut img, opt + 0x3C, 0x0400);
+            write_u32(&mut img, opt + 0x6C, 16);
+            let sec0 = opt + 0x00F0;
+            img[sec0..sec0 + 8].copy_from_slice(b".text\0\0\0");
+            write_u32(&mut img, sec0 + 0x08, 0x1000);
+            write_u32(&mut img, sec0 + 0x0C, 0x1000);
+            write_u32(&mut img, sec0 + 0x24, 0x6000_0020);
+            let sec1 = sec0 + 40;
+            img[sec1..sec1 + 8].copy_from_slice(b".rdata\0\0");
+            write_u32(&mut img, sec1 + 0x08, 0x1000);
+            write_u32(&mut img, sec1 + 0x0C, 0x2000);
+            write_u32(&mut img, sec1 + 0x24, 0x4000_0040);
+            if !exports.is_empty() {
+                let exp_rva = 0x2000usize;
+                write_u32(&mut img, opt + 0x70, exp_rva as u32);
+                write_u32(&mut img, opt + 0x74, 0x0800);
+                let count = exports.len();
+                let funcs_rva = exp_rva + 0x40;
+                let names_rva = funcs_rva + count * 4;
+                let ords_rva = names_rva + count * 4;
+                let mut str_cur = ords_rva + count * 2;
+                write_u32(&mut img, exp_rva + 0x10, 1);
+                write_u32(&mut img, exp_rva + 0x14, count as u32);
+                write_u32(&mut img, exp_rva + 0x18, count as u32);
+                write_u32(&mut img, exp_rva + 0x1C, funcs_rva as u32);
+                write_u32(&mut img, exp_rva + 0x20, names_rva as u32);
+                write_u32(&mut img, exp_rva + 0x24, ords_rva as u32);
+                for (idx, (name, rva)) in exports.iter().enumerate() {
+                    write_u32(&mut img, funcs_rva + idx * 4, *rva);
+                    write_u32(&mut img, names_rva + idx * 4, str_cur as u32);
+                    write_u16(&mut img, ords_rva + idx * 2, idx as u16);
+                    img[str_cur..str_cur + name.len()].copy_from_slice(name);
+                    img[str_cur + name.len()] = 0;
+                    str_cur += name.len() + 1;
+                }
+            }
+            img
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum HostOp {
+            CreateJob,
+            CreateProcess { cmd_line: String, flags: u32 },
+            ResumePrimaryThread,
+            OpenProcess(u32),
+            SetEvent(String),
+            LoadLibrary(String),
+            FreeLibrary(u64),
+            RemoteFree(u64),
+            TerminateProcess(u32),
+            TerminateJob(u32),
+            CloseJob,
+        }
+
+        struct HostLcState {
+            last_error: u32,
+            alive: bool,
+            signal_ready_on_load: bool,
+            modules: Vec<ProcessModule>,
+            mod_cursor: usize,
+            processes: Vec<(u32, String)>,
+            proc_cursor: usize,
+            pages: BTreeMap<u64, [u8; PAGE_SZ]>,
+            local_files: HashMap<String, Vec<u8>>,
+            next_sync_handle: usize,
+            signaled: HashMap<usize, bool>,
+            event_names: HashMap<usize, String>,
+            last_ready_event_handle: Option<usize>,
+            dup_proc_handles: Vec<usize>,
+            regions: BTreeMap<u64, (usize, u32)>,
+            next_alloc_base: u64,
+            next_thread_handle: usize,
+            thread_exits: HashMap<usize, u32>,
+            next_dll_base: u64,
+            ops: Vec<HostOp>,
+        }
+
+        impl HostLcState {
+            fn new() -> Self {
+                let mut st = Self {
+                    last_error: 0,
+                    alive: true,
+                    signal_ready_on_load: true,
+                    modules: vec![
+                        ProcessModule {
+                            base: MAIN_BASE,
+                            size: 0x3000,
+                            name: "TargetApp.exe".to_string(),
+                            path: r"C:\Apps\TargetApp.exe".to_string(),
+                        },
+                        ProcessModule {
+                            base: KERNEL32_BASE,
+                            size: 0x3000,
+                            name: "kernel32.dll".to_string(),
+                            path: r"C:\Windows\System32\kernel32.dll".to_string(),
+                        },
+                    ],
+                    mod_cursor: 0,
+                    processes: vec![(TARGET_PID, "TargetApp.exe".to_string())],
+                    proc_cursor: 0,
+                    pages: BTreeMap::new(),
+                    local_files: HashMap::new(),
+                    next_sync_handle: 0x8000,
+                    signaled: HashMap::new(),
+                    event_names: HashMap::new(),
+                    last_ready_event_handle: None,
+                    dup_proc_handles: Vec::new(),
+                    regions: BTreeMap::new(),
+                    next_alloc_base: 0x0000_0200_0000_0000,
+                    next_thread_handle: 0x6000,
+                    thread_exits: HashMap::new(),
+                    next_dll_base: 0x0000_7FF9_1000_0000,
+                    ops: Vec::new(),
+                };
+                let main_pe = build_pe64(0x8664, &[]);
+                let k32_pe = build_pe64(
+                    0x8664,
+                    &[
+                        (b"LoadLibraryW", LOAD_LIBRARY_W_RVA),
+                        (b"FreeLibrary", FREE_LIBRARY_RVA),
+                    ],
+                );
+                let agent_pe = build_pe64(0x8664, &[]);
+                st.map_image(MAIN_BASE, &main_pe);
+                st.map_image(KERNEL32_BASE, &k32_pe);
+                st.local_files.insert(r"C:\mods\agent.dll".to_string(), agent_pe);
+                st.local_files
+                    .insert(r"C:\mods\bad.dll".to_string(), b"not-pe".to_vec());
+                st.signaled.insert(LAUNCH_PROC.addr(), false);
+                st.signaled.insert(ATTACH_PROC.addr(), false);
+                st
+            }
+
+            fn map_image(&mut self, base: u64, bytes: &[u8]) {
+                for (idx, chunk) in bytes.chunks(PAGE_SZ).enumerate() {
+                    let mut page = [0u8; PAGE_SZ];
+                    page[..chunk.len()].copy_from_slice(chunk);
+                    self.pages.insert(base + (idx as u64) * PAGE_SZ as u64, page);
+                }
+            }
+
+            fn read_wide_z(&self, addr: u64) -> String {
+                let mut units = Vec::new();
+                for i in 0..260u64 {
+                    let va = addr + i * 2;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let Some(page) = self.pages.get(&page_va) else {
+                        break;
+                    };
+                    let u = u16::from_le_bytes([page[off], page[off + 1]]);
+                    if u == 0 {
+                        break;
+                    }
+                    units.push(u);
+                }
+                String::from_utf16_lossy(&units)
+            }
+
+            fn is_proc_handle(&self, addr: usize) -> bool {
+                addr == LAUNCH_PROC.addr()
+                    || addr == ATTACH_PROC.addr()
+                    || self.dup_proc_handles.contains(&addr)
+            }
+        }
+
+        #[derive(Clone)]
+        struct HostLcBackend {
+            inner: Arc<Mutex<HostLcState>>,
+            cv: Arc<Condvar>,
+        }
+
+        impl HostLcBackend {
+            fn new() -> Self {
+                Self {
+                    inner: Arc::new(Mutex::new(HostLcState::new())),
+                    cv: Arc::new(Condvar::new()),
+                }
+            }
+
+            fn take_ops(&self) -> Vec<HostOp> {
+                core::mem::take(&mut self.inner.lock().expect("lock").ops)
+            }
+        }
+
+        impl LaunchBackend for HostLcBackend {
+            fn create_process(
+                &self,
+                _application_name: Option<&str>,
+                command_line: &str,
+                _working_dir: Option<&str>,
+                creation_flags: u32,
+            ) -> Result<CreatedProcessInfo, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                st.alive = true;
+                st.signaled.insert(LAUNCH_PROC.addr(), false);
+                st.ops.push(HostOp::CreateProcess {
+                    cmd_line: command_line.to_string(),
+                    flags: creation_flags,
+                });
+                Ok(CreatedProcessInfo {
+                    process_handle: LAUNCH_PROC,
+                    thread_handle: PRIMARY_THREAD,
+                    pid: TARGET_PID,
+                    primary_tid: TARGET_TID,
+                })
+            }
+
+            fn create_job_object(&self) -> Result<HANDLE, u32> {
+                self.inner.lock().expect("lock").ops.push(HostOp::CreateJob);
+                Ok(JOB_HANDLE)
+            }
+
+            unsafe fn set_job_kill_on_close(&self, _job: HANDLE) -> Result<(), u32> {
+                Ok(())
+            }
+
+            unsafe fn assign_process_to_job(&self, _job: HANDLE, _process: HANDLE) -> Result<(), u32> {
+                Ok(())
+            }
+
+            unsafe fn get_process_creation_time(&self, _process: HANDLE) -> Result<u64, u32> {
+                Ok(TARGET_CREATE_TIME)
+            }
+
+            unsafe fn resume_thread(&self, _thread: HANDLE) -> Result<u32, u32> {
+                self.inner
+                    .lock()
+                    .expect("lock")
+                    .ops
+                    .push(HostOp::ResumePrimaryThread);
+                Ok(1)
+            }
+
+            unsafe fn terminate_process(&self, _process: HANDLE, exit_code: u32) -> Result<(), u32> {
+                let mut st = self.inner.lock().expect("lock");
+                st.ops.push(HostOp::TerminateProcess(exit_code));
+                st.alive = false;
+                st.signaled.insert(LAUNCH_PROC.addr(), true);
+                for &h in &st.dup_proc_handles.clone() {
+                    st.signaled.insert(h, true);
+                }
+                self.cv.notify_all();
+                Ok(())
+            }
+
+            unsafe fn terminate_job_object(&self, _job: HANDLE, exit_code: u32) -> Result<(), u32> {
+                let mut st = self.inner.lock().expect("lock");
+                st.ops.push(HostOp::TerminateJob(exit_code));
+                st.alive = false;
+                st.signaled.insert(LAUNCH_PROC.addr(), true);
+                for &h in &st.dup_proc_handles.clone() {
+                    st.signaled.insert(h, true);
+                }
+                self.cv.notify_all();
+                Ok(())
+            }
+
+            unsafe fn close_handle(&self, handle: HANDLE) -> BOOL {
+                if handle == JOB_HANDLE {
+                    self.inner.lock().expect("lock").ops.push(HostOp::CloseJob);
+                }
+                1
+            }
+        }
+
+        impl SyncBackend for HostLcBackend {
+            fn create_event(
+                &self,
+                _manual_reset: bool,
+                initial_state: bool,
+                name: Option<&str>,
+            ) -> Result<(HANDLE, bool), u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let h = st.next_sync_handle;
+                st.next_sync_handle += 0x10;
+                st.signaled.insert(h, initial_state);
+                if let Some(n) = name {
+                    st.event_names.insert(h, n.to_string());
+                    if n.contains("ready") {
+                        st.last_ready_event_handle = Some(h);
+                    }
+                }
+                Ok((core::ptr::without_provenance_mut(h), false))
+            }
+
+            unsafe fn set_event(&self, handle: HANDLE) -> Result<(), u32> {
+                let mut st = self.inner.lock().expect("lock");
+                st.signaled.insert(handle.addr(), true);
+                if let Some(name) = st.event_names.get(&handle.addr()).cloned() {
+                    st.ops.push(HostOp::SetEvent(name));
+                }
+                self.cv.notify_all();
+                Ok(())
+            }
+
+            unsafe fn reset_event(&self, handle: HANDLE) -> Result<(), u32> {
+                self.inner.lock().expect("lock").signaled.insert(handle.addr(), false);
+                Ok(())
+            }
+
+            unsafe fn wait_for_single_object(
+                &self,
+                handle: HANDLE,
+                timeout_ms: u32,
+            ) -> Result<u32, u32> {
+                // SAFETY: Delegates to `wait_for_multiple_objects` on the same mock.
+                unsafe { self.wait_for_multiple_objects(&[handle], false, timeout_ms) }
+            }
+
+            unsafe fn wait_for_multiple_objects(
+                &self,
+                handles: &[HANDLE],
+                _wait_all: bool,
+                timeout_ms: u32,
+            ) -> Result<u32, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let deadline = if timeout_ms == INFINITE {
+                    None
+                } else {
+                    Some(Instant::now() + Duration::from_millis(u64::from(timeout_ms)))
+                };
+                loop {
+                    for (idx, h) in handles.iter().enumerate() {
+                        let addr = h.addr();
+                        let is_sig = if st.is_proc_handle(addr) {
+                            !st.alive
+                        } else {
+                            *st.signaled.get(&addr).unwrap_or(&false)
+                        };
+                        if is_sig {
+                            return Ok(WAIT_OBJECT_0 + idx as u32);
+                        }
+                    }
+                    match deadline {
+                        None => {
+                            st = self.cv.wait(st).expect("cv wait");
+                        }
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Ok(WAIT_TIMEOUT);
+                            }
+                            let (guard, _) = self.cv.wait_timeout(st, dl - now).expect("cv wait");
+                            st = guard;
+                        }
+                    }
+                }
+            }
+
+            unsafe fn duplicate_handle(
+                &self,
+                _source_handle: HANDLE,
+                _desired_access: u32,
+                _inherit_handle: bool,
+                _options: u32,
+            ) -> Result<HANDLE, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let h = st.next_sync_handle;
+                st.next_sync_handle += 0x10;
+                st.dup_proc_handles.push(h);
+                let alive = st.alive;
+                st.signaled.insert(h, !alive);
+                Ok(core::ptr::without_provenance_mut(h))
+            }
+
+            unsafe fn get_exit_code_process(&self, _handle: HANDLE) -> Result<u32, u32> {
+                let st = self.inner.lock().expect("lock");
+                Ok(if st.alive { STILL_ACTIVE as u32 } else { 0 })
+            }
+
+            unsafe fn close_handle(&self, handle: HANDLE) -> BOOL {
+                let mut st = self.inner.lock().expect("lock");
+                st.signaled.remove(&handle.addr());
+                st.dup_proc_handles.retain(|&h| h != handle.addr());
+                1
+            }
+        }
+
+        impl LifecycleBackend for HostLcBackend {
+            fn read_local_file(&self, path: &Path) -> Result<Vec<u8>, io::Error> {
+                let key = path.to_string_lossy().into_owned();
+                self.inner
+                    .lock()
+                    .expect("lock")
+                    .local_files
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "not found"))
+            }
+
+            fn sleep_ms(&self, _ms: u32) {}
+        }
+
+        impl ProcessBackend for HostLcBackend {
+            fn open_process(&self, _access: u32, _inherit: bool, pid: u32) -> HANDLE {
+                let mut st = self.inner.lock().expect("lock");
+                st.ops.push(HostOp::OpenProcess(pid));
+                if pid == TARGET_PID {
+                    st.alive = true;
+                    st.signaled.insert(ATTACH_PROC.addr(), false);
+                    ATTACH_PROC
+                } else {
+                    st.last_error = 87;
+                    core::ptr::null_mut()
+                }
+            }
+
+            unsafe fn close_handle(&self, _handle: HANDLE) -> BOOL {
+                1
+            }
+
+            unsafe fn get_exit_code_process(&self, _handle: HANDLE, exit_code: &mut u32) -> BOOL {
+                let st = self.inner.lock().expect("lock");
+                *exit_code = if st.alive { STILL_ACTIVE as u32 } else { 0 };
+                1
+            }
+
+            unsafe fn wait_for_single_object(&self, _handle: HANDLE, _timeout_ms: u32) -> u32 {
+                if self.inner.lock().expect("lock").alive {
+                    WAIT_TIMEOUT
+                } else {
+                    WAIT_OBJECT_0
+                }
+            }
+
+            unsafe fn get_process_times(
+                &self,
+                _handle: HANDLE,
+                creation: &mut FILETIME,
+                _exit: &mut FILETIME,
+                _kernel: &mut FILETIME,
+                _user: &mut FILETIME,
+            ) -> BOOL {
+                creation.dwLowDateTime = TARGET_CREATE_TIME as u32;
+                creation.dwHighDateTime = (TARGET_CREATE_TIME >> 32) as u32;
+                1
+            }
+
+            unsafe fn is_wow64_process(&self, _handle: HANDLE, is_wow64: &mut BOOL) -> BOOL {
+                *is_wow64 = 0;
+                1
+            }
+
+            fn get_current_process_id(&self) -> u32 {
+                1000
+            }
+
+            fn create_toolhelp32_snapshot(&self, flags: u32, _pid: u32) -> HANDLE {
+                let mut st = self.inner.lock().expect("lock");
+                if flags == TH32CS_SNAPPROCESS {
+                    st.proc_cursor = 0;
+                    PROC_SNAP
+                } else {
+                    st.mod_cursor = 0;
+                    MOD_SNAP
+                }
+            }
+
+            unsafe fn module32_first_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut MODULEENTRY32W,
+            ) -> BOOL {
+                if snapshot != MOD_SNAP {
+                    return 0;
+                }
+                self.inner.lock().expect("lock").mod_cursor = 0;
+                // SAFETY: Delegates to `module32_next_w` on the same mock.
+                unsafe { self.module32_next_w(snapshot, entry) }
+            }
+
+            unsafe fn module32_next_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut MODULEENTRY32W,
+            ) -> BOOL {
+                if snapshot != MOD_SNAP {
+                    return 0;
+                }
+                let mut st = self.inner.lock().expect("lock");
+                if st.mod_cursor >= st.modules.len() {
+                    st.last_error = ERROR_NO_MORE_FILES;
+                    return 0;
+                }
+                let m = st.modules[st.mod_cursor].clone();
+                st.mod_cursor += 1;
+                entry.modBaseAddr = core::ptr::without_provenance_mut(m.base as usize);
+                entry.modBaseSize = m.size;
+                copy_wide(&mut entry.szModule, &m.name);
+                copy_wide(&mut entry.szExePath, &m.path);
+                1
+            }
+
+            unsafe fn process32_first_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut PROCESSENTRY32W,
+            ) -> BOOL {
+                if snapshot != PROC_SNAP {
+                    return 0;
+                }
+                self.inner.lock().expect("lock").proc_cursor = 0;
+                // SAFETY: Delegates to `process32_next_w` on the same mock.
+                unsafe { self.process32_next_w(snapshot, entry) }
+            }
+
+            unsafe fn process32_next_w(
+                &self,
+                snapshot: HANDLE,
+                entry: &mut PROCESSENTRY32W,
+            ) -> BOOL {
+                if snapshot != PROC_SNAP {
+                    return 0;
+                }
+                let mut st = self.inner.lock().expect("lock");
+                if st.proc_cursor >= st.processes.len() {
+                    st.last_error = ERROR_NO_MORE_FILES;
+                    return 0;
+                }
+                let (pid, name) = st.processes[st.proc_cursor].clone();
+                st.proc_cursor += 1;
+                entry.th32ProcessID = pid;
+                entry.th32ParentProcessID = 4;
+                copy_wide(&mut entry.szExeFile, &name);
+                1
+            }
+
+            fn get_last_error(&self) -> u32 {
+                self.inner.lock().expect("lock").last_error
+            }
+        }
+
+        impl RemoteAllocBackend for HostLcBackend {
+            unsafe fn virtual_alloc_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                size: usize,
+                _alloc_type: u32,
+                protect: u32,
+            ) -> Result<u64, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let base = if address != 0 {
+                    address
+                } else {
+                    let b = st.next_alloc_base;
+                    st.next_alloc_base += ((size as u64).max(0x1000)).next_multiple_of(0x10000);
+                    b
+                };
+                // Demand-zero committed region (pages fault into `st.pages` upon OS read/write).
+                st.regions.insert(base, (size, protect));
+                Ok(base)
+            }
+
+            unsafe fn virtual_protect_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                _size: usize,
+                new_protect: u32,
+            ) -> Result<u32, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let Some((_, (_, prot))) = st
+                    .regions
+                    .iter_mut()
+                    .find(|&(&b, &mut (sz, _))| address >= b && address < b + sz as u64)
+                else {
+                    return Err(487);
+                };
+                let old = *prot;
+                *prot = new_protect;
+                Ok(old)
+            }
+
+            unsafe fn virtual_query_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+            ) -> Result<RemoteMemoryInfo, u32> {
+                let st = self.inner.lock().expect("lock");
+                let Some((&base, &(size, protect))) = st
+                    .regions
+                    .iter()
+                    .find(|&(&b, &(sz, _))| address >= b && address < b + sz as u64)
+                else {
+                    return Err(87);
+                };
+                Ok(RemoteMemoryInfo {
+                    base_address: base,
+                    allocation_base: base,
+                    allocation_protect: protect,
+                    region_size: size,
+                    state: MEM_COMMIT,
+                    protect,
+                    mem_type: MEM_PRIVATE,
+                })
+            }
+
+            unsafe fn virtual_free_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                _size: usize,
+                _free_type: u32,
+            ) -> Result<(), u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let Some((size, _)) = st.regions.remove(&address) else {
+                    return Err(487);
+                };
+                for p in 0..size.div_ceil(PAGE_SZ) {
+                    st.pages.remove(&(address + (p as u64) * PAGE_SZ as u64));
+                }
+                st.ops.push(HostOp::RemoteFree(address));
+                Ok(())
+            }
+
+            unsafe fn read_process_memory(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                out: &mut [u8],
+            ) -> Result<usize, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = address + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    if let Some(page) = st.pages.get(&page_va) {
+                        *slot = page[off];
+                        continue;
+                    }
+                    let committed = st.regions.iter().find_map(|(&b, &(sz, prot))| {
+                        let rounded = sz.next_multiple_of(PAGE_SZ) as u64;
+                        (va >= b && va < b + rounded).then_some(prot)
+                    });
+                    let Some(prot) = committed else {
+                        return Err(299);
+                    };
+                    if (prot & 0xFF) == 0x01 || (prot & 0x100) != 0 {
+                        return Err(998);
+                    }
+                    let page = st.pages.entry(page_va).or_insert([0u8; PAGE_SZ]);
+                    *slot = page[off];
+                }
+                Ok(out.len())
+            }
+
+            unsafe fn write_process_memory(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                data: &[u8],
+            ) -> Result<usize, u32> {
+                let mut st = self.inner.lock().expect("lock");
+                for (i, &byte) in data.iter().enumerate() {
+                    let va = address + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let committed = st.regions.iter().find_map(|(&b, &(sz, prot))| {
+                        let rounded = sz.next_multiple_of(PAGE_SZ) as u64;
+                        (va >= b && va < b + rounded).then_some(prot)
+                    });
+                    if let Some(prot) = committed {
+                        if (prot & 0x100) != 0 || matches!(prot & 0xFF, 0x01 | 0x02) {
+                            return Err(998);
+                        }
+                        let page = st.pages.entry(page_va).or_insert([0u8; PAGE_SZ]);
+                        page[off] = byte;
+                    } else if let Some(page) = st.pages.get_mut(&page_va) {
+                        page[off] = byte;
+                    } else {
+                        return Err(299);
+                    }
+                }
+                Ok(data.len())
+            }
+        }
+
+        impl ThreadBackend for HostLcBackend {
+            fn open_thread(&self, _access: u32, _inherit: bool, _tid: u32) -> Result<HANDLE, u32> {
+                Err(5)
+            }
+            unsafe fn close_handle(&self, _handle: HANDLE) -> BOOL {
+                1
+            }
+            unsafe fn suspend_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Err(5)
+            }
+            unsafe fn resume_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Err(5)
+            }
+            unsafe fn get_thread_context(
+                &self,
+                _handle: HANDLE,
+                _ctx: &mut AlignedContext,
+            ) -> Result<(), u32> {
+                Err(5)
+            }
+            unsafe fn set_thread_context(
+                &self,
+                _handle: HANDLE,
+                _ctx: &AlignedContext,
+            ) -> Result<(), u32> {
+                Err(5)
+            }
+            unsafe fn create_remote_thread(
+                &self,
+                _process: HANDLE,
+                _stack_size: usize,
+                start_address: u64,
+                parameter: u64,
+                _creation_flags: u32,
+            ) -> Result<(HANDLE, u32), u32> {
+                let mut st = self.inner.lock().expect("lock");
+                let h = st.next_thread_handle;
+                st.next_thread_handle += 0x10;
+                let exit_code = if start_address == KERNEL32_BASE + u64::from(LOAD_LIBRARY_W_RVA) {
+                    let path = st.read_wide_z(parameter);
+                    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+                    let base = st.next_dll_base;
+                    st.next_dll_base += 0x10000;
+                    st.ops.push(HostOp::LoadLibrary(path.clone()));
+                    st.modules.push(ProcessModule {
+                        base,
+                        size: 0x3000,
+                        name,
+                        path,
+                    });
+                    if st.signal_ready_on_load
+                        && let Some(ev_h) = st.last_ready_event_handle
+                    {
+                        st.signaled.insert(ev_h, true);
+                        self.cv.notify_all();
+                    }
+                    base as u32
+                } else if start_address == KERNEL32_BASE + u64::from(FREE_LIBRARY_RVA) {
+                    st.ops.push(HostOp::FreeLibrary(parameter));
+                    st.modules.retain(|m| m.base != parameter);
+                    1
+                } else {
+                    0
+                };
+                st.thread_exits.insert(h, exit_code);
+                Ok((core::ptr::without_provenance_mut(h), 7000 + (h as u32)))
+            }
+            unsafe fn wait_for_single_object(
+                &self,
+                _handle: HANDLE,
+                _timeout_ms: u32,
+            ) -> Result<u32, u32> {
+                Ok(WAIT_OBJECT_0)
+            }
+            unsafe fn get_exit_code_thread(&self, handle: HANDLE) -> Result<u32, u32> {
+                Ok(*self
+                    .inner
+                    .lock()
+                    .expect("lock")
+                    .thread_exits
+                    .get(&handle.addr())
+                    .unwrap_or(&0))
+            }
+        }
+
+        impl SessionBackend for HostLcBackend {
+            unsafe fn resolve_process_cr3(
+                &self,
+                _kernel: &KernelState,
+                pid: u32,
+            ) -> Result<ResolvedProcess, ProcessResolveError> {
+                if pid == TARGET_PID {
+                    Ok(ResolvedProcess {
+                        pid,
+                        eprocess: TARGET_EPROCESS,
+                        cr3: TARGET_CR3,
+                        raw_directory_table_base: TARGET_CR3,
+                    })
+                } else {
+                    Err(ProcessResolveError::ProcessNotFound { pid, visited: 0 })
+                }
+            }
+
+            unsafe fn translate_va(&self, cr3: u64, va: u64) -> u64 {
+                if cr3 != TARGET_CR3 {
+                    return 0;
+                }
+                let page_va = va & !(PAGE_SZ as u64 - 1);
+                if self.inner.lock().expect("lock").pages.contains_key(&page_va) {
+                    0x0000_0002_0000_0000 | (va & 0x0FFF_FFFF)
+                } else {
+                    0
+                }
+            }
+
+            unsafe fn mem_read(
+                &self,
+                _writer_cr3: u64,
+                target_cr3: u64,
+                target_addr: u64,
+                out: &mut [u8],
+            ) -> Result<(), MemOpError> {
+                if target_cr3 != TARGET_CR3 {
+                    return Err(MemOpError {
+                        kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+                        status: Some(HcMemStatus::TargetTranslationFailed),
+                        raw_response: MemOpResponse(0),
+                        bytes_transferred: 0,
+                    });
+                }
+                let st = self.inner.lock().expect("lock");
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = target_addr + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let Some(page) = st.pages.get(&page_va) else {
+                        return Err(MemOpError {
+                            kind: MemOpErrorKind::HypervisorStatus(
+                                HcMemStatus::TargetTranslationFailed,
+                            ),
+                            status: Some(HcMemStatus::TargetTranslationFailed),
+                            raw_response: MemOpResponse(0),
+                            bytes_transferred: i,
+                        });
+                    };
+                    *slot = page[off];
+                }
+                Ok(())
+            }
+
+            unsafe fn mem_write(
+                &self,
+                _writer_cr3: u64,
+                target_cr3: u64,
+                target_addr: u64,
+                data: &[u8],
+            ) -> Result<(), MemOpError> {
+                if target_cr3 != TARGET_CR3 {
+                    return Err(MemOpError {
+                        kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+                        status: Some(HcMemStatus::TargetTranslationFailed),
+                        raw_response: MemOpResponse(0),
+                        bytes_transferred: 0,
+                    });
+                }
+                let mut st = self.inner.lock().expect("lock");
+                for (i, &b) in data.iter().enumerate() {
+                    let va = target_addr + i as u64;
+                    let page_va = va & !(PAGE_SZ as u64 - 1);
+                    let off = (va as usize) & (PAGE_SZ - 1);
+                    let Some(page) = st.pages.get_mut(&page_va) else {
+                        return Err(MemOpError {
+                            kind: MemOpErrorKind::HypervisorStatus(
+                                HcMemStatus::TargetTranslationFailed,
+                            ),
+                            status: Some(HcMemStatus::TargetTranslationFailed),
+                            raw_response: MemOpResponse(0),
+                            bytes_transferred: i,
+                        });
+                    };
+                    page[off] = b;
+                }
+                Ok(())
+            }
+
+            fn sleep_ms(&self, _ms: u32) {}
+        }
+
+        // CommandBackend wiring REAL `SessionManager` + REAL `LifecycleController` exactly like `NativeBackend`.
+        struct RealLifecycleCliBackend {
+            sessions: SessionManager,
+            lifecycle: LifecycleController,
+            kernel: KernelState,
+            stdout: Vec<u8>,
+        }
+
+        impl RealLifecycleCliBackend {
+            fn new() -> Self {
+                let mut kernel = KernelState::new();
+                kernel.curr_cr3 = WRITER_CR3;
+                Self {
+                    sessions: SessionManager::new(),
+                    lifecycle: LifecycleController::new(),
+                    kernel,
+                    stdout: Vec::new(),
+                }
+            }
+
+            fn take_stdout(&mut self) -> String {
+                String::from_utf8(core::mem::take(&mut self.stdout))
+                    .expect("CLI stdout must be valid UTF-8")
+            }
+
+            fn active_session(&self) -> Option<&TargetSession> {
+                if let Some(s) = self.sessions.active() {
+                    Some(s)
+                } else if self.lifecycle.phase() != LifecyclePhase::TargetExited {
+                    self.lifecycle.session()
+                } else {
+                    None
+                }
+            }
+
+            fn active_session_mut(&mut self) -> Option<&mut TargetSession> {
+                if self.sessions.is_open() {
+                    self.sessions.active_mut()
+                } else if self.lifecycle.phase() != LifecyclePhase::TargetExited {
+                    self.lifecycle.session_mut()
+                } else {
+                    None
+                }
+            }
+        }
+
+        impl CommandBackend for RealLifecycleCliBackend {
+            fn curr_cr3(&mut self) -> u64 {
+                WRITER_CR3
+            }
+            fn translate_va(&mut self, _cr3: u64, _va: u64) -> u64 {
+                0
+            }
+            fn phys_copy(&mut self, _s: u64, _d: u64, _n: u64) -> bool {
+                false
+            }
+            fn virt_copy(&mut self, _sc: u64, _sv: u64, _dc: u64, _dv: u64, _n: u64) -> bool {
+                false
+            }
+            fn hide_page(&mut self, _gpa: u64) -> bool {
+                false
+            }
+            fn rem_heap_size(&mut self) -> usize {
+                0
+            }
+            fn flush_logs(&mut self, _out: &mut [LogEntry]) -> usize {
+                0
+            }
+            fn parse_modules(&mut self) {}
+            fn kernel_state(&self) -> &KernelState {
+                &self.kernel
+            }
+            fn ensure_hooks_init(&mut self) -> bool {
+                false
+            }
+            fn hook_install(&mut self, _va: usize, _pre: &[u8], _post: &[u8], _mon: bool) -> bool {
+                false
+            }
+            fn hook_remove(&mut self, _va: usize) -> bool {
+                false
+            }
+            fn dump_to_disk(&mut self, _path: &Path, _mod_va: u64) -> bool {
+                false
+            }
+            fn script_compile(&mut self, _src: &str, _aliases: &super::alias::AliasMap) -> Vec<u8> {
+                Vec::new()
+            }
+            fn script_compile_file(
+                &mut self,
+                _path: &Path,
+                _aliases: &super::alias::AliasMap,
+            ) -> Vec<u8> {
+                Vec::new()
+            }
+            fn resolve_process_name(&mut self, name: &str) -> Result<u32, String> {
+                crate::nt::process::find_pid_by_name(name).map_err(|e| e.to_string())
+            }
+            fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String> {
+                self.sessions
+                    .open(&self.kernel, pid)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_close(&mut self) -> TeardownReport {
+                self.sessions.close()
+            }
+            fn session_status(&self) -> Option<SessionStatus> {
+                self.active_session().map(TargetSession::status)
+            }
+            fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                Ok(s.modules().to_vec())
+            }
+            fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.refresh_modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.resolve_module(name)
+                    .cloned()
+                    .ok_or_else(|| SessionError::ModuleNotFound { name: name.to_owned() }.to_string())
+            }
+            fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.resolve_export(module, symbol).map_err(|e| e.to_string())
+            }
+            fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.read_memory(addr, out).map_err(|e| e.to_string())
+            }
+            fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.write_memory(addr, data).map_err(|e| e.to_string())
+            }
+            fn session_alloc_region(
+                &mut self,
+                preferred_base: u64,
+                size: usize,
+                protect: u32,
+            ) -> Result<u64, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.alloc_region_at(preferred_base, size, protect)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_protect_region(
+                &mut self,
+                base: u64,
+                offset: usize,
+                len: Option<usize>,
+                new_protect: u32,
+            ) -> Result<u32, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.protect_region(base, offset, len, new_protect)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_free_region(&mut self, base: u64) -> Result<(), String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.free_region(base).map_err(|e| e.to_string())
+            }
+            fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                Ok(s.region_snapshots())
+            }
+            fn session_load_module(
+                &mut self,
+                path: &str,
+                mode: InvokeMode,
+                timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.load_module_with(path, mode, timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_unload_module(
+                &mut self,
+                name: &str,
+                mode: InvokeMode,
+                timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.unload_module_with(name, mode, timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                Ok(s.loaded_modules().to_vec())
+            }
+            fn lifecycle_launch(
+                &mut self,
+                spec: &LaunchSpec,
+                policy: LifecyclePolicy,
+                attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, String> {
+                let _ = self.lifecycle.reset_if_closed();
+                self.lifecycle
+                    .launch_and_establish(&self.kernel, spec, policy, attach_timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn lifecycle_attach(
+                &mut self,
+                target: &AttachTarget,
+                attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, String> {
+                let _ = self.lifecycle.reset_if_closed();
+                self.lifecycle
+                    .attach_and_establish(&self.kernel, target, attach_timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn lifecycle_load(
+                &mut self,
+                spec: &ModuleLoadSpec,
+            ) -> Result<LoadedModuleReady, String> {
+                self.lifecycle
+                    .load_and_await_ready(spec)
+                    .map_err(|e| e.to_string())
+            }
+            fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+                self.lifecycle.snapshot()
+            }
+            fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+                self.lifecycle.poll_events()
+            }
+            fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+                self.lifecycle.teardown()
+            }
+            fn lifecycle_cancel(&mut self) -> Result<(), String> {
+                let Some(handle) = self.lifecycle.cancel_handle() else {
+                    return Err("no active lifecycle to cancel".to_string());
+                };
+                handle.cancel().map_err(|e| e.to_string())
+            }
+            fn read_file_bytes(&mut self, _path: &Path) -> Result<Vec<u8>, String> {
+                Err("unused".to_string())
+            }
+            fn write_file_bytes(&mut self, _path: &Path, _data: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+            fn flush_all_streams(&mut self) {}
+        }
+
+        let host = HostLcBackend::new();
+        let agent_sha = format_sha256_hex(&sha256(
+            host.inner
+                .lock()
+                .expect("lock")
+                .local_files
+                .get(r"C:\mods\agent.dll")
+                .expect("agent bytes"),
+        ));
+
+        with_backends(Arc::new(host.clone()), Rc::new(host.clone()), || {
+            let mut cli = RealLifecycleCliBackend::new();
+
+            // 1. Launch target with default controller ownership (kill-on-close job + terminate policy)
+            //    and child arguments passed after `--`.
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    r"lclaunch C:\Apps\TargetApp.exe --timeout 500 --stop-timeout 10 -- --child-opt 1"
+                ),
+                0
+            );
+            let out = cli.take_stdout();
+            assert!(out.contains("lifecycle launched: phase=SessionReady pid=6060"));
+            assert!(out.contains("terminate_on_close=true job=true"));
+            assert!(cli.lifecycle.has_kill_on_close_job());
+
+            let launch_ops = host.take_ops();
+            assert!(launch_ops.contains(&HostOp::CreateJob));
+            assert!(launch_ops.iter().any(|op| matches!(
+                op,
+                HostOp::CreateProcess { cmd_line, .. } if cmd_line.contains("--child-opt")
+            )));
+            assert!(launch_ops.contains(&HostOp::ResumePrimaryThread));
+            assert!(
+                !launch_ops.iter().any(|op| matches!(op, HostOp::OpenProcess(_))),
+                "launch must open session via open_with_handle without OpenProcess"
+            );
+
+            // 2. Session commands seamlessly inspect and mutate the lifecycle-owned session.
+            assert_eq!(process_with(&mut cli, "gva session_cr3"), 0);
+            assert_eq!(cli.take_stdout(), "alias value: 0x160600000\n");
+
+            assert_eq!(process_with(&mut cli, "salloc 0x1000 rw"), 0);
+            let alloc_out = cli.take_stdout();
+            assert!(alloc_out.contains("allocated region: base=0x0000020000000000"));
+            assert_eq!(
+                process_with(&mut cli, "swrite 0x0000020000000000 deadbeef"),
+                0
+            );
+            let _ = cli.take_stdout();
+            assert_eq!(
+                process_with(&mut cli, "sread 0x0000020000000000 4 --compact"),
+                0
+            );
+            assert_eq!(cli.take_stdout(), "hex: deadbeef\n");
+
+            // 3. Local pre-validation errors fail with exit 1 without leaving SessionReady.
+            assert_eq!(process_with(&mut cli, r"lcload C:\mods\bad.dll"), 1);
+            assert!(cli.take_stdout().contains("PE32+ x64 validation"));
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    &format!(r"lcload C:\mods\agent.dll --sha256 {}", "0".repeat(64))
+                ),
+                1
+            );
+            assert!(cli.take_stdout().contains("SHA-256 mismatch"));
+
+            // 4. Valid `lcload` with matching SHA-256 and named ready/stop events reaches Active.
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    &format!(
+                        r"lcload C:\mods\agent.dll --sha256 {agent_sha} --ready-event Local\cli_ready --stop-event Local\cli_stop --ready-timeout 1000"
+                    )
+                ),
+                0
+            );
+            let load_out = cli.take_stdout();
+            assert!(load_out.contains("lifecycle module ready: 'agent.dll'"));
+            assert!(load_out.contains("ready_event='Local\\cli_ready'"));
+            assert!(load_out.contains("stop_event='Local\\cli_stop'"));
+
+            assert_eq!(process_with(&mut cli, "lcphase"), 0);
+            let phase_out = cli.take_stdout();
+            assert!(phase_out.contains("lifecycle: phase=Active launched=true pid=6060"));
+            assert!(phase_out.contains("stop_events (1): Local\\cli_stop"));
+
+            assert_eq!(process_with(&mut cli, "lcevents"), 0);
+            let ev_out = cli.take_stdout();
+            assert!(ev_out.contains("process_launched: pid=6060"));
+            assert!(ev_out.contains("session_established: pid=6060"));
+            assert!(ev_out.contains("module_ready: 'agent.dll'"));
+
+            // 5. Teardown signals stop event, unloads DLL, frees region, and terminates + closes job.
+            let _ = host.take_ops();
+            assert_eq!(process_with(&mut cli, "lcteardown"), 0);
+            let td_out = cli.take_stdout();
+            assert!(td_out.contains(
+                "lifecycle teardown: monitor_joined=true target_alive=true stop_signaled=true stop_wait=timeout terminated_target=true job_closed=true"
+            ));
+            assert!(td_out.contains("unloaded_modules=1 freed_regions=1"));
+            assert_eq!(active_session_pid(), None);
+
+            let td_ops = host.take_ops();
+            assert!(td_ops.contains(&HostOp::SetEvent("Local\\cli_stop".to_string())));
+            assert!(td_ops.iter().any(|op| matches!(op, HostOp::FreeLibrary(_))));
+            assert!(td_ops.contains(&HostOp::RemoteFree(0x0000_0200_0000_0000)));
+            assert!(td_ops.contains(&HostOp::TerminateJob(1)));
+            assert!(td_ops.contains(&HostOp::CloseJob));
+
+            // Second teardown is strictly idempotent with zero backend ops.
+            assert_eq!(process_with(&mut cli, "lcteardown"), 0);
+            assert_eq!(cli.take_stdout(), "lifecycle already closed\n");
+            assert!(host.take_ops().is_empty());
+
+            // 6. Attach by name + `lccancel` + ready wait cancellation -> taint + detach teardown.
+            host.inner.lock().expect("lock").signal_ready_on_load = false;
+            assert_eq!(process_with(&mut cli, "lcattach TargetApp --timeout 500"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("lifecycle attached: phase=SessionReady pid=6060")
+            );
+            assert_eq!(process_with(&mut cli, "lccancel"), 0);
+            assert_eq!(cli.take_stdout(), "lifecycle wait cancel signaled\n");
+
+            assert_eq!(
+                process_with(&mut cli, r"lcload C:\mods\agent.dll --ready-timeout 500"),
+                1
+            );
+            assert!(cli.take_stdout().contains("canceled"));
+
+            assert_eq!(process_with(&mut cli, "lcphase"), 0);
+            let fault_phase = cli.take_stdout();
+            assert!(fault_phase.contains("phase=Faulted"));
+            assert!(fault_phase.contains("tainted=true"));
+
+            let _ = host.take_ops();
+            assert_eq!(process_with(&mut cli, "lcteardown"), 0);
+            let detach_td = cli.take_stdout();
+            assert!(detach_td.contains("terminated_target=false job_closed=false"));
+            assert!(detach_td.contains("skipped_tainted=true"));
+            let detach_ops = host.take_ops();
+            assert!(!detach_ops.iter().any(|op| matches!(
+                op,
+                HostOp::FreeLibrary(_) | HostOp::TerminateProcess(_) | HostOp::TerminateJob(_)
+            )));
+            host.inner.lock().expect("lock").signal_ready_on_load = true;
+
+            // 7. Launch with `--detach-on-close` creates no job and leaves process running on teardown.
+            let _ = host.take_ops();
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    r"lclaunch C:\Apps\TargetApp.exe --detach-on-close --timeout 500"
+                ),
+                0
+            );
+            let _ = cli.take_stdout();
+            assert!(!cli.lifecycle.has_kill_on_close_job());
+            assert!(!host.take_ops().contains(&HostOp::CreateJob));
+            assert_eq!(process_with(&mut cli, "lcteardown"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("terminated_target=false job_closed=false")
+            );
+            assert!(!host.take_ops().iter().any(|op| matches!(
+                op,
+                HostOp::TerminateProcess(_) | HostOp::TerminateJob(_) | HostOp::CloseJob
+            )));
+
+            // 8. Launch with `--no-job --exit-code 42` uses duplicated terminate handle on teardown.
+            let _ = host.take_ops();
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    r"lclaunch C:\Apps\TargetApp.exe --no-job --exit-code 42 --timeout 500"
+                ),
+                0
+            );
+            let _ = cli.take_stdout();
+            assert!(!cli.lifecycle.has_kill_on_close_job());
+            assert!(!host.take_ops().contains(&HostOp::CreateJob));
+            assert_eq!(process_with(&mut cli, "lcteardown"), 0);
+            assert!(
+                cli.take_stdout()
+                    .contains("terminated_target=true job_closed=false")
+            );
+            assert!(host.take_ops().contains(&HostOp::TerminateProcess(42)));
+
+            // 9. Framed bridge-mode end-to-end flow driving real `LifecycleController`.
+            let bridge_script = format!(
+                concat!(
+                    "lc1\tlclaunch C:\\Apps\\TargetApp.exe --timeout 500 --stop-timeout 0\n",
+                    "lc2\tlcload C:\\mods\\agent.dll --sha256 {sha} --ready-timeout 1000\n",
+                    "lc3\tlcphase\n",
+                    "lc4\tlcevents\n",
+                    "lc5\tlcteardown\n",
+                    "lc6\tlcteardown\n",
+                    "lc7\texit\n",
+                ),
+                sha = agent_sha
+            );
+            let mut reader = Cursor::new(bridge_script.as_bytes());
+            assert_eq!(run_bridge_with(&mut reader, &mut cli), 0);
+            let bridge_out = cli.take_stdout();
+            for expected in [
+                "@hyperrev:begin:lc1\nlifecycle launched: phase=SessionReady pid=6060",
+                "@hyperrev:end:lc1:0\n",
+                "@hyperrev:begin:lc2\nlifecycle module ready: 'agent.dll'",
+                "@hyperrev:end:lc2:0\n",
+                "@hyperrev:begin:lc3\nlifecycle: phase=Active launched=true pid=6060",
+                "@hyperrev:end:lc3:0\n",
+                "@hyperrev:begin:lc4\nlifecycle events (",
+                "@hyperrev:end:lc4:0\n",
+                "@hyperrev:begin:lc5\nlifecycle teardown: monitor_joined=true target_alive=true stop_signaled=true",
+                "@hyperrev:end:lc5:0\n",
+                "@hyperrev:begin:lc6\nlifecycle already closed\n@hyperrev:end:lc6:0\n",
+                "@hyperrev:begin:lc7\n@hyperrev:end:lc7:0\n",
+            ] {
+                assert!(
+                    bridge_out.contains(expected),
+                    "real-lifecycle bridge output missing {expected:?}\nfull output:\n{bridge_out}"
+                );
+            }
+            assert_eq!(active_session_pid(), None);
+        });
     }
 }
