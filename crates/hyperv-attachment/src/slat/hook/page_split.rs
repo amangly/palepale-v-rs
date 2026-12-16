@@ -556,8 +556,10 @@ mod tests {
         assert_eq!(state.hidden_pages.capacity(), 0);
         assert!(state.split_exec_grants.is_empty());
         assert_eq!(state.split_exec_grants.capacity(), 0);
+        assert!(state.retired_pts.is_empty());
         drop(state);
         assert_eq!(HOOKS.active_hook_count(), 0);
+        assert_eq!(HOOKS.retired_pt_count(), 0);
     }
 
     /// Independent literal architectural grant-execute expectation (never calling production
@@ -994,6 +996,7 @@ mod tests {
                         gpa: hooked_gpa,
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
+                        shadow_owned: false,
                     }),
                     Ok(())
                 );
@@ -1158,6 +1161,7 @@ mod tests {
                         gpa: hooked_gpa,
                         original_hpa: 0x30_0000,
                         shadow_hpa: 0x40_0000,
+                        shadow_owned: false,
                     }),
                     Ok(())
                 );
@@ -1250,21 +1254,25 @@ mod tests {
                     gpa: 0,
                     original_hpa: 0x1000,
                     shadow_hpa: 0x2000,
+                    shadow_owned: false,
                 };
                 let e_zero_unaligned = HookInfo {
                     gpa: 0x0ABC,
                     original_hpa: 0x3000,
                     shadow_hpa: 0x4000,
+                    shadow_owned: false,
                 };
                 let e_dup_1 = HookInfo {
                     gpa: hooked_gpa | 0x0123,
                     original_hpa: 0x5000,
                     shadow_hpa: 0x6000,
+                    shadow_owned: false,
                 };
                 let e_dup_2 = HookInfo {
                     gpa: hooked_gpa | 0x0FFF,
                     original_hpa: 0x7000,
                     shadow_hpa: 0x8000,
+                    shadow_owned: false,
                 };
 
                 let mut state = HookState::new();
@@ -1752,6 +1760,7 @@ mod tests {
                         gpa: hooked_gpa,
                         original_hpa: 0x90_0000,
                         shadow_hpa: 0xA0_0000,
+                        shadow_owned: false,
                     }),
                     Ok(())
                 );
@@ -1852,6 +1861,7 @@ mod tests {
                         gpa: hooked_gpa,
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
+                        shadow_owned: false,
                     }),
                     Ok(())
                 );
@@ -2429,6 +2439,7 @@ mod tests {
                             gpa: hooked_gpa,
                             original_hpa: 0x1000,
                             shadow_hpa: 0x2000,
+                            shadow_owned: false,
                         }),
                         Ok(())
                     );
@@ -2493,6 +2504,7 @@ mod tests {
                         gpa: hooked_gpa,
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
+                        shadow_owned: false,
                     }),
                     Ok(())
                 );

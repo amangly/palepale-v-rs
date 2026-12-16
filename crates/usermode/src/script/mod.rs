@@ -1686,7 +1686,7 @@ mod tests {
         );
         assert_eq!(
             monitor_bytes,
-            crate::hook::encode::encode_monitor_stub().to_vec()
+            crate::hook::encode::encode_monitor_stub(0x08A3_B55C_7927).to_vec()
         );
 
         // Case-sensitive alias miss: wrong case leaves original `limp` line, failing assembly.

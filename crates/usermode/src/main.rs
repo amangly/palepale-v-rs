@@ -22,19 +22,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use shared::log::LogEntry;
+use usermode::cmd::lifecycle::LifecycleCommandError;
 use usermode::cmd::{self, CommandBackend};
 use usermode::hook::{HookArena, HookManager, Shadow};
 use usermode::hypercall;
 use usermode::nt::launch::LaunchSpec;
-use usermode::nt::process::ProcessModule;
+use usermode::nt::process::{InspectedProcess, ProcessModule};
 use usermode::nt::thread::AlignedContext;
 use usermode::script;
 use usermode::startup::{self, StartupMode};
 use usermode::sys;
 use usermode::sys::kernel::KernelState;
 use usermode::sys::lifecycle::{
-    AttachTarget, LifecycleCancelHandle, LifecycleController, LifecycleEvent, LifecyclePhase,
-    LifecyclePolicy, LifecycleSnapshot, LifecycleTeardownReport, LoadedModuleReady, ModuleLoadSpec,
+    AttachDryRunPlan, AttachTarget, LaunchDryRunPlan, LifecycleCancelHandle, LifecycleController,
+    LifecycleEvent, LifecyclePhase, LifecyclePolicy, LifecycleSnapshot, LifecycleTeardownReport,
+    LoadDryRunPlan, LoadedModuleReady, ModuleLoadSpec, SharedLifecycleCancel,
 };
 use usermode::sys::session::{
     InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionError, SessionManager, SessionStatus,
@@ -71,10 +73,10 @@ const BRIDGE_READY_BANNER: &[u8] = b"@hyperrev:ready:1\n";
 /// (`docs/PORTING.md` §5 #2, #16, and #71; `docs/LIFETIMES.tsv`).
 ///
 /// Field declaration order is load-bearing because Rust drops struct fields top-to-bottom:
-/// 1. `hooks` drops first, removing all active target and overflow SLAT shadow hooks before
-///    freeing their backing pages.
-/// 2. `arena` drops second, removing the `ntoskrnl` `Pad` shadow hook and freeing its backing
-///    page only after no active hook jumps into it.
+/// 1. `hooks` drops first, removing all active target and overflow SLAT shadow hooks (so Ring -1
+///    schedules deferred epoch-acked reclamation of their hidden-heap shadow pages).
+/// 2. `arena` drops second, removing the `ntoskrnl` `Pad` shadow hook only after no active hook
+///    jumps into it.
 /// 3. `sessions` drops third, deterministically closing any standalone target-process session
 ///    (restoring suspended threads, unloading recorded DLLs LIFO, releasing remote regions LIFO,
 ///    and closing OS handles).
@@ -151,6 +153,19 @@ pub trait MainBackend {
     /// Configures `stdin`, `stdout`, and `stderr` for binary mode (`_O_BINARY` on Windows).
     fn configure_binary_stdio(&mut self) -> bool;
 
+    /// Loads the per-boot 48-bit hypercall key from the volatile (`BS | RT`) UEFI runtime
+    /// variable (read-only at OS runtime per UEFI Spec §8.2) and initializes the process-global
+    /// runtime key before any hypercall is issued.
+    fn init_boot_key(&mut self) -> Result<u64, String>;
+
+    /// Issues `HcType::BindSession` (`15`) to bind (or re-bind) this controller's guest `CR3`
+    /// in Ring -1.
+    fn bind_session(&mut self) -> bool;
+
+    /// Issues best-effort `HcType::UnbindSession` (`16`) on clean exit to clear Ring -1's
+    /// `BOUND_CR3` back to `0` after `AppState` has dropped.
+    fn unbind_session(&mut self) -> bool;
+
     /// Executes the Ring -1 attachment presence probe (`HcType::Test`).
     fn probe_test(&mut self) -> u64;
 
@@ -224,9 +239,13 @@ struct TrackedHook {
 ///   (`FALSE`) so Windows terminates the process only after all SLAT hooks are disarmed.
 /// - Residual limitations:
 ///   1. `AppState::drop` is still bypassed once Windows invokes `ExitProcess` after `FALSE`
-///      returns; the OS reclaims the locked shadow virtual pages once SLAT hooks are disarmed.
+///      returns; live shadow pages reside in Ring -1's hidden heap (reclaimed after `hook_remove`
+///      + shootdown ack) rather than usermode `VirtualAlloc`, so process exit cannot free live
+///      `SHADOW` backing frames out from under active SLAT PTEs.
 ///   2. Windows imposes a bounded timeout (~5s) on `CTRL_CLOSE_EVENT` / `CTRL_LOGOFF_EVENT` /
-///      `CTRL_SHUTDOWN_EVENT` and never invokes console handlers on `TerminateProcess`.
+///      `CTRL_SHUTDOWN_EVENT` and never invokes console handlers on `TerminateProcess` (under
+///      `TerminateProcess`, installed hooks remain active in Ring -1 hidden-heap pages until
+///      explicitly removed rather than dangling on freed usermode PFNs).
 ///   3. If normal `AppState::drop` races with a late control event before [`NativeConsoleCtrlGuard`]
 ///      unregisters the handler, `hypercall::hook_remove(gpa)` may run twice for the same GPA;
 ///      `hyperv-attachment`'s `slat::hook::remove` acquires `HOOKS.write()` and treats absent
@@ -1320,12 +1339,12 @@ where
         return false;
     }
 
-    arena.init_with(kernel, read_mem, |curr_cr3, page_va, off, patch| {
+    arena.init_with(kernel, read_mem, |kernel_cr3, page_va, off, patch| {
         if is_hook_registry_tearing_down() {
             return None;
         }
 
-        let (shadow, pad_gpa) = create_shadow(curr_cr3, page_va, off, patch)?;
+        let (shadow, pad_gpa) = create_shadow(kernel_cr3, page_va, off, patch)?;
 
         let mut reg = lock_hook_registry();
         if reg.tearing_down {
@@ -1353,9 +1372,9 @@ unsafe fn init_arena_tracked(arena: &mut HookArena, kernel: &KernelState) -> boo
             // SAFETY: Forwarded from caller's hypervisor/kernel contract.
             unsafe { kernel.read_bytes_curr(va, out) }
         },
-        |curr_cr3, page_va, off, patch| {
+        |kernel_cr3, page_va, off, patch| {
             // SAFETY: Forwarded from caller's hypervisor/SLAT contract.
-            let shadow = unsafe { Shadow::create(curr_cr3, page_va, off, patch) }?;
+            let shadow = unsafe { Shadow::create(kernel_cr3, page_va, off, patch) }?;
             let pad_gpa = shadow.gpa();
             Some((shadow, pad_gpa))
         },
@@ -1570,8 +1589,9 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
     }
 
     fn phys_copy(&mut self, src_phys: u64, dest_phys: u64, size: u64) -> bool {
-        // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
-        unsafe { hypercall::phys_copy(src_phys, dest_phys, size) }
+        // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract;
+        // routes strictly through guarded `HcType::MemRead` + `HcType::MemWrite`.
+        unsafe { hypercall::mem_copy_phys(src_phys, dest_phys, size) }
     }
 
     fn virt_copy(
@@ -1582,8 +1602,9 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
         dest_va: u64,
         size: u64,
     ) -> bool {
-        // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
-        unsafe { hypercall::virt_copy(src_cr3, src_va, dest_cr3, dest_va, size) }
+        // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract;
+        // routes strictly through guarded `HcType::MemRead` + `HcType::MemWrite`.
+        unsafe { hypercall::mem_copy_virt(src_cr3, src_va, dest_cr3, dest_va, size) }
     }
 
     fn hide_page(&mut self, target_gpa: u64) -> bool {
@@ -1597,11 +1618,10 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
     }
 
     fn flush_logs(&mut self, out: &mut [LogEntry]) -> usize {
-        let count = u16::try_from(out.len()).unwrap_or(u16::MAX);
-        let ptr = out.as_mut_ptr();
-        // SAFETY: `out` is a live, 8-byte-aligned, zero-initialized slice of `LogEntry`
-        // with `usize::from(count) <= out.len()`, and caller upholds the hypervisor contract.
-        unsafe { hypercall::flush_logs(ptr, count) }
+        // SAFETY: `out` is a live, 8-byte-aligned, zero-initialized normal usermode slice of
+        // `LogEntry`; `flush_logs_slice` pre-touches every 4 KiB page before issuing the
+        // hypercall, and caller upholds the hypervisor contract.
+        unsafe { hypercall::flush_logs_slice(out) }
     }
 
     fn parse_modules(&mut self) {
@@ -1625,7 +1645,7 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
     }
 
     fn hook_install(&mut self, target_va: usize, pre: &[u8], post: &[u8], monitor: bool) -> bool {
-        let curr_cr3 = self.kernel.curr_cr3;
+        let kernel_cr3 = self.kernel.kernel_cr3;
         let kernel: &KernelState = self.kernel;
         hook_install_tracked_with(
             self.hooks,
@@ -1640,12 +1660,12 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
             },
             |page_va| {
                 // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
-                unsafe { hypercall::translate_va(curr_cr3, page_va) }
+                unsafe { hypercall::translate_va(kernel_cr3, page_va) }
             },
             |page_va, page_gpa, off, patch| {
                 // SAFETY: Forwarded from `TrackedNativeCommandBackend::new` caller contract.
                 let shadow =
-                    unsafe { Shadow::create_for_gpa(curr_cr3, page_va, page_gpa, off, patch) }?;
+                    unsafe { Shadow::create_for_gpa(kernel_cr3, page_va, page_gpa, off, patch) }?;
                 let gpa = shadow.gpa();
                 Some((shadow, gpa))
             },
@@ -1893,20 +1913,20 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
         spec: &LaunchSpec,
         policy: LifecyclePolicy,
         attach_timeout_ms: u32,
-    ) -> Result<LifecycleSnapshot, String> {
+    ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
         if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
-            return Err("console termination in progress".to_string());
+            return Err(LifecycleCommandError::terminating());
         }
         let _ = self.lifecycle.reset_if_closed();
         let res = self
             .lifecycle
             .launch_and_establish(self.kernel, spec, policy, attach_timeout_ms)
-            .map_err(|e| e.to_string());
+            .map_err(LifecycleCommandError::from);
         match res {
             Ok(snap) => {
                 if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
                     let _ = self.lifecycle.teardown();
-                    return Err("console termination in progress".to_string());
+                    return Err(LifecycleCommandError::terminating());
                 }
                 Ok(snap)
             }
@@ -1921,20 +1941,20 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
         &mut self,
         target: &AttachTarget,
         attach_timeout_ms: u32,
-    ) -> Result<LifecycleSnapshot, String> {
+    ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
         if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
-            return Err("console termination in progress".to_string());
+            return Err(LifecycleCommandError::terminating());
         }
         let _ = self.lifecycle.reset_if_closed();
         let res = self
             .lifecycle
             .attach_and_establish(self.kernel, target, attach_timeout_ms)
-            .map_err(|e| e.to_string());
+            .map_err(LifecycleCommandError::from);
         match res {
             Ok(snap) => {
                 if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
                     let _ = self.lifecycle.teardown();
-                    return Err("console termination in progress".to_string());
+                    return Err(LifecycleCommandError::terminating());
                 }
                 Ok(snap)
             }
@@ -1945,19 +1965,73 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
         }
     }
 
-    fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String> {
+    fn lifecycle_load(
+        &mut self,
+        spec: &ModuleLoadSpec,
+    ) -> Result<LoadedModuleReady, LifecycleCommandError> {
         if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
-            return Err("console termination in progress".to_string());
+            return Err(LifecycleCommandError::terminating());
         }
         let res = self
             .lifecycle
             .load_and_await_ready(spec)
-            .map_err(|e| e.to_string());
+            .map_err(LifecycleCommandError::from);
         if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
             let _ = self.lifecycle.teardown();
-            return Err("console termination in progress".to_string());
+            return Err(LifecycleCommandError::terminating());
         }
         res
+    }
+
+    fn lifecycle_dry_run_launch(
+        &self,
+        spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err(LifecycleCommandError::terminating());
+        }
+        self.lifecycle
+            .dry_run_launch(spec, policy, attach_timeout_ms)
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_dry_run_attach(
+        &self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err(LifecycleCommandError::terminating());
+        }
+        self.lifecycle
+            .dry_run_attach(target, attach_timeout_ms)
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_dry_run_load(
+        &self,
+        spec: &ModuleLoadSpec,
+    ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err(LifecycleCommandError::terminating());
+        }
+        self.lifecycle
+            .dry_run_load(spec)
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_procs(
+        &self,
+        filter: Option<&str>,
+        include_all: bool,
+    ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+        if is_lifecycle_registry_tearing_down() || is_session_registry_tearing_down() {
+            return Err(LifecycleCommandError::terminating());
+        }
+        usermode::nt::process::enumerate_inspected_processes(filter, include_all)
+            .map_err(LifecycleCommandError::from)
     }
 
     fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
@@ -1974,11 +2048,15 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
         report
     }
 
-    fn lifecycle_cancel(&mut self) -> Result<(), String> {
+    fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
         let Some(handle) = self.lifecycle.cancel_handle() else {
-            return Err("no active lifecycle to cancel".to_string());
+            return Err(LifecycleCommandError::no_active_lifecycle());
         };
-        handle.cancel().map_err(|e| e.to_string())
+        handle.cancel().map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_shared_cancel(&self) -> Option<SharedLifecycleCancel> {
+        Some(self.lifecycle.shared_cancel())
     }
 
     fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
@@ -2024,6 +2102,20 @@ impl NativeMainBackend {
 impl MainBackend for NativeMainBackend {
     fn configure_binary_stdio(&mut self) -> bool {
         configure_binary_stdio()
+    }
+
+    fn init_boot_key(&mut self) -> Result<u64, String> {
+        hypercall::init_boot_key_from_uefi().map_err(|e| e.to_string())
+    }
+
+    fn bind_session(&mut self) -> bool {
+        // SAFETY: Forwarded from `NativeMainBackend::new` caller contract.
+        unsafe { hypercall::bind_session() }
+    }
+
+    fn unbind_session(&mut self) -> bool {
+        // SAFETY: Forwarded from `NativeMainBackend::new` caller contract.
+        unsafe { hypercall::unbind_session() }
     }
 
     fn probe_test(&mut self) -> u64 {
@@ -2084,9 +2176,8 @@ impl MainBackend for NativeMainBackend {
                 &mut state.kernel,
             )
         };
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
-        cmd::run_bridge_with(&mut input, &mut cmd_backend)
+        let mut stdin = io::stdin();
+        cmd::run_bridge_with(&mut stdin, &mut cmd_backend)
     }
 
     fn write_stdout(&mut self, bytes: &[u8]) {
@@ -2112,109 +2203,170 @@ fn emit_log_line<B: MainBackend + ?Sized>(backend: &mut B, args: fmt::Arguments<
     backend.write_stdout(formatted.as_bytes());
 }
 
+fn init_auth_session<B: MainBackend + ?Sized>(
+    backend: &mut B,
+    prefix: &str,
+) -> Result<(), i32> {
+    if let Err(err) = backend.init_boot_key() {
+        emit_log_line(
+            backend,
+            format_args!("{prefix}failed to load hypercall boot key: {err}"),
+        );
+        return Err(1);
+    }
+
+    if !backend.bind_session() {
+        emit_log_line(
+            backend,
+            format_args!(
+                "{prefix}hyper-v session binding failed (attachment not loaded or key rejected)"
+            ),
+        );
+        return Err(2);
+    }
+
+    Ok(())
+}
+
 /// Dispatches all six [`StartupMode`] paths over caller-supplied CLI arguments (excluding
 /// `argv[0]`) using an owned stack [`AppState`] and an injectable [`MainBackend`].
 ///
-/// `AppState` lives on this function's stack frame so `hooks` drops strictly before `arena`,
+/// `AppState` lives in the scoped dispatch block so `hooks` drops strictly before `arena`,
 /// which drops strictly before `sessions`, which drops strictly before `lifecycle`, and `kernel`
-/// drops last on both normal return and panic unwind.
+/// drops last on both normal return and panic unwind — and strictly BEFORE best-effort
+/// `unbind_session()` runs on clean exit (so `HookManager`/`HookArena` `hook_remove` hypercalls
+/// execute while `BOUND_CR3` is still active).
 pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -> i32 {
-    let mut state: AppState = AppState::new();
+    let mut session_bound = false;
+    let code = 'mode: {
+        let mut state: AppState = AppState::new();
 
-    match startup::select_mode(args) {
-        StartupMode::Bridge => {
-            if !backend.configure_binary_stdio() {
+        match startup::select_mode(args) {
+            StartupMode::Bridge => {
+                if !backend.configure_binary_stdio() {
+                    emit_log_line(
+                        backend,
+                        format_args!("bridge startup: failed to configure binary stdio"),
+                    );
+                    break 'mode 1;
+                }
+
+                if let Err(code) = init_auth_session(backend, "bridge startup: ") {
+                    break 'mode code;
+                }
+                session_bound = true;
+
+                let response = backend.probe_test();
+                if response != EXPECTED_PROBE {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "bridge startup: hyper-v probe returned 0x{response:x} (expected 0x1337)"
+                        ),
+                    );
+                    break 'mode 2;
+                }
+
+                // Bridge startup intentionally leaves the hook arena untouched until an `akh` request.
+                if !backend.init_kernel(&mut state.kernel) {
+                    emit_log_line(
+                        backend,
+                        format_args!("bridge startup: kernel initialization failed"),
+                    );
+                    break 'mode 4;
+                }
+
+                backend.write_stdout(BRIDGE_READY_BANNER);
+                backend.flush_stdout();
+                backend.run_bridge(&mut state)
+            }
+            StartupMode::Diagnose => {
+                if let Err(code) = init_auth_session(backend, "") {
+                    break 'mode code;
+                }
+                session_bound = true;
+                backend.run_diagnose(&mut state.kernel)
+            }
+            StartupMode::Check => {
+                if let Err(code) = init_auth_session(backend, "") {
+                    break 'mode code;
+                }
+                session_bound = true;
+
+                let response = backend.probe_test();
                 emit_log_line(
                     backend,
-                    format_args!("bridge startup: failed to configure binary stdio"),
+                    format_args!("hyper-v probe: 0x{response:x} (expected 0x1337)"),
                 );
-                return 1;
-            }
+                if response != EXPECTED_PROBE {
+                    emit_log_line(
+                        backend,
+                        format_args!("hyper-v attachment did not respond to the presence probe"),
+                    );
+                    break 'mode 2;
+                }
 
-            let response = backend.probe_test();
-            if response != EXPECTED_PROBE {
+                let cr3 = backend.curr_cr3();
+                emit_log_line(backend, format_args!("guest CR3: 0x{cr3:x}"));
+                if cr3 == 0 {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "hyper-v presence probe passed, but the CR3 query returned zero"
+                        ),
+                    );
+                    break 'mode 3;
+                }
+
                 emit_log_line(
                     backend,
-                    format_args!(
-                        "bridge startup: hyper-v probe returned 0x{response:x} (expected 0x1337)"
-                    ),
+                    format_args!("hyper-v attachment is loaded and responding"),
                 );
-                return 2;
+                0
             }
+            StartupMode::Modules => {
+                if let Err(code) = init_auth_session(backend, "") {
+                    break 'mode code;
+                }
+                session_bound = true;
 
-            // Bridge startup intentionally leaves the hook arena untouched until an `akh` request.
-            if !backend.init_kernel(&mut state.kernel) {
-                emit_log_line(
-                    backend,
-                    format_args!("bridge startup: kernel initialization failed"),
-                );
-                return 4;
+                if !backend.init_kernel(&mut state.kernel) {
+                    break 'mode 4;
+                }
+
+                let formatted = cmd::display::format_modules(&state.kernel);
+                if !formatted.is_empty() {
+                    backend.write_stdout(&formatted);
+                }
+                let count = state.kernel.modules_list.len();
+                emit_log_line(backend, format_args!("kernel-module count: {count}"));
+                0
             }
+            StartupMode::Usage => {
+                backend.write_stdout(startup::USAGE);
+                64
+            }
+            StartupMode::Interactive => {
+                if let Err(code) = init_auth_session(backend, "") {
+                    break 'mode code;
+                }
+                session_bound = true;
 
-            backend.write_stdout(BRIDGE_READY_BANNER);
-            backend.flush_stdout();
-            backend.run_bridge(&mut state)
+                if !backend.init_sys(&mut state.arena, &mut state.kernel) {
+                    emit_log_line(backend, format_args!("sys::init failed"));
+                    break 'mode 1;
+                }
+
+                backend.run_interactive(&mut state);
+                0
+            }
         }
-        StartupMode::Diagnose => backend.run_diagnose(&mut state.kernel),
-        StartupMode::Check => {
-            let response = backend.probe_test();
-            emit_log_line(
-                backend,
-                format_args!("hyper-v probe: 0x{response:x} (expected 0x1337)"),
-            );
-            if response != EXPECTED_PROBE {
-                emit_log_line(
-                    backend,
-                    format_args!("hyper-v attachment did not respond to the presence probe"),
-                );
-                return 2;
-            }
+    };
 
-            let cr3 = backend.curr_cr3();
-            emit_log_line(backend, format_args!("guest CR3: 0x{cr3:x}"));
-            if cr3 == 0 {
-                emit_log_line(
-                    backend,
-                    format_args!(
-                        "hyper-v presence probe passed, but the CR3 query returned zero"
-                    ),
-                );
-                return 3;
-            }
-
-            emit_log_line(
-                backend,
-                format_args!("hyper-v attachment is loaded and responding"),
-            );
-            0
-        }
-        StartupMode::Modules => {
-            if !backend.init_kernel(&mut state.kernel) {
-                return 4;
-            }
-
-            let formatted = cmd::display::format_modules(&state.kernel);
-            if !formatted.is_empty() {
-                backend.write_stdout(&formatted);
-            }
-            let count = state.kernel.modules_list.len();
-            emit_log_line(backend, format_args!("kernel-module count: {count}"));
-            0
-        }
-        StartupMode::Usage => {
-            backend.write_stdout(startup::USAGE);
-            64
-        }
-        StartupMode::Interactive => {
-            if !backend.init_sys(&mut state.arena, &mut state.kernel) {
-                emit_log_line(backend, format_args!("sys::init failed"));
-                return 1;
-            }
-
-            backend.run_interactive(&mut state);
-            0
-        }
+    if session_bound {
+        let _ = backend.unbind_session();
     }
+    code
 }
 
 #[cfg_attr(all(test, miri), allow(dead_code))]
@@ -2251,6 +2403,7 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 
     use pe::SectionCharacteristics;
+    use usermode::cmd::lifecycle::LifecycleCommandError;
     use usermode::cmd::{self, CommandBackend};
     use usermode::hook::{HookArena, HookManager, Shadow};
     use usermode::nt::launch::LaunchSpec;
@@ -2286,6 +2439,9 @@ mod tests {
 
     struct MockMainBackend {
         binary_stdio_ok: bool,
+        boot_key_result: Result<u64, String>,
+        bind_session_ok: bool,
+        unbind_session_ok: bool,
         probe_response: u64,
         cr3_value: u64,
         kernel_init_ok: bool,
@@ -2310,6 +2466,9 @@ mod tests {
         fn new() -> Self {
             Self {
                 binary_stdio_ok: true,
+                boot_key_result: Ok(0x0000_B4E1_92D3_47A5),
+                bind_session_ok: true,
+                unbind_session_ok: true,
                 probe_response: EXPECTED_PROBE,
                 cr3_value: 0x0000_0001_ABCD_E000,
                 kernel_init_ok: true,
@@ -2338,6 +2497,21 @@ mod tests {
             self.binary_stdio_ok
         }
 
+        fn init_boot_key(&mut self) -> Result<u64, String> {
+            self.events.push("init_boot_key");
+            self.boot_key_result.clone()
+        }
+
+        fn bind_session(&mut self) -> bool {
+            self.events.push("bind_session");
+            self.bind_session_ok
+        }
+
+        fn unbind_session(&mut self) -> bool {
+            self.events.push("unbind_session");
+            self.unbind_session_ok
+        }
+
         fn probe_test(&mut self) -> u64 {
             self.events.push("probe_test");
             self.probe_response
@@ -2353,7 +2527,8 @@ mod tests {
             if !self.kernel_init_ok {
                 return false;
             }
-            kernel.curr_cr3 = self.cr3_value;
+            kernel.user_cr3 = self.cr3_value;
+            kernel.kernel_cr3 = self.cr3_value;
             kernel.modules_list.clear();
             for (name, module) in &self.seed_modules {
                 kernel.modules_list.insert(name.clone(), module.clone());
@@ -2367,7 +2542,8 @@ mod tests {
             if !self.kernel_init_ok {
                 return false;
             }
-            kernel.curr_cr3 = self.cr3_value;
+            kernel.user_cr3 = self.cr3_value;
+            kernel.kernel_cr3 = self.cr3_value;
             kernel.modules_list.clear();
             for (name, module) in &self.seed_modules {
                 kernel.modules_list.insert(name.clone(), module.clone());
@@ -2386,8 +2562,9 @@ mod tests {
 
         fn run_diagnose(&mut self, kernel: &mut KernelState) -> i32 {
             self.events.push("run_diagnose");
-            self.diagnose_cr3_before = Some(kernel.curr_cr3);
-            kernel.curr_cr3 = self.cr3_value;
+            self.diagnose_cr3_before = Some(kernel.user_cr3);
+            kernel.user_cr3 = self.cr3_value;
+            kernel.kernel_cr3 = self.cr3_value;
             self.diagnose_code
         }
 
@@ -2467,7 +2644,14 @@ mod tests {
             assert_eq!(backend.stdout, expected_line);
             assert_eq!(
                 backend.events,
-                vec!["configure_binary_stdio", "probe_test", "write_stdout"]
+                vec![
+                    "configure_binary_stdio",
+                    "init_boot_key",
+                    "bind_session",
+                    "probe_test",
+                    "write_stdout",
+                    "unbind_session",
+                ]
             );
         }
 
@@ -2483,9 +2667,12 @@ mod tests {
             backend.events,
             vec![
                 "configure_binary_stdio",
+                "init_boot_key",
+                "bind_session",
                 "probe_test",
                 "init_kernel",
                 "write_stdout",
+                "unbind_session",
             ]
         );
 
@@ -2512,13 +2699,68 @@ mod tests {
                 backend.events,
                 vec![
                     "configure_binary_stdio",
+                    "init_boot_key",
+                    "bind_session",
                     "probe_test",
                     "init_kernel",
                     "write_stdout",
                     "flush_stdout",
                     "run_bridge",
+                    "unbind_session",
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn startup_boot_key_and_bind_session_failures_stop_before_any_other_hypercall() {
+        let modes: &[(&[&[u8]], bool)] = &[
+            (&[b"--bridge".as_slice()], true),
+            (&[b"--diagnose".as_slice()], false),
+            (&[b"--check".as_slice()], false),
+            (&[b"--modules".as_slice()], false),
+            (&[], false),
+        ];
+
+        for &(args, is_bridge) in modes {
+            // 1. Boot key read failure -> exit 1, clear error, never binds or probes.
+            let mut backend = MockMainBackend::new();
+            backend.boot_key_result = Err("UEFI runtime variable 'PalePaleHcKey' not found".into());
+            assert_eq!(run_main_with(args, &mut backend), 1);
+            let out = String::from_utf8_lossy(&backend.stdout);
+            assert!(out.contains("failed to load hypercall boot key"), "out={out}");
+            assert!(out.contains("PalePaleHcKey"), "out={out}");
+            if is_bridge {
+                assert_eq!(
+                    backend.events,
+                    vec!["configure_binary_stdio", "init_boot_key", "write_stdout"]
+                );
+            } else {
+                assert_eq!(backend.events, vec!["init_boot_key", "write_stdout"]);
+            }
+
+            // 2. BindSession failure -> exit 2, clear error, never runs probe/kernel/diagnose/REPL.
+            let mut backend = MockMainBackend::new();
+            backend.bind_session_ok = false;
+            assert_eq!(run_main_with(args, &mut backend), 2);
+            let out = String::from_utf8_lossy(&backend.stdout);
+            assert!(out.contains("session binding failed"), "out={out}");
+            if is_bridge {
+                assert_eq!(
+                    backend.events,
+                    vec![
+                        "configure_binary_stdio",
+                        "init_boot_key",
+                        "bind_session",
+                        "write_stdout",
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    backend.events,
+                    vec!["init_boot_key", "bind_session", "write_stdout"]
+                );
+            }
         }
     }
 
@@ -2532,7 +2774,15 @@ mod tests {
                 expected_code
             );
             assert_eq!(backend.diagnose_cr3_before, Some(0));
-            assert_eq!(backend.events, vec!["run_diagnose"]);
+            assert_eq!(
+                backend.events,
+                vec![
+                    "init_boot_key",
+                    "bind_session",
+                    "run_diagnose",
+                    "unbind_session",
+                ]
+            );
             assert!(backend.stdout.is_empty());
         }
     }
@@ -2549,7 +2799,14 @@ mod tests {
         );
         assert_eq!(
             backend.events,
-            vec!["probe_test", "write_stdout", "write_stdout"]
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "probe_test",
+                "write_stdout",
+                "write_stdout",
+                "unbind_session",
+            ]
         );
 
         // 2. Presence probe passes, CR3 == 0 -> exit 3.
@@ -2564,11 +2821,14 @@ mod tests {
         assert_eq!(
             backend.events,
             vec![
+                "init_boot_key",
+                "bind_session",
                 "probe_test",
                 "write_stdout",
                 "curr_cr3",
                 "write_stdout",
                 "write_stdout",
+                "unbind_session",
             ]
         );
 
@@ -2584,11 +2844,14 @@ mod tests {
         assert_eq!(
             backend.events,
             vec![
+                "init_boot_key",
+                "bind_session",
                 "probe_test",
                 "write_stdout",
                 "curr_cr3",
                 "write_stdout",
                 "write_stdout",
+                "unbind_session",
             ]
         );
     }
@@ -2600,13 +2863,30 @@ mod tests {
         backend.kernel_init_ok = false;
         assert_eq!(run_main_with(&[b"--modules".as_slice()], &mut backend), 4);
         assert!(backend.stdout.is_empty());
-        assert_eq!(backend.events, vec!["init_kernel"]);
+        assert_eq!(
+            backend.events,
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_kernel",
+                "unbind_session",
+            ]
+        );
 
         // 2. Kernel init succeeds with empty module map -> exit 0, count 0 only.
         let mut backend = MockMainBackend::new();
         assert_eq!(run_main_with(&[b"--modules".as_slice()], &mut backend), 0);
         assert_eq!(backend.stdout, b"kernel-module count: 0\n");
-        assert_eq!(backend.events, vec!["init_kernel", "write_stdout"]);
+        assert_eq!(
+            backend.events,
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_kernel",
+                "write_stdout",
+                "unbind_session",
+            ]
+        );
 
         // 3. Single populated module -> exact uppercase hex golden + count 1.
         let mut backend = MockMainBackend::new();
@@ -2625,7 +2905,14 @@ mod tests {
         );
         assert_eq!(
             backend.events,
-            vec!["init_kernel", "write_stdout", "write_stdout"]
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_kernel",
+                "write_stdout",
+                "write_stdout",
+                "unbind_session",
+            ]
         );
 
         // 4. Multi-module including raw non-UTF-8 name bytes -> matches format_modules + count 2.
@@ -2728,7 +3015,14 @@ mod tests {
         assert_eq!(backend.stdout, b"sys::init failed\n");
         assert_eq!(
             backend.events,
-            vec!["init_sys", "init_kernel", "write_stdout"]
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_sys",
+                "init_kernel",
+                "write_stdout",
+                "unbind_session",
+            ]
         );
 
         // 2. Kernel init succeeds, hook arena init fails -> non-fatal in `sys::init`,
@@ -2740,7 +3034,15 @@ mod tests {
         assert_eq!(backend.stdout, b"sys::init: hook subsystem disabled\n");
         assert_eq!(
             backend.events,
-            vec!["init_sys", "init_kernel", "init_arena", "run_interactive"]
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_sys",
+                "init_kernel",
+                "init_arena",
+                "run_interactive",
+                "unbind_session",
+            ]
         );
 
         // 3. Kernel and hook arena both initialize -> REPL runs, exit 0.
@@ -2749,7 +3051,15 @@ mod tests {
         assert!(backend.stdout.is_empty());
         assert_eq!(
             backend.events,
-            vec!["init_sys", "init_kernel", "init_arena", "run_interactive"]
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_sys",
+                "init_kernel",
+                "init_arena",
+                "run_interactive",
+                "unbind_session",
+            ]
         );
     }
 
@@ -2797,7 +3107,8 @@ mod tests {
         assert!(!concrete.arena.is_initialized());
         assert!(concrete.sessions.is_empty());
         assert_eq!(concrete.lifecycle.phase(), LifecyclePhase::Idle);
-        assert_eq!(concrete.kernel.curr_cr3, 0);
+        assert_eq!(concrete.kernel.user_cr3, 0);
+        assert_eq!(concrete.kernel.kernel_cr3, 0);
         assert!(concrete.kernel.modules_list.is_empty());
         drop(concrete);
     }
@@ -2867,7 +3178,14 @@ mod tests {
         );
         assert_eq!(
             backend.events,
-            vec!["init_sys", "init_kernel", "init_arena", "run_interactive"]
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_sys",
+                "init_kernel",
+                "init_arena",
+                "run_interactive"
+            ]
         );
 
         // Bounded native-only non-invoked function-pointer retention for `run_native` / `_setmode`.
@@ -3225,7 +3543,8 @@ mod tests {
         let pe_probe = build_ntos_pad_pe_probe(PAD_RVA, PAD_VSIZE);
         let build_kernel_with_ntos = || {
             let mut kernel = KernelState::new();
-            kernel.curr_cr3 = TEST_CR3;
+            kernel.user_cr3 = TEST_CR3;
+            kernel.kernel_cr3 = TEST_CR3;
             kernel.modules_list.insert(
                 b"ntoskrnl.exe".to_vec(),
                 KernelModule {
@@ -3897,7 +4216,7 @@ mod tests {
                 self.events
                     .borrow_mut()
                     .push(RealAppDropEvent::KernelStart {
-                        cr3: kernel.curr_cr3,
+                        cr3: kernel.kernel_cr3,
                         has_nt: kernel.nt().is_some(),
                         module_count: kernel.modules_list.len(),
                     });
@@ -3934,7 +4253,8 @@ mod tests {
 
         let build_populated_parts = || {
             let mut kernel = KernelState::new();
-            kernel.curr_cr3 = TEST_CR3;
+            kernel.user_cr3 = TEST_CR3;
+            kernel.kernel_cr3 = TEST_CR3;
             kernel.modules_list.insert(
                 b"ntoskrnl.exe".to_vec(),
                 KernelModule {
@@ -3957,8 +4277,9 @@ mod tests {
             // inside the `usermode` library crate (unavailable from this binary crate without
             // live Ring -1 `cpuid`), so `Shadow::default()` supplies a non-hypercall shadow
             // while `HookArena` still parses the PE `Pad` section and populates `pad_va`,
-            // `pad_len`, and its free-hole `Vec`; active-`Shadow` `hook_remove` -> `VirtualFree`
-            // ordering across `HookManager`/`HookArena` is additionally covered by
+            // `pad_len`, and its free-hole `Vec`; active-`Shadow` `hook_remove` ordering across
+            // `HookManager`/`HookArena` (with zero usermode `VirtualFree` of Ring -1 backing) is
+            // additionally covered by
             // `usermode::hook::tests::app_state_drop_order_unhooks_all_hooks_before_pad_arena_teardown`.
             let mut arena = HookArena::new();
             let mut shadow_args = None;
@@ -4082,7 +4403,8 @@ mod tests {
             assert_eq!(state.arena.capacity(), PAD_VSIZE as usize);
             assert!(state.sessions.is_empty());
             assert_eq!(state.lifecycle.phase(), LifecyclePhase::Idle);
-            assert_eq!(state.kernel.curr_cr3, TEST_CR3);
+            assert_eq!(state.kernel.user_cr3, TEST_CR3);
+            assert_eq!(state.kernel.kernel_cr3, TEST_CR3);
             assert_eq!(state.kernel.modules_list.len(), 2);
 
             if unwind_via_panic {
@@ -4679,15 +5001,15 @@ mod tests {
                 LifecyclePolicy::terminate_on_close(),
                 500,
             ),
-            Err("console termination in progress".to_string())
+            Err(LifecycleCommandError::terminating())
         );
         assert_eq!(
             cmd_backend.lifecycle_attach(&AttachTarget::Pid(TARGET_PID), 500),
-            Err("console termination in progress".to_string())
+            Err(LifecycleCommandError::terminating())
         );
         assert_eq!(
             cmd_backend.lifecycle_load(&ModuleLoadSpec::new(r"C:\mods\agent.dll")),
-            Err("console termination in progress".to_string())
+            Err(LifecycleCommandError::terminating())
         );
 
         // 4. Stop-event and region-free error handling: errors are collected, remaining steps still run.
@@ -4880,5 +5202,237 @@ mod tests {
             ]
         );
         ACTIVE_LIFECYCLE_MIRROR.clear_poison();
+    }
+
+    #[test]
+    fn sequential_check_exit_check_rebind_and_unbind_session_lifecycle() {
+        use shared::hypercall::{is_valid_key_value, normalize_cr3};
+
+        const RING_MINUS_ONE_KEY: u64 = 0x0000_CAFE_1234_5678;
+
+        /// Stateful synthetic Ring -1 session + read-only volatile UEFI variable model.
+        struct StatefulHvModel {
+            boot_key: u64,
+            bound_cr3: u64,
+        }
+
+        impl StatefulHvModel {
+            fn new(boot_key: u64) -> Self {
+                Self {
+                    boot_key,
+                    bound_cr3: 0,
+                }
+            }
+
+            fn bind(&mut self, presented_key: u64, caller_cr3: u64) -> bool {
+                let norm = normalize_cr3(caller_cr3);
+                if !is_valid_key_value(self.boot_key) || presented_key != self.boot_key || norm == 0
+                {
+                    return false;
+                }
+                self.bound_cr3 = norm;
+                true
+            }
+
+            fn unbind(&mut self, presented_key: u64, caller_cr3: u64) -> bool {
+                let norm = normalize_cr3(caller_cr3);
+                if !is_valid_key_value(self.boot_key)
+                    || presented_key != self.boot_key
+                    || norm == 0
+                    || self.bound_cr3 != norm
+                {
+                    return false;
+                }
+                self.bound_cr3 = 0;
+                true
+            }
+
+            fn is_authorized(&self, presented_key: u64, caller_cr3: u64) -> bool {
+                let norm = normalize_cr3(caller_cr3);
+                is_valid_key_value(self.boot_key)
+                    && presented_key == self.boot_key
+                    && norm != 0
+                    && self.bound_cr3 == norm
+            }
+        }
+
+        struct ProcessSessionBackend<'a> {
+            hv: &'a mut StatefulHvModel,
+            process_cr3: u64,
+            presented_key: u64,
+            loaded_key: Option<u64>,
+            stdout: Vec<u8>,
+            events: Vec<&'static str>,
+        }
+
+        impl<'a> ProcessSessionBackend<'a> {
+            fn new(hv: &'a mut StatefulHvModel, process_cr3: u64, presented_key: u64) -> Self {
+                Self {
+                    hv,
+                    process_cr3,
+                    presented_key,
+                    loaded_key: None,
+                    stdout: Vec::new(),
+                    events: Vec::new(),
+                }
+            }
+        }
+
+        impl MainBackend for ProcessSessionBackend<'_> {
+            fn configure_binary_stdio(&mut self) -> bool {
+                true
+            }
+            fn init_boot_key(&mut self) -> Result<u64, String> {
+                self.events.push("init_boot_key");
+                // Read-only volatile UEFI variable: returns the per-boot key on every run.
+                let k = self.presented_key;
+                if !is_valid_key_value(k) {
+                    return Err(format!("invalid key 0x{k:x}"));
+                }
+                self.loaded_key = Some(k);
+                Ok(k)
+            }
+            fn bind_session(&mut self) -> bool {
+                self.events.push("bind_session");
+                let Some(k) = self.loaded_key else {
+                    return false;
+                };
+                self.hv.bind(k, self.process_cr3)
+            }
+            fn unbind_session(&mut self) -> bool {
+                self.events.push("unbind_session");
+                let Some(k) = self.loaded_key else {
+                    return false;
+                };
+                self.hv.unbind(k, self.process_cr3)
+            }
+            fn probe_test(&mut self) -> u64 {
+                self.events.push("probe_test");
+                let Some(k) = self.loaded_key else {
+                    return 0;
+                };
+                if self.hv.is_authorized(k, self.process_cr3) {
+                    EXPECTED_PROBE
+                } else {
+                    0x20
+                }
+            }
+            fn curr_cr3(&mut self) -> u64 {
+                self.events.push("curr_cr3");
+                let Some(k) = self.loaded_key else {
+                    return 0;
+                };
+                if self.hv.is_authorized(k, self.process_cr3) {
+                    self.process_cr3
+                } else {
+                    0
+                }
+            }
+            fn init_kernel(&mut self, kernel: &mut KernelState) -> bool {
+                self.events.push("init_kernel");
+                let cr3 = self.curr_cr3();
+                if cr3 == 0 {
+                    return false;
+                }
+                kernel.user_cr3 = cr3;
+                kernel.kernel_cr3 = cr3;
+                true
+            }
+            fn init_sys(&mut self, _arena: &mut HookArena, kernel: &mut KernelState) -> bool {
+                self.init_kernel(kernel)
+            }
+            fn run_diagnose(&mut self, _kernel: &mut KernelState) -> i32 {
+                0
+            }
+            fn run_interactive(&mut self, _state: &mut AppState) {}
+            fn run_bridge(&mut self, _state: &mut AppState) -> i32 {
+                0
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+        }
+
+        let mut hv = StatefulHvModel::new(RING_MINUS_ONE_KEY);
+        let cr3_proc1 = 0x0000_0001_1111_0001u64;
+        let cr3_proc2 = 0x0000_0002_2222_0002u64;
+        let cr3_proc3 = 0x0000_0003_3333_0003u64;
+        let cr3_proc4 = 0x0000_0004_4444_0004u64;
+
+        // 1. Unbound calls fail before any BindSession.
+        assert!(!hv.is_authorized(RING_MINUS_ONE_KEY, cr3_proc1));
+        assert!(!hv.unbind(RING_MINUS_ONE_KEY, cr3_proc1));
+
+        // 2. First `--check` (Process 1): binds CR3_1, probes 0x1337, exits 0, unbinds to 0.
+        {
+            let mut proc1 = ProcessSessionBackend::new(&mut hv, cr3_proc1, RING_MINUS_ONE_KEY);
+            assert_eq!(run_main_with(&[b"--check".as_slice()], &mut proc1), 0);
+            assert_eq!(
+                proc1.events,
+                vec![
+                    "init_boot_key",
+                    "bind_session",
+                    "probe_test",
+                    "curr_cr3",
+                    "unbind_session",
+                ]
+            );
+        }
+        assert_eq!(
+            hv.bound_cr3, 0,
+            "clean exit must unbind BOUND_CR3 back to 0"
+        );
+        // After unbind, subsequent non-BindSession calls from Process 1 fail.
+        assert!(!hv.is_authorized(RING_MINUS_ONE_KEY, cr3_proc1));
+
+        // 3. Second `--check` (Process 2, different CR3): reads the same volatile boot key,
+        //    binds CR3_2, probes 0x1337, exits 0, unbinds to 0.
+        {
+            let mut proc2 = ProcessSessionBackend::new(&mut hv, cr3_proc2, RING_MINUS_ONE_KEY);
+            assert_eq!(run_main_with(&[b"--check".as_slice()], &mut proc2), 0);
+        }
+        assert_eq!(hv.bound_cr3, 0);
+
+        // 4. Simulated abrupt crash of Process 3 (binds CR3_3 and dies without unbinding),
+        //    followed by wrong-key attempt (rejected without disturbing CR3_3), then Process 4
+        //    presenting the valid key re-binds from CR3_3 -> CR3_4 and runs `--bridge` cleanly.
+        assert!(hv.bind(RING_MINUS_ONE_KEY, cr3_proc3));
+        assert_eq!(hv.bound_cr3, normalize_cr3(cr3_proc3));
+
+        {
+            let mut bad_key_proc =
+                ProcessSessionBackend::new(&mut hv, cr3_proc4, RING_MINUS_ONE_KEY ^ 1);
+            assert_eq!(run_main_with(&[b"--check".as_slice()], &mut bad_key_proc), 2);
+            assert_eq!(bad_key_proc.events, vec!["init_boot_key", "bind_session"]);
+        }
+        assert_eq!(
+            hv.bound_cr3,
+            normalize_cr3(cr3_proc3),
+            "wrong key must not alter BOUND_CR3"
+        );
+
+        {
+            let mut proc4 = ProcessSessionBackend::new(&mut hv, cr3_proc4, RING_MINUS_ONE_KEY);
+            assert_eq!(run_main_with(&[b"--bridge".as_slice()], &mut proc4), 0);
+            assert_eq!(
+                proc4.events,
+                vec![
+                    "init_boot_key",
+                    "bind_session",
+                    "probe_test",
+                    "init_kernel",
+                    "curr_cr3",
+                    "unbind_session",
+                ]
+            );
+        }
+        assert_eq!(hv.bound_cr3, 0);
+
+        // 5. Best-effort unbind failure on exit never overrides a clean exit code 0.
+        let mut backend = MockMainBackend::new();
+        backend.unbind_session_ok = false;
+        assert_eq!(run_main_with(&[b"--check".as_slice()], &mut backend), 0);
+        assert_eq!(backend.events.last().copied(), Some("unbind_session"));
     }
 }

@@ -9,6 +9,7 @@
 mod app;
 mod bridge;
 mod embedded;
+mod session;
 
 pub(crate) use loader_gui::assets;
 pub(crate) use loader_gui::catalogue;
@@ -116,8 +117,8 @@ fn run_gui(elevation_status: loader_core::ElevationStatus) -> ExitCode {
                     let elev = init_elevation.clone();
                     let view = cx.new(|cx| LoaderApp::new(window, cx, elev));
                     let weak = view.downgrade();
-                    window.on_window_should_close(cx, move |_, cx| {
-                        weak.update(cx, |view, cx| view.allow_close(cx))
+                    window.on_window_should_close(cx, move |window, cx| {
+                        weak.update(cx, |view, cx| view.allow_close(window, cx))
                             .unwrap_or(true)
                     });
                     view

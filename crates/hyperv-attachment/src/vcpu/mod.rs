@@ -16,7 +16,8 @@
 //!   performs **zero** lock acquisitions and **zero** allocations, making them NMI-safe.
 
 use crate::sync::{SlabVec, SyncCell};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use shared::boot_info::BootInfo;
 
 /// Logical processor index of the bootstrap processor (BSP).
@@ -49,19 +50,71 @@ pub enum InitError {
 
 /// Per-vCPU runtime state stored in the static published vCPU table.
 ///
-/// Matches `struct vcpu` in `reference-hyper-reV/hyperv-attachment/src/vcpu/vcpu.hpp`.
+/// Cache-line aligned (`64` bytes) to prevent false sharing between logical processors
+/// when remote vCPUs acknowledge SLAT shootdown epochs (`flush_epoch_acked`) concurrently
+/// with broadcasters polling for quiescence.
+///
+/// Extends `struct vcpu` in `reference-hyper-reV/hyperv-attachment/src/vcpu/vcpu.hpp`
+/// with monotonic per-vCPU shootdown epoch acknowledgement and first-VMEXIT activity tracking.
+#[repr(C, align(64))]
 #[derive(Debug)]
 pub struct Vcpu {
+    /// Highest SLAT flush epoch acknowledged by this vCPU after completing a local SLAT flush.
+    ///
+    /// Located at offset `0` of the 64-byte-aligned `Vcpu` struct so the atomic itself is
+    /// cache-line aligned and isolated from adjacent logical processors.
+    pub flush_epoch_acked: AtomicU64,
     /// Pending SLAT cache-flush flag set by broadcasters and cleared lock-free in NMI context.
     pub flush_needed: AtomicBool,
+    /// Whether this logical processor has entered Ring -1 at least once (via VMEXIT or shootdown).
+    ///
+    /// Starts `false` at [`init`] so disabled, offline, or parked logical processors that never
+    /// enter VMX/SVM do not stall [`crate::slat::hook::cache::flush_all`] or pin
+    /// [`crate::slat::hook::cache::min_acked_epoch`] at `0`.
+    pub active: AtomicBool,
 }
 
+const _: () = {
+    assert!(size_of::<Vcpu>() == 64);
+    assert!(align_of::<Vcpu>() == 64);
+    assert!(offset_of!(Vcpu, flush_epoch_acked) == 0);
+    assert!(offset_of!(Vcpu, flush_needed) == 8);
+    assert!(offset_of!(Vcpu, active) == 9);
+};
+
 impl Vcpu {
-    /// Create a per-vCPU entry with `flush_needed` initially `false`.
+    /// Create a per-vCPU entry with `flush_epoch_acked == 0`, `flush_needed == false`, and
+    /// `active == false`.
     pub const fn new() -> Self {
         Self {
+            flush_epoch_acked: AtomicU64::new(0),
             flush_needed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
         }
+    }
+
+    /// Marks this vCPU as active in Ring -1, returning `true` iff this call transitioned
+    /// `active` from `false` to `true`.
+    ///
+    /// Fast-paths with a single read-only `Ordering::Relaxed` load once active so hot VMEXIT
+    /// paths avoid cache-line dirtying; transitions `false -> true` with `Ordering::SeqCst` to
+    /// pair with [`crate::slat::hook::cache::flush_all`]'s `SeqCst` epoch/flag barrier.
+    /// Lock-free, allocation-free, and NMI-safe.
+    #[inline]
+    pub fn mark_active(&self) -> bool {
+        if self.active.load(Ordering::Relaxed) {
+            return false;
+        }
+        !self.active.swap(true, Ordering::SeqCst)
+    }
+
+    /// Returns whether this vCPU has entered Ring -1 at least once (`Ordering::Acquire`).
+    ///
+    /// Lock-free, allocation-free, and NMI-safe.
+    #[must_use]
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 }
 
@@ -174,7 +227,7 @@ pub fn as_slice() -> &'static [Vcpu] {
     //   happens-before with `init`'s `VCPUS.get().write(storage)` and `Ordering::Release` store.
     // - Once published, `VCPUS` is never resized, moved, or deallocated during attachment
     //   execution (and in tests only reset under an explicit unsafe quiescence contract).
-    // - Per-entry mutation occurs solely through `Vcpu::flush_needed` (`AtomicBool`).
+    // - Per-entry mutation occurs solely through `Vcpu::{flush_epoch_acked, flush_needed, active}` atomics.
     unsafe {
         let storage: &'static SlabVec<Vcpu> = &*VCPUS.get();
         storage.as_slice()
@@ -324,6 +377,23 @@ pub unsafe fn curr() -> &'static Vcpu {
     get(unsafe { curr_id() })
 }
 
+/// Marks the current logical processor's [`Vcpu`] entry as active if `curr_id() < count()`,
+/// returning `true` iff this call transitioned `active` from `false` to `true`.
+///
+/// Panics before touching `GS` if [`init`] has not succeeded.
+/// Lock-free, allocation-free, and NMI-safe.
+///
+/// # Safety
+/// Same separated fail-closed / initialized native `x86_64` `GS` hardware contract as [`curr_id`].
+#[inline]
+pub unsafe fn mark_curr_active() -> bool {
+    // SAFETY: Caller upholds the `curr_id` fail-closed / `GS` hardware contract.
+    match unsafe { try_curr() } {
+        Some(cpu) => cpu.mark_active(),
+        None => false,
+    }
+}
+
 /// Invoke `f(vcpu, id)` for every initialized vCPU in ascending order `0..count()`.
 ///
 /// Lock-free, allocation-free, and NMI-safe (provided `f` is).
@@ -397,6 +467,7 @@ pub(crate) mod test_support {
         let old = unsafe { core::ptr::replace(VCPUS.get(), SlabVec::new()) };
         drop(old);
         CURR_CPU_ID_GS_OFF.store(0, Ordering::Relaxed);
+        crate::slat::hook::cache::reset_epoch_for_test();
         INIT_STATE.store(STATE_UNINIT, Ordering::Release);
     }
 
@@ -554,14 +625,11 @@ mod tests {
     fn vcpu_type_defaults_layout_and_send_sync_traits() {
         assert_send::<Vcpu>();
         assert_sync::<Vcpu>();
-        assert_eq!(
-            core::mem::size_of::<Vcpu>(),
-            core::mem::size_of::<AtomicBool>()
-        );
-        assert_eq!(
-            core::mem::align_of::<Vcpu>(),
-            core::mem::align_of::<AtomicBool>()
-        );
+        assert_eq!(core::mem::size_of::<Vcpu>(), 64);
+        assert_eq!(core::mem::align_of::<Vcpu>(), 64);
+        assert_eq!(core::mem::offset_of!(Vcpu, flush_epoch_acked), 0);
+        assert_eq!(core::mem::offset_of!(Vcpu, flush_needed), 8);
+        assert_eq!(core::mem::offset_of!(Vcpu, active), 9);
         assert_eq!(BSP_ID, 0);
         assert!(is_bsp_id(0));
         assert!(!is_bsp_id(1));
@@ -569,8 +637,21 @@ mod tests {
 
         let a = Vcpu::new();
         let b = Vcpu::default();
+        assert_eq!(a.flush_epoch_acked.load(Ordering::Acquire), 0);
+        assert_eq!(b.flush_epoch_acked.load(Ordering::Acquire), 0);
         assert!(!a.flush_needed.load(Ordering::Acquire));
         assert!(!b.flush_needed.load(Ordering::Acquire));
+        assert!(!a.active.load(Ordering::Acquire));
+        assert!(!b.active.load(Ordering::Acquire));
+        assert!(!a.is_active());
+        assert!(!b.is_active());
+
+        // Exact monotonic active transition: false -> true once, then stays true.
+        assert!(a.mark_active());
+        assert!(a.is_active());
+        assert!(!a.mark_active());
+        assert!(a.is_active());
+        assert!(!b.is_active());
 
         // Exact NMI cache-flush flag transition: true -> swap(false) returns true once, then false.
         assert!(!a.flush_needed.swap(false, Ordering::AcqRel));
@@ -633,6 +714,12 @@ mod tests {
                     let _ = try_curr();
                 }
             }));
+            assert_uninit_panic(std::panic::catch_unwind(|| {
+                // SAFETY: Uninitialized `mark_curr_active` panics before touching `GS`.
+                unsafe {
+                    let _ = mark_curr_active();
+                }
+            }));
             let callback_hits = AtomicUsize::new(0);
             assert_uninit_panic(std::panic::catch_unwind(|| {
                 // SAFETY: Uninitialized `foreach_but_self` panics before touching `GS`.
@@ -667,7 +754,10 @@ mod tests {
             assert_eq!(page::free_count(), HVA_HEAP_PAGE_COUNT);
 
             // Oversized CPU counts exceed slab raw-page limit and must roll back transactionally.
-            for bad_count in [slab::MAX_RAW_PAGES * PAGE_SIZE + 1, usize::MAX] {
+            for bad_count in [
+                slab::MAX_RAW_PAGES * PAGE_SIZE / core::mem::size_of::<Vcpu>() + 1,
+                usize::MAX,
+            ] {
                 let oversized = BootInfo {
                     curr_cpu_id_gs_off: 0x188,
                     cpu_count: bad_count,
@@ -782,6 +872,8 @@ mod tests {
             assert_eq!(page::free_count(), 3);
             for id in 0..4 {
                 assert!(!get(id).flush_needed.load(Ordering::Acquire));
+                assert!(!get(id).active.load(Ordering::Acquire));
+                assert_eq!(get(id).flush_epoch_acked.load(Ordering::Acquire), 0);
             }
         };
         // SAFETY: Serialized single-threaded test with clean entry; `HeldPages` frees on exit or
@@ -794,28 +886,39 @@ mod tests {
     #[test]
     fn init_overwrites_poisoned_slab_slot_and_supports_raw_page_counts() {
         let poison_run = || {
-            let poisoned = slab::alloc(64).unwrap();
+            let poisoned = slab::alloc(256).unwrap();
             let poisoned_addr = poisoned.as_ptr().addr();
-            // SAFETY: `poisoned` is an exclusively owned 64-byte slab slot, freed immediately.
+            // SAFETY: `poisoned` is an exclusively owned 256-byte slab slot, freed immediately.
             unsafe {
-                poisoned.as_ptr().write_bytes(0xFF, 64);
+                poisoned.as_ptr().write_bytes(0xFF, 256);
                 slab::free(poisoned.as_ptr());
             }
 
             let bi = BootInfo {
                 curr_cpu_id_gs_off: 0,
-                cpu_count: 40,
+                cpu_count: 4,
                 ..BootInfo::default()
             };
             assert_eq!(init(&bi), Ok(()));
             assert_eq!(gs_offset(), Some(0));
-            assert_eq!(count(), 40);
+            assert_eq!(count(), 4);
             assert_eq!(as_slice().as_ptr().addr(), poisoned_addr);
-            for id in 0..40 {
+            assert_eq!(as_slice().as_ptr().addr() % 64, 0);
+            for id in 0..4 {
                 assert!(
                     !get(id).flush_needed.load(Ordering::Acquire),
                     "vcpu {id} retained poisoned non-false flush_needed byte"
                 );
+                assert!(
+                    !get(id).active.load(Ordering::Acquire),
+                    "vcpu {id} retained poisoned non-false active byte"
+                );
+                assert_eq!(
+                    get(id).flush_epoch_acked.load(Ordering::Acquire),
+                    0,
+                    "vcpu {id} retained poisoned non-zero flush_epoch_acked word"
+                );
+                assert_eq!((&raw const get(id).flush_epoch_acked).addr() % 64, 0);
             }
         };
         // SAFETY: Serialized single-threaded test; no references escape and teardown resets
@@ -824,25 +927,30 @@ mod tests {
             with_vcpu_heap(poison_run);
         }
 
-        // Cross the 2048-byte slab ceiling into raw-page backing (`2049` vCPUs -> 1 raw page),
-        // and verify extreme `u32::MAX` GS offset round-trips unchanged.
+        // Cross the 2048-byte slab ceiling into raw-page backing (`33` vCPUs * 64B = 2112B ->
+        // 1 raw page), and verify extreme `u32::MAX` GS offset round-trips unchanged.
         let raw_page_run = || {
             let bi = BootInfo {
                 curr_cpu_id_gs_off: u32::MAX,
-                cpu_count: 2049,
+                cpu_count: 33,
                 ..BootInfo::default()
             };
             assert_eq!(init(&bi), Ok(()));
             assert_eq!(gs_offset(), Some(u32::MAX));
-            assert_eq!(count(), 2049);
+            assert_eq!(count(), 33);
             assert_eq!(page::free_count(), HVA_HEAP_PAGE_COUNT - 1);
             assert!(!get(0).flush_needed.load(Ordering::Acquire));
-            assert!(!get(2048).flush_needed.load(Ordering::Acquire));
+            assert!(!get(0).active.load(Ordering::Acquire));
+            assert_eq!(get(0).flush_epoch_acked.load(Ordering::Acquire), 0);
+            assert!(!get(32).flush_needed.load(Ordering::Acquire));
+            assert!(!get(32).active.load(Ordering::Acquire));
+            assert_eq!(get(32).flush_epoch_acked.load(Ordering::Acquire), 0);
             assert_eq!(
-                (get(2048) as *const Vcpu).addr() - (get(0) as *const Vcpu).addr(),
-                2048 * core::mem::size_of::<Vcpu>()
+                (get(32) as *const Vcpu).addr() - (get(0) as *const Vcpu).addr(),
+                32 * core::mem::size_of::<Vcpu>()
             );
-            assert!(try_get(2049).is_none());
+            assert_eq!((&raw const get(32).flush_epoch_acked).addr() % 64, 0);
+            assert!(try_get(33).is_none());
         };
         // SAFETY: Serialized single-threaded test; no references escape and teardown releases the
         // raw page before arena teardown.
@@ -950,14 +1058,15 @@ mod tests {
             assert_eq!(init(&bi), Ok(()));
             let free_after_init = page::free_count();
 
-            // Exhaust all remaining free pages AND all cached free slab slots (from the 16-byte
-            // slab page partitioned by `init`) behind RAII guards so neither `page::alloc` nor any
-            // `slab::alloc` size class/raw-page request can succeed, and cleanup runs on unwind.
+            // Exhaust all remaining free pages AND all cached free slab slots (from the 256-byte
+            // slab page partitioned by `init` for 4 * 64B `Vcpu`s) behind RAII guards so neither
+            // `page::alloc` nor any `slab::alloc` size class/raw-page request can succeed, and
+            // cleanup runs on unwind.
             let held_pages = HeldPages::drain_all();
             let held_slots = HeldSlabSlots::drain_all_buckets();
             assert_eq!(page::free_count(), 0);
             assert!(page::alloc(1).is_none());
-            assert_eq!(held_slots.0.len(), PAGE_SIZE / 16 - 1);
+            assert_eq!(held_slots.0.len(), PAGE_SIZE / 256 - 1);
             for size in slab::SIZE_CLASSES {
                 assert!(slab::alloc(size).is_none());
             }

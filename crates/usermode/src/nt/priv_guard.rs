@@ -25,7 +25,13 @@
 /// Windows `SE_DEBUG_PRIVILEGE` LUID (`20`).
 pub const SE_DEBUG_PRIVILEGE: u32 = 20;
 
+/// Windows `SE_SYSTEM_ENVIRONMENT_PRIVILEGE` LUID (`22`), required for reading and
+/// deleting UEFI runtime variables via `GetFirmwareEnvironmentVariableExW` /
+/// `SetFirmwareEnvironmentVariableExW`.
+pub const SE_SYSTEM_ENVIRONMENT_PRIVILEGE: u32 = 22;
+
 const _: () = assert!(SE_DEBUG_PRIVILEGE == 20);
+const _: () = assert!(SE_SYSTEM_ENVIRONMENT_PRIVILEGE == 22);
 
 const BOOLEAN_FALSE: u8 = 0;
 const BOOLEAN_TRUE: u8 = 1;
@@ -146,9 +152,42 @@ impl PrivilegeGuard {
         }
     }
 
+    /// Attempts to enable `priv_id` in the current process token (`current_thread = 0`),
+    /// returning `Ok(guard)` on `NTSTATUS >= 0` or `Err(status)` on failure without
+    /// emitting a `log_err!` line (letting callers produce context-specific errors).
+    pub fn try_acquire(priv_id: u32) -> Result<Self, i32> {
+        let mut prev: u8 = BOOLEAN_FALSE;
+        // SAFETY: `&raw mut prev` points to a live, initialized, writable stack `u8`
+        // for the full duration of the `RtlAdjustPrivilege` call.
+        let status = unsafe {
+            dispatch_adjust_privilege(priv_id, BOOLEAN_TRUE, BOOLEAN_FALSE, &raw mut prev)
+        };
+        if status >= 0 {
+            Ok(Self {
+                priv_id,
+                prev_state: prev,
+                acquired: true,
+            })
+        } else {
+            Err(status)
+        }
+    }
+
     /// Attempts to enable `SE_DEBUG_PRIVILEGE` (`20`) in the current process token.
     pub fn debug() -> Self {
         Self::acquire(SE_DEBUG_PRIVILEGE)
+    }
+
+    /// Attempts to enable `SE_SYSTEM_ENVIRONMENT_PRIVILEGE` (`22`) in the current
+    /// process token, returning the failure `NTSTATUS` if elevation/privilege is missing.
+    pub fn try_system_environment() -> Result<Self, i32> {
+        Self::try_acquire(SE_SYSTEM_ENVIRONMENT_PRIVILEGE)
+    }
+
+    /// Attempts to enable `SE_SYSTEM_ENVIRONMENT_PRIVILEGE` (`22`) in the current
+    /// process token, logging on failure.
+    pub fn system_environment() -> Self {
+        Self::acquire(SE_SYSTEM_ENVIRONMENT_PRIVILEGE)
     }
 
     /// Returns `true` if privilege acquisition succeeded (`NTSTATUS >= 0`).
@@ -3668,6 +3707,123 @@ mod tests {
         assert_eq!(
             panic_payload_str(post_err.as_ref()),
             Some(EXPECTED_NO_MOCK_PANIC)
+        );
+    }
+
+    #[test]
+    fn se_system_environment_privilege_try_and_logging_wrappers() {
+        assert_eq!(super::SE_SYSTEM_ENVIRONMENT_PRIVILEGE, 22_u32);
+
+        // 1. `try_system_environment()` success acquires LUID 22 and restores previous state on Drop.
+        let calls = RefCell::new(Vec::<AdjustCall>::new());
+        let logs = RefCell::new(Vec::<String>::new());
+        with_err_sink(
+            |msg| logs.borrow_mut().push(msg),
+            || {
+                with_mock_adjust(
+                    |privilege, enable, current_thread, prev| {
+                        let initial_prev = *prev;
+                        let idx = calls.borrow().len();
+                        calls.borrow_mut().push(AdjustCall {
+                            privilege,
+                            enable,
+                            current_thread,
+                            initial_prev,
+                        });
+                        if idx == 0 {
+                            *prev = 0;
+                        }
+                        0
+                    },
+                    || {
+                        let guard = PrivilegeGuard::try_system_environment()
+                            .expect("NTSTATUS 0 must succeed");
+                        assert!(guard.is_acquired());
+                        drop(guard);
+                    },
+                );
+            },
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                AdjustCall {
+                    privilege: 22,
+                    enable: 1,
+                    current_thread: 0,
+                    initial_prev: 0,
+                },
+                AdjustCall {
+                    privilege: 22,
+                    enable: 0,
+                    current_thread: 0,
+                    initial_prev: 0,
+                },
+            ]
+        );
+        assert!(logs.borrow().is_empty());
+
+        // 2. `try_system_environment()` failure returns `Err(status)` silently with no restore call.
+        calls.borrow_mut().clear();
+        with_err_sink(
+            |msg| logs.borrow_mut().push(msg),
+            || {
+                with_mock_adjust(
+                    |privilege, enable, current_thread, prev| {
+                        let initial_prev = *prev;
+                        calls.borrow_mut().push(AdjustCall {
+                            privilege,
+                            enable,
+                            current_thread,
+                            initial_prev,
+                        });
+                        0xC000_0061_u32 as i32
+                    },
+                    || {
+                        let err = PrivilegeGuard::try_system_environment()
+                            .expect_err("STATUS_PRIVILEGE_NOT_HELD must return Err");
+                        assert_eq!(err, 0xC000_0061_u32 as i32);
+                    },
+                );
+            },
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![AdjustCall {
+                privilege: 22,
+                enable: 1,
+                current_thread: 0,
+                initial_prev: 0,
+            }]
+        );
+        assert!(logs.borrow().is_empty());
+
+        // 3. `system_environment()` logs on failure and restores on success.
+        calls.borrow_mut().clear();
+        with_err_sink(
+            |msg| logs.borrow_mut().push(msg),
+            || {
+                with_mock_adjust(
+                    |privilege, enable, current_thread, prev| {
+                        let initial_prev = *prev;
+                        calls.borrow_mut().push(AdjustCall {
+                            privilege,
+                            enable,
+                            current_thread,
+                            initial_prev,
+                        });
+                        0xC000_0061_u32 as i32
+                    },
+                    || {
+                        let guard = PrivilegeGuard::system_environment();
+                        assert!(!guard.is_acquired());
+                    },
+                );
+            },
+        );
+        assert_eq!(
+            *logs.borrow(),
+            vec!["RtlAdjustPrivilege(22) failed: NTSTATUS=0xc0000061".to_owned()]
         );
     }
 }

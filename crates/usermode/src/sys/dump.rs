@@ -85,7 +85,7 @@ impl ImgDump {
 ///
 /// Initialized Rust buffers do not by themselves establish physical page residency, pinning,
 /// hardware page-touch codegen, pointer provenance, or race freedom; callers bridging to
-/// [`crate::hypercall::virt_copy`] must satisfy its `unsafe` contract independently. Reader
+/// [`crate::hypercall::mem_read`] must satisfy its `unsafe` contract independently. Reader
 /// panics propagate via normal Rust unwinding.
 pub fn run<F>(mod_va: u64, mut read_virt: F) -> Option<ImgDump>
 where

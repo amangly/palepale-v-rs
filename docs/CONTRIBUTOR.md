@@ -34,7 +34,7 @@ cargo build-hva-intel                                                       # ta
 cargo build-hva-amd                                                         # target/hva-release/hyperv_attachment.dll -> stage as hyperv-attachment.amd.dll
 ```
 
-> **Filename & dependency note:** Cargo outputs `hyperv_attachment.dll` (underscore). UEFI loaders read hyphenated names (`\EFI\hyper-reV\hyperv-attachment.dll` for `standalone-boot`, `\ib-hva.dll` for `ib-payload`, `\efi\microsoft\boot\hyperv-attachment.dll` for default mode). The session/lifecycle modules (`nt/{launch,sync,process,thread,remote_alloc}`, `sys/{process,session,lifecycle}`, `cmd/{session,lifecycle}`) require the extra `windows-sys 0.101` features in `crates/usermode/Cargo.toml` (`ToolHelp`, `Debug`, `Kernel`, `JobObjects`). When rebuilding `hyperv-attachment*.dll` or `palepale-v-rs.exe`, stage updated copies into `dist/` **before** rebuilding `loader-gui.exe` so `loader-gui/build.rs` embeds and SHA-256-pins the matching payloads.
+> **Filename & dependency note:** Cargo outputs `hyperv_attachment.dll` (underscore). UEFI loaders read hyphenated names (`\EFI\hyper-reV\hyperv-attachment.dll` for `standalone-boot`, `\ib-hva.dll` for `ib-payload`, `\efi\microsoft\boot\hyperv-attachment.dll` for default mode). The boot-key handoff and session/lifecycle modules (`hypercall`, `nt/{launch,sync,process,thread,remote_alloc}`, `sys/{process,session,lifecycle}`, `cmd/{session,lifecycle}`) require the extra `windows-sys 0.101` features in `crates/usermode/Cargo.toml` (`ToolHelp`, `Debug`, `Kernel`, `JobObjects`, `WindowsProgramming`). When rebuilding `uefi-boot*.efi`, `hyperv-attachment*.dll`, or `palepale-v-rs.exe`, stage updated copies into `dist/` **before** rebuilding `loader-gui.exe` so `loader-gui/build.rs` embeds and SHA-256-pins the matching payloads.
 
 ### Host Loader & GUI (`tools/hyperv-rs-loader/`)
 
@@ -83,24 +83,26 @@ icacls target\user-test-tmp /setintegritylevel "(OI)(CI)L"
 $env:TMP = (Resolve-Path target\user-test-tmp).Path
 $env:TEMP = $env:TMP
 
-# Full workspace & crate suites
-cargo test-host
-cargo test-hva-intel
-cargo test-hva-amd
-cargo test -p uefi-boot --lib
+# Full workspace & crate suites (verified counts from latest runs in comments)
+cargo test-host                                                             # 459 (shared 14, ia32 8, usermode 328 lib / 15 bin / 10 hook_encode / 16 util_file, apic 25+22 doc, pe 21)
+cargo test-hva-intel                                                        # 298
+cargo test-hva-amd                                                          # 297
+cargo test -p uefi-boot --lib                                               # 176
 cargo test -p uefi-boot --lib --features standalone-boot
 cargo test -p uefi-boot --lib --features ib-payload
-cargo test -p dxe-loader --lib
-cargo test --manifest-path tools/hyperv-rs-loader/Cargo.toml
-cargo test --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml
+cargo test -p dxe-loader --lib                                              # 9
+cargo test --manifest-path tools/hyperv-rs-loader/Cargo.toml                # loader-core 53
+cargo test --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml     # 102
 cargo test --manifest-path secure-chain/host/Cargo.toml
 
-# Targeted runs for the memory hypercalls, SLAT/MBEC fixes, session, and lifecycle modules
+# Targeted runs for per-boot auth, KVA Shadow split-CR3, hidden-heap shadows, SLAT/TLB/shootdown, multi-hook, session, lifecycle & GUI Session page
 cargo test -p shared
-cargo test -p hyperv-attachment --lib --no-default-features --features intel -- mem::guest:: vmexit::hypercall:: slat::violation:: arch::
-cargo test -p hyperv-attachment --lib --no-default-features --features amd -- mem::guest:: vmexit::hypercall:: slat::violation:: arch::
-cargo test -p usermode --lib -- hypercall:: nt::launch:: nt::sync:: nt::process:: nt::thread:: nt::remote_alloc:: sys::process:: sys::session:: sys::lifecycle:: cmd::
+cargo test -p uefi-boot --lib -- efi::boot:: efi::boot_key:: mem::ram_map:: hyperv::
+cargo test -p hyperv-attachment --lib --no-default-features --features intel -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs::
+cargo test -p hyperv-attachment --lib --no-default-features --features amd -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs::
+cargo test -p usermode --lib -- hypercall:: hook:: nt:: sys:: cmd::
 cargo test -p usermode --bin palepale-v-rs
+cargo test -p usermode --test hook_encode
 ```
 
 ### Tier 3 — Miri Undefined-Behavior Audit
@@ -123,16 +125,18 @@ Verify after release builds:
 1. **`hyperv_attachment.dll` (Intel & AMD):** PE32+ (`0x020B`, `0x8664`), executable `AddressOfEntryPoint`, zero imports, zero `.CRT$XCU`/`.init_array`/TLS callbacks, zero `__chkstk`/`_fltused`, zero disallowed reloc types (empty `BaseReloc` is accepted on RIP-relative builds). Intel `nmi_entry`/`nmi_standalone_entry` save 15 GPR + 16 XMM (`movdqu`), execute `cld`, align stack (`sub rsp, 0x198`), and end in `jmp [rip+...]` / `iretq`.
 2. **`uefi-boot*.efi`:** PE32+ `0x8664`, EFI application subsystem `10`, valid `Absolute`/`Dir64` relocations, zero imports/CRT/TLS.
 3. **`jonas_dxe_rust.efi`:** PE32+ `0x8664`, EFI boot-service driver subsystem `11`, non-empty `Dir64` relocation (`SELF_RELOC_ANCHOR`), zero imports.
-4. **`palepale-v-rs.exe`:** Static MSVC CRT (`+crt-static`); embedded single `requireAdministrator` manifest; `--help` exits `64`; `--check` cleanly reports absence without `#UD` or clobbering `rbx` when no attachment is loaded.
-5. **`dist/` bundle (`v0.1.0`) & `loader-gui.exe` self-check:** Verify every staged file hash against `dist\SHA256SUMS.txt` and run the embedded bundle self-check (expecting `Summary: 9/9 embedded artifacts verified`, exit `0`; redirect stdout when invoking GUI-subsystem `loader-gui.exe` non-interactively):
+4. **`palepale-v-rs.exe`:** Static MSVC CRT (`+crt-static`); embedded single `requireAdministrator` manifest; `--help` exits `64`; `--check` fails closed with exit `1` when volatile UEFI variable `PalePaleHcKey` is absent (no static-key fallback), or exits `2` on `BindSession`/probe failure without `#UD` or clobbering `rbx` when no attachment is loaded.
+5. **`dist/` bundle (`v0.1.0`) & `loader-gui.exe` self-check:** Verify every staged file hash against `dist\SHA256SUMS.txt` (`13/13`) and run the embedded bundle self-check (expecting `Summary: 9/9 embedded artifacts verified`, exit `0`; redirect stdout when invoking GUI-subsystem `loader-gui.exe` non-interactively):
 
 ```powershell
-# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes from dist\SHA256SUMS.txt):
-#   hyperv-attachment.dll      27,136 B   76aa794765e8...
-#   hyperv-attachment.amd.dll  27,648 B   c8ffe996fc57...
-#   palepale-v-rs.exe       1,811,456 B   b6ba17e4e0d7...
-#   loader-gui.exe         17,569,792 B   d8edca0ea6be... (v0.1.0; embeds all 9 companions)
-# Release archive: palepale-v-rs-v0.1.0-windows-x64.zip (6,523,394 B, 083182decfc7...)
+# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes verified from dist\SHA256SUMS.txt):
+#   uefi-boot-ib-payload.efi   56,320 B   2aa6dcea6cc3...
+#   uefi-boot-standalone.efi   54,784 B   524df38b9486...
+#   hyperv-attachment.dll      44,032 B   0775cb25ff2a...
+#   hyperv-attachment.amd.dll  43,008 B   400961b06bdc...
+#   palepale-v-rs.exe       2,012,672 B   dda9a1a4d6dc...
+#   loader-gui.exe         18,603,008 B   92529f70397f... (v0.1.0; 102 tests; embeds all 9 companions matching dist/)
+#   jonas_dxe_rust.efi         37,376 B   2fe142c48ebd... (unchanged)
 
 .\dist\loader-gui.exe self-check          # add --json for structured output
 # Non-interactive / piped capture (GUI subsystem):
@@ -147,7 +151,7 @@ Preview plans read-only before any mutating step (`.\dist\loader-gui.exe detect`
 - **Headless OVMF smoke (no host mutation):** `scripts/qemu-smoke.ps1 -EfiPath <path-to-efi>`
 - **Non-TPM Phase H chain under OVMF:** `scripts/qemu-p5-vm.ps1`
 - **WSL2 + `swtpm` + OVMF PCR0–7 replay comparison:** `scripts/qemu-pcr-vm.ps1`
-- **Real-Windows VM acceptance checkpoints (`CP-0`..`CP-6`):** Clean Secure-Boot-ON baseline (`--check != 0x1337`), MOK enroll + TCG flip, Windows + Hyper-V desktop (`HypervisorPresent=True`, `SecureBoot=True`, `TpmReady=True`), live probe (`--check == 0x1337` + `--diagnose`), restore/cleanup + dedicated Boot-3, and baseline-identical PCR0–7 replay.
+- **Real-Windows VM acceptance checkpoints (`CP-0`..`CP-6`):** Clean Secure-Boot-ON baseline (`--check` fails closed with exit `1` on missing `PalePaleHcKey` or `2` on probe failure), MOK enroll + TCG flip, Windows + Hyper-V desktop (`HypervisorPresent=True`, `SecureBoot=True`, `TpmReady=True`), live sequential controller probe (read-only volatile `PalePaleHcKey` + `BindSession` + `--check == 0x1337` + `UnbindSession` -> `--diagnose` reporting `user CR3`, `KvaShadowEnabled` via `NtQuerySystemInformation(196)`, and `kernel CR3` via `HcType::KernelCr3 = 17`; split-CR3 capture not yet validated on KVA-Shadow-enabled hardware), restore/cleanup + dedicated Boot-3, and baseline-identical PCR0–7 replay.
 
 ---
 

@@ -393,6 +393,7 @@ impl LaunchHvOps for HardwareLaunchHvOps {
                 cpu_count: crate::efi::boot::cpu_count(),
                 ram_map_phys: crate::mem::ram_map::phys_addr() as usize,
                 ram_map_count: crate::mem::ram_map::count(),
+                hypercall_key: crate::efi::boot_key::key(),
             };
             // SAFETY: `hyperv_cr3` is active with identity maps in PML4[0] and
             // PML4[255], and `bi` is a live, initialized `BootInfo` populated

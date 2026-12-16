@@ -559,6 +559,18 @@ impl Amd {
         Cr3::from_raw(unsafe { addr_of!((*vmcb).save_state.cr3).read_volatile() })
     }
 
+    /// Reads `save_state.cpl` (`0..=3`) from `vmcb` via raw volatile access.
+    ///
+    /// # Safety
+    /// `vmcb` must be non-null, 8-byte-aligned, and point to a live [`Vmcb`] allocation whose
+    /// `save_state.cpl` field is initialized and readable without data races (no concurrent writes
+    /// and no conflicting live `&mut` references) for the duration of the call.
+    #[inline]
+    pub unsafe fn guest_cpl_from_vmcb(vmcb: *const Vmcb) -> u8 {
+        // SAFETY: Caller guarantees `vmcb` is live, aligned, and initialized/race-free at `save_state.cpl`.
+        (unsafe { addr_of!((*vmcb).save_state.cpl).read_volatile() }) & 0x3
+    }
+
     /// Reads `control.nested_cr3` from `vmcb`.
     ///
     /// # Safety
@@ -629,6 +641,43 @@ impl Amd {
         // SAFETY: Caller guarantees `vmcb` is live, aligned, initialized, and exclusively accessible
         // at `control.tlb_control`.
         unsafe { Self::flush_slat_cache_in_vmcb_with(vmcb, Self::tlb_flush_control()) };
+    }
+
+    /// Requests a guest TLB flush in `vmcb` for a pure `nested_cr3` switch (`HYPERV <-> SHADOW`).
+    ///
+    /// AMD SVM TLB entries are tagged by `ASID` rather than `nested_cr3`, so switching `nested_cr3`
+    /// must still flush the guest's TLB (`0x03` when `FlushByAsid` is supported, else `0x01`,
+    /// preserving any already-pending `0x01`).
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::flush_slat_cache_in_vmcb`].
+    #[inline]
+    pub unsafe fn flush_slat_on_root_switch_in_vmcb(vmcb: *mut Vmcb) {
+        // SAFETY: Preconditions match `Self::flush_slat_cache_in_vmcb`.
+        unsafe { Self::flush_slat_cache_in_vmcb(vmcb) };
+    }
+
+    /// Requests a guest TLB flush in `vmcb` after mutating a single NPT root (`_root`).
+    ///
+    /// AMD SVM `TLB_CONTROL` invalidates by guest `ASID` rather than `nested_cr3`, so single-root
+    /// invalidation performs the same `0x03` / `0x01`-fallback guest TLB flush.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::flush_slat_cache_in_vmcb`].
+    #[inline]
+    pub unsafe fn flush_slat_single_in_vmcb(vmcb: *mut Vmcb, _root: Cr3) {
+        // SAFETY: Preconditions match `Self::flush_slat_cache_in_vmcb`.
+        unsafe { Self::flush_slat_cache_in_vmcb(vmcb) };
+    }
+
+    /// Requests a guest TLB flush in `vmcb` across both NPT roots (mutations and NMI shootdowns).
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::flush_slat_cache_in_vmcb`].
+    #[inline]
+    pub unsafe fn flush_slat_both_in_vmcb(vmcb: *mut Vmcb) {
+        // SAFETY: Preconditions match `Self::flush_slat_cache_in_vmcb`.
+        unsafe { Self::flush_slat_cache_in_vmcb(vmcb) };
     }
 
     /// Reads `control.first_exit_info` and `control.second_exit_info` from `vmcb` and decodes NPF.
@@ -787,6 +836,18 @@ impl Amd {
         unsafe { Self::guest_cr3_from_vmcb(vmcb.cast_const()) }
     }
 
+    /// Reads `save_state.cpl` (`0..=3`) from the current vCPU's VMCB.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn guest_cpl() -> u8 {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live VMCB.
+        unsafe { Self::guest_cpl_from_vmcb(vmcb.cast_const()) }
+    }
+
     /// Reads `save_state.rip` from the current vCPU's VMCB.
     ///
     /// # Safety
@@ -847,20 +908,66 @@ impl Amd {
         unsafe { Self::set_slat_cr3_in_vmcb(vmcb, cr3) };
     }
 
-    /// Requests a SLAT/TLB flush in the current vCPU's VMCB (`FLUSH_GUEST_TLB_ENTRIES` `0x03`
-    /// when `FlushByAsid` was probed during [`Self::init`], else `FLUSH_ENTIRE_TLB` `0x01`),
-    /// without downgrading an already-pending `FLUSH_ENTIRE_TLB`.
+    /// Requests a guest TLB flush in the current vCPU's VMCB on a pure `nested_cr3` switch
+    /// (`FLUSH_GUEST_TLB_ENTRIES` `0x03` when `FlushByAsid` was probed during [`Self::init`],
+    /// else `FLUSH_ENTIRE_TLB` `0x01`, preserving any already-pending `0x01`).
+    ///
+    /// Unlike Intel EPT (`EPTP[51:12]` tagging), AMD SVM TLBs are tagged by `ASID`, so a pure
+    /// `nested_cr3` switch must still flush the guest TLB on `VMRUN`.
+    ///
+    /// Lock-free and allocation-free.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] and [`Self::flush_slat_on_root_switch_in_vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn flush_slat_on_root_switch() {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
+        unsafe { Self::flush_slat_on_root_switch_in_vmcb(vmcb) };
+    }
+
+    /// Requests a guest TLB flush in the current vCPU's VMCB after mutating a single NPT root
+    /// (`root`).
     ///
     /// Lock-free and allocation-free; safe to call from NMI context when preconditions hold.
     ///
     /// # Safety
-    /// Uphold [`Self::vmcb`] and [`Self::flush_slat_cache_in_vmcb`] preconditions.
+    /// Uphold [`Self::vmcb`] and [`Self::flush_slat_single_in_vmcb`] preconditions.
     #[inline]
-    pub unsafe fn flush_slat_cache() {
+    pub unsafe fn flush_slat_single(root: Cr3) {
         // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
         let vmcb = unsafe { Self::vmcb() };
         // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
-        unsafe { Self::flush_slat_cache_in_vmcb(vmcb) };
+        unsafe { Self::flush_slat_single_in_vmcb(vmcb, root) };
+    }
+
+    /// Requests a SLAT/TLB flush in the current vCPU's VMCB across both NPT roots
+    /// (`FLUSH_GUEST_TLB_ENTRIES` `0x03` when `FlushByAsid` was probed during [`Self::init`],
+    /// else `FLUSH_ENTIRE_TLB` `0x01`), without downgrading an already-pending `FLUSH_ENTIRE_TLB`.
+    ///
+    /// Lock-free and allocation-free; safe to call from NMI context when preconditions hold.
+    ///
+    /// # Safety
+    /// Uphold [`Self::vmcb`] and [`Self::flush_slat_both_in_vmcb`] preconditions.
+    #[inline]
+    pub unsafe fn flush_slat_both() {
+        // SAFETY: Caller guarantees SVM host VMEXIT context and initialized `VMCB_GADGET`.
+        let vmcb = unsafe { Self::vmcb() };
+        // SAFETY: `vmcb` points to the current vCPU's live writable VMCB.
+        unsafe { Self::flush_slat_both_in_vmcb(vmcb) };
+    }
+
+    /// Zero-argument compatibility alias for [`Self::flush_slat_both`].
+    ///
+    /// Lock-free and allocation-free; safe to call from NMI context when preconditions hold.
+    ///
+    /// # Safety
+    /// Uphold [`Self::flush_slat_both`] preconditions.
+    #[inline]
+    pub unsafe fn flush_slat_cache() {
+        // SAFETY: Preconditions match `Self::flush_slat_both`.
+        unsafe { Self::flush_slat_both() };
     }
 
     /// Reads and decodes the current Nested Page Fault from `first_exit_info`/`second_exit_info`.
@@ -918,6 +1025,12 @@ impl ArchBackend for Amd {
     unsafe fn guest_cr3() -> Cr3 {
         // SAFETY: Preconditions match `ArchBackend::guest_cr3`.
         unsafe { Amd::guest_cr3() }
+    }
+
+    #[inline]
+    unsafe fn guest_cpl() -> u8 {
+        // SAFETY: Preconditions match `ArchBackend::guest_cpl`.
+        unsafe { Amd::guest_cpl() }
     }
 
     #[inline]
@@ -982,6 +1095,24 @@ impl ArchBackend for Amd {
     }
 
     #[inline]
+    unsafe fn flush_slat_on_root_switch() {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_on_root_switch`.
+        unsafe { Amd::flush_slat_on_root_switch() };
+    }
+
+    #[inline]
+    unsafe fn flush_slat_single(root: Cr3) {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_single`.
+        unsafe { Amd::flush_slat_single(root) };
+    }
+
+    #[inline]
+    unsafe fn flush_slat_both() {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_both`.
+        unsafe { Amd::flush_slat_both() };
+    }
+
+    #[inline]
     unsafe fn flush_slat_cache() {
         // SAFETY: Preconditions match `ArchBackend::flush_slat_cache`.
         unsafe { Amd::flush_slat_cache() };
@@ -995,8 +1126,46 @@ impl ArchBackend for Amd {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static AMD_GLOBALS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct AmdGlobalsGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl AmdGlobalsGuard {
+        pub(crate) fn acquire() -> Self {
+            let lock = AMD_GLOBALS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Assert clean zero-initialized entry state BEFORE installing the teardown guard so
+            // leaked global state is never silently masked before failing.
+            // SAFETY: `lock` serializes all host-test access to `VMCB_GADGET` and `FLUSH_BY_ASID`.
+            assert_eq!(
+                unsafe { read_gadget() },
+                [0u8; VMCB_GADGET_SIZE],
+                "VMCB_GADGET must be clean/zeroed on fixture entry"
+            );
+            assert!(
+                !read_flush_by_asid(),
+                "FLUSH_BY_ASID must be false on fixture entry"
+            );
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for AmdGlobalsGuard {
+        fn drop(&mut self) {
+            // SAFETY: Rust runs `Drop::drop` strictly before dropping struct fields, so `self._lock`
+            // remains held across this teardown write (including during unwind) and is released only
+            // after `VMCB_GADGET` and `FLUSH_BY_ASID` are restored to their clean defaults.
+            unsafe { reset_gadget() };
+            reset_flush_by_asid();
+        }
+    }
 
     pub(in crate::arch) const fn gadget_buf_size() -> usize {
         size_of::<VmcbGadgetBuf>()

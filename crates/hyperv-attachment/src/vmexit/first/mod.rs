@@ -17,12 +17,14 @@
 //!   `intr::nmi::init()` have all completed and been published with `Ordering::Release`.
 //! - [`handle_non_bsp`] preserves the reference's single global once (`first.cpp:46-61`): BSP
 //!   VMEXITs return early without setting [`NON_BSP_ONCE`]; the first non-BSP VMEXIT (after
-//!   [`handle`] has established `FIRST_ONCE == DONE`) flips [`NON_BSP_ONCE`] and calls
-//!   [`crate::slat::hook::hide_heap`] globally once. Subsequent VMEXITs on all vCPUs return on the
-//!   `Ordering::Acquire` fast path without reading `GS`.
+//!   [`handle`] has established `FIRST_ONCE == DONE`) flips [`NON_BSP_ONCE`], calls
+//!   [`crate::slat::hook::hide_heap`] globally once, and broadcasts a cross-vCPU SLAT shootdown
+//!   via [`crate::slat::hook::cache::flush_all`] whenever any PTE was modified. Subsequent VMEXITs
+//!   on all vCPUs return on the `Ordering::Acquire` fast path without reading `GS`.
 //! - Neither [`handle`] nor [`handle_non_bsp`] is NMI-safe (`handle` initializes APIC/IDT and
-//!   wipes the UEFI boot image; `handle_non_bsp` invokes `slat::hook::hide_heap`, acquiring
-//!   `HOOKS.write()` at Lock Level 2 -> `page::PAGE_MTX` at Lock Level 5).
+//!   wipes the UEFI boot image; `handle_non_bsp` invokes `slat::hook::hide_heap` and
+//!   `slat::hook::cache::flush_all`, acquiring `HOOKS.write()` at Lock Level 2 -> `page::PAGE_MTX`
+//!   at Lock Level 5 before dropping all locks for the shootdown).
 
 use crate::sync::{Once, SyncCell};
 use core::mem::{align_of, size_of};
@@ -33,7 +35,7 @@ const _: () = {
     assert!(size_of::<usize>() == 8);
     assert!(size_of::<PhysRange>() == 16);
     assert!(align_of::<PhysRange>() == 8);
-    assert!(size_of::<BootInfo>() == 88);
+    assert!(size_of::<BootInfo>() == 96);
     assert!(align_of::<BootInfo>() == 8);
 
     const fn assert_copy<T: Copy>() {}
@@ -126,11 +128,17 @@ where
 }
 
 /// Injectable core of [`handle_non_bsp`]: fast-paths once `once` is `true`, skips BSP callers
-/// without modifying `once`, and invokes `hide_heap` globally once on the winning non-BSP caller.
-fn handle_non_bsp_with<FIsBsp, FHideHeap>(once: &AtomicBool, is_bsp: FIsBsp, hide_heap: FHideHeap)
-where
+/// without modifying `once`, invokes `hide_heap` globally once on the winning non-BSP caller, and
+/// invokes `flush_all` strictly after `hide_heap` whenever any SLAT PTE was modified.
+fn handle_non_bsp_with<FIsBsp, FHideHeap, FFlushAll>(
+    once: &AtomicBool,
+    is_bsp: FIsBsp,
+    hide_heap: FHideHeap,
+    flush_all: FFlushAll,
+) where
     FIsBsp: FnOnce() -> bool,
-    FHideHeap: FnOnce(),
+    FHideHeap: FnOnce() -> crate::slat::hook::HideOutcome,
+    FFlushAll: FnOnce(),
 {
     if once.load(Ordering::Acquire) {
         return;
@@ -145,8 +153,12 @@ where
     }
 
     // The shadow SLAT table is created lazily on the first hook, which hides the heap for itself;
-    // here we hide the attachment heap in Hyper-V's SLAT table once globally (`first.cpp:59-60`).
-    hide_heap();
+    // here we hide the attachment heap in Hyper-V's SLAT table once globally (`first.cpp:59-60`),
+    // then shoot down stale SLAT TLB entries across all vCPUs whenever any PTE changed.
+    let outcome = hide_heap();
+    if outcome.ok || outcome.mutated {
+        flush_all();
+    }
 }
 
 /// Records the UEFI boot image physical range from `bi` for wiping on the first VMEXIT.
@@ -220,29 +232,33 @@ pub unsafe fn handle() {
     );
 }
 
-/// Hides the attachment heap in Hyper-V's SLAT table globally once on the first non-BSP VMEXIT.
+/// Hides the attachment heap in Hyper-V's SLAT table globally once on the first non-BSP VMEXIT
+/// and broadcasts a SLAT shootdown whenever any mapping changed.
 ///
 /// BSP VMEXITs return early without flipping [`NON_BSP_ONCE`]. Once the first non-BSP VMEXIT
-/// claims [`NON_BSP_ONCE`] and runs [`crate::slat::hook::hide_heap`], all subsequent VMEXITs on
-/// every logical processor return immediately on the `Ordering::Acquire` fast path without reading
-/// `GS`.
+/// claims [`NON_BSP_ONCE`], runs [`crate::slat::hook::hide_heap`], and (if any PTE changed)
+/// broadcasts [`crate::slat::hook::cache::flush_all`], all subsequent VMEXITs on every logical
+/// processor return immediately on the `Ordering::Acquire` fast path without reading `GS`.
 ///
 /// Mirrors `vmexit::first::handle_non_bsp` in
-/// `reference-hyper-reV/hyperv-attachment/src/vmexit/first/first.cpp`.
+/// `reference-hyper-reV/hyperv-attachment/src/vmexit/first/first.cpp`, extended with the
+/// post-hide SLAT TLB shootdown.
 ///
 /// # Safety
 /// - Must **not** be called from NMI context (when claiming [`NON_BSP_ONCE`], invokes
 ///   [`crate::slat::hook::hide_heap`], acquiring `HOOKS.write()` at Lock Level 2 ->
-///   `page::PAGE_MTX` at Lock Level 5).
-/// - Caller must **not** already hold `HOOKS` or any lock at level `>= 3`.
-/// - [`handle`] must have completed and happened-before this call so `slat::cr3::HYPERV` is
-///   published.
+///   `page::PAGE_MTX` at Lock Level 5, and then [`crate::slat::hook::cache::flush_all`] with no
+///   locks held).
+/// - Caller must **not** already hold `SHADOW_MTX`, `HOOKS`, or any lock at level `>= 3`.
+/// - [`handle`] must have completed and happened-before this call so `slat::cr3::HYPERV` and
+///   `intr::nmi` (`APIC_INST` / Intel IDT\[2\]) are published.
 /// - Whenever [`NON_BSP_ONCE`] is `false`:
 ///   - `crate::vcpu::init` must have completed and caller must uphold all [`crate::vcpu::is_bsp`]
 ///     `GS` hardware preconditions.
-///   - On a non-BSP processor, caller must uphold all [`crate::slat::hook::hide_heap`]
-///     preconditions (non-concurrency with `slat::cr3::init_shadow`, live identity-mapped SLAT
-///     tables, allocator, exclusive software ownership, and `PORTING.md` §5 #11/#36/#37/#39).
+///   - On a non-BSP processor, caller must uphold all [`crate::slat::hook::hide_heap`] and
+///     [`crate::slat::hook::cache::flush_all`] preconditions (non-concurrency with
+///     `slat::cr3::init_shadow`, live identity-mapped SLAT tables, allocator, exclusive software
+///     ownership, APIC/NMI readiness, and `PORTING.md` §5 #11/#36/#37/#39).
 pub unsafe fn handle_non_bsp() {
     handle_non_bsp_with(
         &NON_BSP_ONCE,
@@ -253,9 +269,14 @@ pub unsafe fn handle_non_bsp() {
         },
         || {
             // SAFETY: Caller guarantees `handle()` happened-before this call, non-NMI context,
-            // lock order, and all `slat::hook::hide_heap` preconditions. Reference C++ ignores the
-            // boolean return (`first.cpp:60`).
-            let _ = unsafe { crate::slat::hook::hide_heap() };
+            // lock order, and all `slat::hook::hide_heap` preconditions.
+            unsafe { crate::slat::hook::hide_heap() }
+        },
+        || {
+            // SAFETY: `hide_heap()` released `HOOKS.write()` before returning; caller guarantees
+            // `handle()` happened-before this call (publishing `APIC_INST` and `HYPERV`), non-NMI
+            // context, zero held locks, and all `slat::hook::cache::flush_all` preconditions.
+            let _ = unsafe { crate::slat::hook::cache::flush_all() };
         },
     );
 }
@@ -588,6 +609,7 @@ mod tests {
                 cpu_count: 8,
                 ram_map_phys: 0,
                 ram_map_count: 0,
+                hypercall_key: 0,
             };
             // SAFETY: Serialized single-threaded test; `arena.ptr` is 4 KiB-aligned, covers
             // 2 pages (`8192` bytes), and strictly contains `[0x137..0x133C)`.
@@ -963,11 +985,13 @@ mod tests {
 
     #[test]
     fn handle_non_bsp_skips_bsp_runs_once_on_first_non_bsp_and_fast_paths_after() {
+        use crate::slat::hook::HideOutcome;
+
         let run = || {
             let is_bsp_calls = Cell::new(0usize);
-            let hide_calls = Cell::new(0usize);
+            let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
 
-            // 1. Repeated BSP calls must never set `NON_BSP_ONCE` or invoke `hide_heap`.
+            // 1. Repeated BSP calls must never set `NON_BSP_ONCE`, invoke `hide_heap`, or flush.
             for expected_bsp_checks in 1..=3 {
                 handle_non_bsp_with(
                     &NON_BSP_ONCE,
@@ -976,15 +1000,20 @@ mod tests {
                         true
                     },
                     || {
-                        hide_calls.set(hide_calls.get() + 1);
+                        events.borrow_mut().push("hide_heap");
+                        HideOutcome {
+                            ok: true,
+                            mutated: true,
+                        }
                     },
+                    || events.borrow_mut().push("flush_all"),
                 );
                 assert_eq!(is_bsp_calls.get(), expected_bsp_checks);
-                assert_eq!(hide_calls.get(), 0);
+                assert!(events.borrow().is_empty());
                 assert!(!NON_BSP_ONCE.load(Ordering::Acquire));
             }
 
-            // 2. First non-BSP call flips `NON_BSP_ONCE` before calling `hide_heap` once.
+            // 2. First non-BSP call flips `NON_BSP_ONCE`, runs `hide_heap`, then calls `flush_all`.
             handle_non_bsp_with(
                 &NON_BSP_ONCE,
                 || {
@@ -996,25 +1025,70 @@ mod tests {
                         NON_BSP_ONCE.load(Ordering::Acquire),
                         "NON_BSP_ONCE must already be true when hide_heap executes"
                     );
-                    hide_calls.set(hide_calls.get() + 1);
+                    events.borrow_mut().push("hide_heap");
+                    HideOutcome {
+                        ok: true,
+                        mutated: true,
+                    }
+                },
+                || {
+                    events.borrow_mut().push("flush_all");
                 },
             );
             assert_eq!(is_bsp_calls.get(), 4);
-            assert_eq!(hide_calls.get(), 1);
+            assert_eq!(events.borrow().as_slice(), &["hide_heap", "flush_all"]);
             assert!(NON_BSP_ONCE.load(Ordering::Acquire));
 
             // 3. Subsequent calls (both non-BSP and BSP) take the `Acquire` fast path without
-            //    even calling `is_bsp` or `hide_heap`.
+            //    even calling `is_bsp`, `hide_heap`, or `flush_all`.
             for _ in 0..4 {
                 handle_non_bsp_with(
                     &NON_BSP_ONCE,
                     || panic!("fast path must return before checking is_bsp"),
                     || panic!("fast path must return before calling hide_heap"),
+                    || panic!("fast path must return before calling flush_all"),
                 );
             }
             assert_eq!(is_bsp_calls.get(), 4);
-            assert_eq!(hide_calls.get(), 1);
+            assert_eq!(events.borrow().as_slice(), &["hide_heap", "flush_all"]);
             assert!(NON_BSP_ONCE.load(Ordering::Acquire));
+
+            // 4. Partial hide mutation (`ok: false, mutated: true`) still invokes `flush_all`;
+            //    zero-mutation failure (`ok: false, mutated: false`, e.g. heap_pages == 0) skips it.
+            let partial_once = AtomicBool::new(false);
+            let partial_events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+            handle_non_bsp_with(
+                &partial_once,
+                || false,
+                || {
+                    partial_events.borrow_mut().push("hide_heap_partial");
+                    HideOutcome {
+                        ok: false,
+                        mutated: true,
+                    }
+                },
+                || partial_events.borrow_mut().push("flush_all"),
+            );
+            assert_eq!(
+                partial_events.borrow().as_slice(),
+                &["hide_heap_partial", "flush_all"]
+            );
+
+            let empty_once = AtomicBool::new(false);
+            let empty_events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+            handle_non_bsp_with(
+                &empty_once,
+                || false,
+                || {
+                    empty_events.borrow_mut().push("hide_heap_empty");
+                    HideOutcome {
+                        ok: false,
+                        mutated: false,
+                    }
+                },
+                || empty_events.borrow_mut().push("flush_all"),
+            );
+            assert_eq!(empty_events.borrow().as_slice(), &["hide_heap_empty"]);
         };
         // SAFETY: Serialized single-threaded test with clean entry and unwind-safe teardown.
         unsafe {
@@ -1035,7 +1109,15 @@ mod tests {
                 unsafe {
                     init(&bi);
                 }
-                handle_non_bsp_with(&NON_BSP_ONCE, || false, || {});
+                handle_non_bsp_with(
+                    &NON_BSP_ONCE,
+                    || false,
+                    || HideOutcome {
+                        ok: true,
+                        mutated: true,
+                    },
+                    || {},
+                );
                 assert!(NON_BSP_ONCE.load(Ordering::Acquire));
                 panic!("intentional unwind to verify FirstGlobalsResetGuard teardown");
             };
@@ -1057,12 +1139,15 @@ mod tests {
 
     #[test]
     fn handle_non_bsp_concurrent_mixed_vcpus_invokes_hide_heap_exactly_once() {
+        use crate::slat::hook::HideOutcome;
+
         let run = || {
             // Phase 1: Concurrent BSP-only race must leave `NON_BSP_ONCE == false` and call
-            // `hide_heap` zero times.
+            // `hide_heap` and `flush_all` zero times.
             let bsp_start = Rendezvous::new();
             let bsp_checks = AtomicUsize::new(0);
             let bsp_hides = AtomicUsize::new(0);
+            let bsp_flushes = AtomicUsize::new(0);
 
             std::thread::scope(|s| {
                 let mut spawn_guard = RendezvousAbortGuard::new(&bsp_start);
@@ -1072,6 +1157,7 @@ mod tests {
                     let start_ref = &bsp_start;
                     let checks_ref = &bsp_checks;
                     let hides_ref = &bsp_hides;
+                    let flushes_ref = &bsp_flushes;
 
                     handles.push(s.spawn(move || {
                         let mut worker_guard = RendezvousAbortGuard::new(start_ref);
@@ -1087,6 +1173,13 @@ mod tests {
                             },
                             || {
                                 hides_ref.fetch_add(1, Ordering::Relaxed);
+                                HideOutcome {
+                                    ok: true,
+                                    mutated: true,
+                                }
+                            },
+                            || {
+                                flushes_ref.fetch_add(1, Ordering::Relaxed);
                             },
                         );
                     }));
@@ -1100,14 +1193,16 @@ mod tests {
 
             assert_eq!(bsp_checks.load(Ordering::Relaxed), RACE_WORKERS);
             assert_eq!(bsp_hides.load(Ordering::Relaxed), 0);
+            assert_eq!(bsp_flushes.load(Ordering::Relaxed), 0);
             assert!(!NON_BSP_ONCE.load(Ordering::Acquire));
 
-            // Phase 2: Concurrent mixed BSP + non-BSP race must invoke `hide_heap` strictly once,
-            // strictly from a non-BSP worker.
+            // Phase 2: Concurrent mixed BSP + non-BSP race must invoke `hide_heap` then
+            // `flush_all` strictly once, strictly from a non-BSP worker.
             const BSP_THREADS: usize = 2;
             let total_workers = BSP_THREADS + RACE_WORKERS;
             let mixed_start = Rendezvous::new();
             let hide_calls = AtomicUsize::new(0);
+            let flush_calls = AtomicUsize::new(0);
 
             std::thread::scope(|s| {
                 let mut spawn_guard = RendezvousAbortGuard::new(&mixed_start);
@@ -1117,6 +1212,7 @@ mod tests {
                     let is_bsp_cpu = idx < BSP_THREADS;
                     let start_ref = &mixed_start;
                     let hide_ref = &hide_calls;
+                    let flush_ref = &flush_calls;
 
                     handles.push(s.spawn(move || {
                         let mut worker_guard = RendezvousAbortGuard::new(start_ref);
@@ -1134,6 +1230,19 @@ mod tests {
                                     "NON_BSP_ONCE must be true before hide_heap runs"
                                 );
                                 hide_ref.fetch_add(1, Ordering::Relaxed);
+                                HideOutcome {
+                                    ok: true,
+                                    mutated: true,
+                                }
+                            },
+                            || {
+                                assert!(!is_bsp_cpu, "BSP must never invoke flush_all");
+                                assert_eq!(
+                                    hide_ref.load(Ordering::Relaxed),
+                                    1,
+                                    "flush_all must run strictly after hide_heap"
+                                );
+                                flush_ref.fetch_add(1, Ordering::Relaxed);
                             },
                         );
                     }));
@@ -1146,6 +1255,7 @@ mod tests {
             });
 
             assert_eq!(hide_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(flush_calls.load(Ordering::Relaxed), 1);
             assert!(NON_BSP_ONCE.load(Ordering::Acquire));
 
             // Post-race call must take the `Acquire` fast path without querying `is_bsp`.
@@ -1153,6 +1263,7 @@ mod tests {
                 &NON_BSP_ONCE,
                 || panic!("post-race fast path must not invoke is_bsp"),
                 || panic!("post-race fast path must not invoke hide_heap"),
+                || panic!("post-race fast path must not invoke flush_all"),
             );
         };
         // SAFETY: Serialized fixture; all scoped worker threads join before returning or

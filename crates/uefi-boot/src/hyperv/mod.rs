@@ -127,6 +127,7 @@ pub(crate) struct BootEnv {
     pub cpu_count: usize,
     pub ram_map_phys: usize,
     pub ram_map_count: usize,
+    pub hypercall_key: u64,
 }
 
 /// Returns the relative-displacement descriptor for the detected VMEXIT call
@@ -458,6 +459,7 @@ pub(crate) unsafe fn place_hooks_with(
         cpu_count: env.cpu_count,
         ram_map_phys: env.ram_map_phys,
         ram_map_count: env.ram_map_count,
+        hypercall_key: env.hypercall_key,
     };
 
     let vmexit_detour = call_hva_entry(&bi);
@@ -548,6 +550,7 @@ pub unsafe fn place_hooks(entry_point: *mut c_void) -> EfiStatus {
                 cpu_count: boot::cpu_count(),
                 ram_map_phys: crate::mem::ram_map::phys_addr() as usize,
                 ram_map_count: crate::mem::ram_map::count(),
+                hypercall_key: crate::efi::boot_key::key(),
             },
             |bi| {
                 // SAFETY: Caller guarantees `hyperv-attachment` is mapped in
@@ -613,7 +616,7 @@ mod test_sync {
 
 // Compile-time signature, ABI, and signature-metadata pins.
 const _: () = {
-    assert!(size_of::<BootInfo>() == 88);
+    assert!(size_of::<BootInfo>() == 96);
     assert!(size_of::<PhysRange>() == 16);
     assert!(sig::CODE_CAVE_16.pattern.len() == 16);
     assert!(sig::CODE_CAVE_16.pattern.len() >= STUB_SIZE);
@@ -666,6 +669,7 @@ mod tests {
         cpu_count: 16,
         ram_map_phys: 0x0000_0000_4000_2000,
         ram_map_count: 5,
+        hypercall_key: 0x0000_CAFE_BABE_1234,
     };
 
     #[repr(align(4096))]
@@ -885,9 +889,11 @@ mod tests {
         );
         assert_eq!(bi.usable_heap_base, SAMPLE_ENV.usable_heap_base);
         assert_eq!(bi.curr_cpu_id_gs_off, gs_off_val);
+        assert_eq!(bi.hypercall_key, SAMPLE_ENV.hypercall_key);
         assert_eq!(bi.cpu_count, SAMPLE_ENV.cpu_count);
         assert_eq!(bi.ram_map_phys, SAMPLE_ENV.ram_map_phys);
         assert_eq!(bi.ram_map_count, SAMPLE_ENV.ram_map_count);
+        assert_eq!(bi.hypercall_key, SAMPLE_ENV.hypercall_key);
 
         // SAFETY: `cave_off` and `vmexit_off` are within `buf`.
         let expected_cave = unsafe { base.add(cave_off) };
@@ -977,6 +983,7 @@ mod tests {
             assert_eq!(bi.vmcb_gadget, base.add(vmcb_off));
         }
         assert_eq!(bi.curr_cpu_id_gs_off, gs_off_val);
+        assert_eq!(bi.hypercall_key, SAMPLE_ENV.hypercall_key);
 
         // Verify negative displacement resolves back to `cave_off`, while decoy
         // Intel call site remains untouched.

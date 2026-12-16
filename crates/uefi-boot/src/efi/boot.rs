@@ -38,8 +38,8 @@ static CURR_PHYS_BASE: SyncCell<PhysAddr> = SyncCell::new(0);
 /// Survives `ExitBootServices` for handoff in `BootInfo.boot_img.size`.
 static CURR_IMG_SIZE: SyncCell<u64> = SyncCell::new(0);
 
-/// Total logical processor count reported by `EFI_MP_SERVICES_PROTOCOL`
-/// (`efi::cpu_count`).
+/// Enabled logical processor count reported by `EFI_MP_SERVICES_PROTOCOL`
+/// (`efi::cpu_count`), falling back to total count when firmware reports `0` enabled.
 ///
 /// Survives `ExitBootServices` for handoff in `BootInfo.cpu_count`.
 static CPU_COUNT: SyncCell<usize> = SyncCell::new(0);
@@ -108,12 +108,14 @@ pub fn open_boot_file(path_utf16_nul: &[u16], mode: u64, attr: u64) -> Result<Fi
     unsafe { File::open_raw(boot_partition().native(), path_utf16_nul, mode, attr) }
 }
 
-/// Queries total logical processors via `EFI_MP_SERVICES_PROTOCOL` and updates
+/// Queries logical processors via `EFI_MP_SERVICES_PROTOCOL` and updates
 /// [`cpu_count`] (`query_cpu_count` in `boot.cpp:14-27`).
 ///
-/// On any failure (null `boot_services`, absent MP Services protocol, or failed
-/// `GetNumberOfProcessors`), sets `cpu_count` to `0` and returns the error
-/// [`EfiStatus`].
+/// Stores the `enabled` processor count (falling back to `total` if firmware
+/// reports `enabled == 0`) so disabled/offline logical processors do not inflate
+/// the vCPU table. On any failure (null `boot_services`, absent MP Services
+/// protocol, or failed `GetNumberOfProcessors`), sets `cpu_count` to `0` and
+/// returns the error [`EfiStatus`].
 pub fn query_cpu_count() -> EfiStatus {
     // SAFETY: Single-core BSP execution (or host tests serialized by `EfiTestGuard`).
     unsafe {
@@ -162,9 +164,10 @@ pub fn query_cpu_count() -> EfiStatus {
         };
     }
 
+    let count = if enabled != 0 { enabled } else { total };
     // SAFETY: Single-core BSP execution (or host tests serialized by `EfiTestGuard`).
     unsafe {
-        ptr::write(CPU_COUNT.get(), total);
+        ptr::write(CPU_COUNT.get(), count);
     }
     EfiStatus::SUCCESS
 }
@@ -647,7 +650,7 @@ mod tests {
         assert_eq!(boot_device(), dev_h);
         assert_eq!(curr_phys_base(), 0x0000_0000_2000_0000);
         assert_eq!(curr_img_size(), 0x1_8000);
-        assert_eq!(cpu_count(), 16);
+        assert_eq!(cpu_count(), 14);
         // Boot volume handle was NOT closed when stored in static `BOOT_PARTITION`.
         // SAFETY: No active call.
         assert_eq!(
@@ -689,7 +692,7 @@ mod tests {
 
         assert_eq!(curr_phys_base(), 0x0000_0000_2000_0000);
         assert_eq!(curr_img_size(), 0x1_8000);
-        assert_eq!(cpu_count(), 16);
+        assert_eq!(cpu_count(), 14);
         assert_eq!(boot_device(), dev_h);
         assert_eq!(boot_partition().native(), root_ptr);
 
@@ -800,14 +803,49 @@ mod tests {
         assert_eq!(find_boot_info(), EfiStatus::SUCCESS);
         assert_eq!(cpu_count(), 0);
 
-        // When MP Services is present, query_cpu_count populates total count;
-        // if GetNumberOfProcessors later fails, cpu_count resets to 0.
+        // When MP Services is present, query_cpu_count prefers enabled count,
+        // falls back to total when enabled == 0, and resets to 0 on error.
         // SAFETY: No active call.
         unsafe {
             (*scope.ctx_ptr).mp_locate_status = EfiStatus::SUCCESS;
         }
         assert_eq!(query_cpu_count(), EfiStatus::SUCCESS);
         assert_eq!(cpu_count(), 8);
+
+        // Enabled < total -> stores enabled (12, not 16).
+        // SAFETY: No active call.
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).total_cpus), 16);
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).enabled_cpus), 12);
+        }
+        assert_eq!(query_cpu_count(), EfiStatus::SUCCESS);
+        assert_eq!(cpu_count(), 12);
+
+        // Enabled == 0 with non-zero total -> falls back to total (16).
+        // SAFETY: No active call.
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).enabled_cpus), 0);
+        }
+        assert_eq!(query_cpu_count(), EfiStatus::SUCCESS);
+        assert_eq!(cpu_count(), 16);
+
+        // Both enabled == 0 and total == 0 -> stores 0.
+        // SAFETY: No active call.
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).total_cpus), 0);
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).enabled_cpus), 0);
+        }
+        assert_eq!(query_cpu_count(), EfiStatus::SUCCESS);
+        assert_eq!(cpu_count(), 0);
+
+        // Restore non-zero count then verify GetNumberOfProcessors failure resets cpu_count to 0.
+        // SAFETY: No active call.
+        unsafe {
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).total_cpus), 8);
+            ptr::write(ptr::addr_of_mut!((*mp_cell.get()).enabled_cpus), 6);
+        }
+        assert_eq!(query_cpu_count(), EfiStatus::SUCCESS);
+        assert_eq!(cpu_count(), 6);
 
         // SAFETY: No active call.
         unsafe {

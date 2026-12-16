@@ -13,6 +13,7 @@ use core::ptr::from_ref;
 use std::collections::{HashMap, HashSet};
 
 use pe::ImageRef;
+use shared::hypercall::normalize_cr3;
 
 use crate::nt::kernel_module::KernelModules;
 
@@ -27,16 +28,36 @@ pub struct KernelModule {
 }
 
 /// Owned kernel metadata cache replacing the reference file-static `sys::kern` globals.
+///
+/// Separates the controller's hardware CPL-3 CR3 (`user_cr3`) from the kernel-capable CR3
+/// (`kernel_cr3`, `KPROCESS.DirectoryTableBase`) so both non-KVA (`user_cr3 == kernel_cr3`)
+/// and Windows KVA Shadow / KPTI (`user_cr3 != kernel_cr3`) systems route usermode buffer
+/// accesses and upper-half kernel accesses to the right page-table root.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelState {
-    pub curr_cr3: u64,
+    /// Controller's CPL-3 CR3 (`KPROCESS.UserDirectoryTableBase` under KVA Shadow;
+    /// equal to `kernel_cr3` when KVA Shadow is inactive).
+    pub user_cr3: u64,
+    /// Kernel-capable CR3 (`KPROCESS.DirectoryTableBase`) mapping `ntoskrnl.exe` and
+    /// kernel structures. Equal to `user_cr3` on non-KVA systems.
+    pub kernel_cr3: u64,
     pub modules_list: HashMap<Vec<u8>, KernelModule>,
 }
 
 impl KernelState {
-    /// Creates an empty [`KernelState`] with `curr_cr3 == 0` and no cached modules.
+    /// Creates an empty [`KernelState`] with `user_cr3 == 0`, `kernel_cr3 == 0`, and no cached
+    /// modules.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` iff both CR3s are non-zero and refer to distinct physical PML4 roots
+    /// (Windows KVA Shadow / KPTI split user/kernel page tables).
+    #[inline]
+    pub const fn is_kva_split(&self) -> bool {
+        let u = normalize_cr3(self.user_cr3);
+        let k = normalize_cr3(self.kernel_cr3);
+        u != 0 && k != 0 && u != k
     }
 
     /// Looks up exact `b"ntoskrnl.exe"` metadata in `modules_list`.
@@ -50,7 +71,7 @@ impl KernelState {
     /// - `None` indicates unavailable snapshot input and preserves the entire state unchanged.
     /// - `Some(iter)` iterates once in supplied order, updates cached modules sequentially, and
     ///   prunes unseen entries only after normal iterator completion.
-    /// - `curr_cr3` is never queried or modified.
+    /// - `user_cr3` and `kernel_cr3` are never queried or modified.
     /// - Numeric `base` and `rva` values are metadata only and are never dereferenced.
     pub fn refresh_from_images<'n, 'i, I>(&mut self, snapshot: Option<I>)
     where
@@ -116,12 +137,37 @@ const _: () = assert!(size_of::<usize>() == 8);
 
 const NTOSKRNL_UNAVAILABLE_ERR: &str =
     "kernel initialization: ntoskrnl.exe metadata or image reads are unavailable";
+const KERNEL_CR3_UNAVAILABLE_ERR: &str =
+    "kernel initialization: failed to acquire a kernel-capable CR3";
 
+fn parse_single_module<FRead>(base: u64, size: u32, read_virt: &mut FRead) -> Option<KernelModule>
+where
+    FRead: FnMut(u64, &mut [u8]) -> bool,
+{
+    let dumped = crate::sys::dump::run(base, read_virt)?;
+    let image = dumped.image();
+    let mut exports = HashMap::new();
+    for exp in image.exports_bytes() {
+        if exp.forwarded {
+            continue;
+        }
+        if !exports.contains_key(exp.name) {
+            exports.insert(exp.name.to_vec(), base.wrapping_add(u64::from(exp.rva)));
+        }
+    }
+    Some(KernelModule {
+        base,
+        size,
+        exports,
+    })
+}
+
+#[cfg(test)]
 fn read_bytes_with_copy<FCopy>(
-    curr_cr3: u64,
+    user_cr3: u64,
     va: u64,
     out: &mut [u8],
-    cr3: u64,
+    target_cr3: u64,
     mut virt_copy: FCopy,
 ) -> bool
 where
@@ -132,29 +178,106 @@ where
     }
     let size = out.len() as u64;
     let dst_va = out.as_mut_ptr().expose_provenance() as u64;
-    virt_copy(cr3, va, curr_cr3, dst_va, size)
+    virt_copy(target_cr3, va, user_cr3, dst_va, size)
 }
 
 impl KernelState {
-    fn init_with_logger<FCr3, FSnap, FRead, FLog>(
+    #[allow(clippy::too_many_arguments)]
+    fn init_with_split_logger<FUserCr3, FKernelCr3, FSnap, FRead, FResolveSelf, FLog>(
         &mut self,
-        get_cr3: FCr3,
+        get_user_cr3: FUserCr3,
+        mut acquire_kernel_cr3: FKernelCr3,
         snapshot_modules: FSnap,
-        read_virt: FRead,
-        log_err: FLog,
+        mut read_virt: FRead,
+        resolve_self_cr3: FResolveSelf,
+        mut log_err: FLog,
     ) -> bool
     where
-        FCr3: FnOnce() -> u64,
+        FUserCr3: FnOnce() -> u64,
+        FKernelCr3: FnMut(u64, bool) -> Option<u64>,
         FSnap: FnOnce() -> KernelModules,
-        FRead: FnMut(u64, &mut [u8]) -> bool,
-        FLog: FnOnce(&str),
+        FRead: FnMut(u64, u64, &mut [u8]) -> bool,
+        FResolveSelf: FnOnce(&KernelState) -> Option<u64>,
+        FLog: FnMut(&str),
     {
-        self.curr_cr3 = get_cr3();
-        if self.curr_cr3 == 0 {
+        self.user_cr3 = get_user_cr3();
+        self.kernel_cr3 = 0;
+        let norm_user = normalize_cr3(self.user_cr3);
+        if norm_user == 0 {
             return false;
         }
 
-        self.parse_modules_with(snapshot_modules, read_virt);
+        let snapshot = snapshot_modules();
+        if snapshot.is_empty() {
+            log_err(NTOSKRNL_UNAVAILABLE_ERR);
+            return false;
+        }
+
+        let Some((nt_base, nt_size)) = snapshot
+            .iter()
+            .find(|m| m.is_valid() && m.name_bytes == NTOSKRNL_NAME)
+            .map(|m| (m.base as u64, m.size))
+        else {
+            log_err(NTOSKRNL_UNAVAILABLE_ERR);
+            return false;
+        };
+
+        let Some(raw_kcr3) = acquire_kernel_cr3(nt_base, false) else {
+            log_err(KERNEL_CR3_UNAVAILABLE_ERR);
+            return false;
+        };
+        let norm_kcr3 = normalize_cr3(raw_kcr3);
+        if norm_kcr3 == 0 {
+            log_err(KERNEL_CR3_UNAVAILABLE_ERR);
+            return false;
+        }
+        self.kernel_cr3 = if norm_kcr3 == norm_user {
+            self.user_cr3
+        } else {
+            norm_kcr3
+        };
+
+        // Parse `ntoskrnl.exe` first; on failure (e.g., transient/exited bootstrap CR3 under
+        // KVA Shadow), retry once with an explicit Ring -1 refresh capture.
+        let mut parsed_nt = parse_single_module(nt_base, nt_size, &mut |va, buf| {
+            read_virt(self.kernel_cr3, va, buf)
+        });
+        if parsed_nt.is_none()
+            && let Some(refreshed) = acquire_kernel_cr3(nt_base, true)
+        {
+            let norm_refreshed = normalize_cr3(refreshed);
+            if norm_refreshed != 0 {
+                self.kernel_cr3 = if norm_refreshed == norm_user {
+                    self.user_cr3
+                } else {
+                    norm_refreshed
+                };
+                parsed_nt = parse_single_module(nt_base, nt_size, &mut |va, buf| {
+                    read_virt(self.kernel_cr3, va, buf)
+                });
+            }
+        }
+
+        let Some(nt_mod) = parsed_nt else {
+            log_err(NTOSKRNL_UNAVAILABLE_ERR);
+            return false;
+        };
+        self.modules_list.insert(NTOSKRNL_NAME.to_vec(), nt_mod);
+
+        // Under KVA Shadow (`user_cr3 != kernel_cr3`), pin `kernel_cr3` to the controller's own
+        // persistent `KPROCESS.DirectoryTableBase` (`self_proc.cr3`) before parsing remaining
+        // modules so a transient bootstrap process CR3 cannot become stale later.
+        if normalize_cr3(self.user_cr3) != normalize_cr3(self.kernel_cr3)
+            && let Some(self_cr3) = resolve_self_cr3(self)
+        {
+            let norm_self = normalize_cr3(self_cr3);
+            if norm_self != 0 {
+                self.kernel_cr3 = norm_self;
+            }
+        }
+
+        let active_kcr3 = self.kernel_cr3;
+        self.parse_modules_snapshot(&snapshot, |va, buf| read_virt(active_kcr3, va, buf));
         if self.nt().is_none() {
             log_err(NTOSKRNL_UNAVAILABLE_ERR);
             return false;
@@ -163,84 +286,163 @@ impl KernelState {
         true
     }
 
-    /// Queries the current guest CR3 via `hypercall::curr_cr3`, refreshes loaded kernel
-    /// modules via [`Self::parse_modules`], and verifies `ntoskrnl.exe` metadata is cached.
+    /// Queries the controller's CPL-3 CR3 (`user_cr3`), snapshots loaded kernel modules to
+    /// locate `ntoskrnl.exe`, acquires a validated kernel-capable CR3 (`kernel_cr3`, returning
+    /// `user_cr3` immediately on non-KVA systems or capturing a CPL-0 CR3 under KVA Shadow),
+    /// parses `ntoskrnl.exe` first (retrying once with refresh on failure), pins `kernel_cr3`
+    /// to the controller's own `KPROCESS.DirectoryTableBase` when split, and parses remaining
+    /// kernel modules.
     ///
     /// # Safety
-    /// Caller must uphold all preconditions of `hypercall::curr_cr3` and
-    /// [`Self::parse_modules`] (compatible `hyperv-attachment` active in Ring -1 and
+    /// Caller must uphold all preconditions of `hypercall::curr_cr3`,
+    /// `hypercall::acquire_kernel_cr3`, `hypercall::mem_read`, `hypercall::translate_va`,
+    /// and [`Self::parse_modules`] (compatible `hyperv-attachment` active in Ring -1 and
     /// valid guest kernel address space / module mappings).
     pub unsafe fn init(&mut self) -> bool {
-        let active_cr3 = Cell::new(0u64);
-        self.init_with(
+        let active_user_cr3 = Cell::new(0u64);
+        self.init_with_split(
             || {
                 // SAFETY: Forwarded to caller's `KernelState::init` contract.
                 let cr3 = unsafe { crate::hypercall::curr_cr3() };
-                active_cr3.set(cr3);
+                active_user_cr3.set(cr3);
                 cr3
             },
+            |probe_va, refresh| {
+                // SAFETY: Forwarded to caller's `KernelState::init` contract.
+                if refresh {
+                    unsafe { crate::hypercall::acquire_kernel_cr3_refresh(probe_va) }
+                } else {
+                    unsafe { crate::hypercall::acquire_kernel_cr3(probe_va) }
+                }
+            },
             KernelModules::snapshot,
-            |va, buf| {
-                let cr3 = active_cr3.get();
-                read_bytes_with_copy(cr3, va, buf, cr3, |sc, sv, dc, dv, sz| {
-                    // SAFETY: Forwarded to caller's `KernelState::init` contract; `cr3`
-                    // is the freshly queried current guest CR3 and `buf` is initialized
-                    // with exposed writable provenance.
-                    unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-                })
+            |target_cr3, va, buf| {
+                let user_cr3 = active_user_cr3.get();
+                // SAFETY: Forwarded to caller's `KernelState::init` contract; `user_cr3` is
+                // the controller's CPL-3 CR3 and `target_cr3` is the validated kernel CR3.
+                unsafe { crate::hypercall::mem_read(user_cr3, target_cr3, va, buf).is_ok() }
+            },
+            |k| {
+                // SAFETY: `k` has valid `user_cr3`, bootstrap `kernel_cr3`, and cached `nt()`.
+                match unsafe { crate::sys::process::derive_offsets_and_self(k) } {
+                    Ok((_, self_proc)) => Some(self_proc.cr3),
+                    Err(err) => {
+                        crate::log_err!(
+                            "kernel initialization: failed to pin controller DirectoryTableBase ({err}); continuing with bootstrap kernel CR3"
+                        );
+                        None
+                    }
+                }
             },
         )
     }
 
-    /// Injectable equivalent of [`Self::init`] over caller-supplied CR3 query, kernel
-    /// module snapshot, and guest virtual-memory reader callbacks.
+    /// Injectable split-CR3 equivalent of [`Self::init`] over caller-supplied user CR3,
+    /// kernel CR3 acquisition, kernel module snapshot, CR3-explicit virtual-memory reader,
+    /// and controller self-CR3 pinning callbacks.
+    pub fn init_with_split<FUserCr3, FKernelCr3, FSnap, FRead, FResolveSelf>(
+        &mut self,
+        get_user_cr3: FUserCr3,
+        acquire_kernel_cr3: FKernelCr3,
+        snapshot_modules: FSnap,
+        read_virt: FRead,
+        resolve_self_cr3: FResolveSelf,
+    ) -> bool
+    where
+        FUserCr3: FnOnce() -> u64,
+        FKernelCr3: FnMut(u64, bool) -> Option<u64>,
+        FSnap: FnOnce() -> KernelModules,
+        FRead: FnMut(u64, u64, &mut [u8]) -> bool,
+        FResolveSelf: FnOnce(&KernelState) -> Option<u64>,
+    {
+        self.init_with_split_logger(
+            get_user_cr3,
+            acquire_kernel_cr3,
+            snapshot_modules,
+            read_virt,
+            resolve_self_cr3,
+            |msg| {
+                crate::log_err!("{msg}");
+            },
+        )
+    }
+
+    /// Injectable unified-CR3 (non-KVA) equivalent of [`Self::init`] over caller-supplied
+    /// CR3 query, kernel module snapshot, and guest virtual-memory reader callbacks.
     pub fn init_with<FCr3, FSnap, FRead>(
         &mut self,
         get_cr3: FCr3,
         snapshot_modules: FSnap,
-        read_virt: FRead,
+        mut read_virt: FRead,
     ) -> bool
     where
         FCr3: FnOnce() -> u64,
         FSnap: FnOnce() -> KernelModules,
         FRead: FnMut(u64, &mut [u8]) -> bool,
     {
-        self.init_with_logger(get_cr3, snapshot_modules, read_virt, |msg| {
-            crate::log_err!("{msg}");
-        })
+        let captured = Cell::new(0u64);
+        self.init_with_split(
+            || {
+                let cr3 = get_cr3();
+                captured.set(cr3);
+                cr3
+            },
+            |_probe_va, refresh| (!refresh).then(|| captured.get()),
+            snapshot_modules,
+            |_cr3, va, buf| read_virt(va, buf),
+            |_k| None,
+        )
+    }
+
+    #[cfg(test)]
+    fn init_with_logger<FCr3, FSnap, FRead, FLog>(
+        &mut self,
+        get_cr3: FCr3,
+        snapshot_modules: FSnap,
+        mut read_virt: FRead,
+        log_err: FLog,
+    ) -> bool
+    where
+        FCr3: FnOnce() -> u64,
+        FSnap: FnOnce() -> KernelModules,
+        FRead: FnMut(u64, &mut [u8]) -> bool,
+        FLog: FnMut(&str),
+    {
+        let captured = Cell::new(0u64);
+        self.init_with_split_logger(
+            || {
+                let cr3 = get_cr3();
+                captured.set(cr3);
+                cr3
+            },
+            |_probe_va, refresh| (!refresh).then(|| captured.get()),
+            snapshot_modules,
+            |_cr3, va, buf| read_virt(va, buf),
+            |_k| None,
+            log_err,
+        )
     }
 
     /// Snapshots loaded kernel modules via [`KernelModules::snapshot`], dumps any new or
-    /// changed module images under `self.curr_cr3`, updates non-forwarded export tables,
-    /// and prunes unseen modules.
+    /// changed module images under `self.kernel_cr3` (writing controller buffers under
+    /// `self.user_cr3`), updates non-forwarded export tables, and prunes unseen modules.
     ///
     /// # Safety
-    /// Caller must uphold all preconditions of `hypercall::virt_copy` for reading loaded
-    /// kernel module headers and sections under `self.curr_cr3`.
+    /// Caller must uphold all preconditions of `hypercall::mem_read` for reading loaded
+    /// kernel module headers and sections under `self.kernel_cr3`.
     pub unsafe fn parse_modules(&mut self) {
-        let curr_cr3 = self.curr_cr3;
+        let user_cr3 = self.user_cr3;
+        let kernel_cr3 = self.kernel_cr3;
         self.parse_modules_with(KernelModules::snapshot, |va, buf| {
-            read_bytes_with_copy(curr_cr3, va, buf, curr_cr3, |sc, sv, dc, dv, sz| {
-                // SAFETY: Forwarded to caller's `KernelState::parse_modules` contract;
-                // `buf` is initialized with exposed writable provenance.
-                unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-            })
+            // SAFETY: Forwarded to caller's `KernelState::parse_modules` contract.
+            unsafe { crate::hypercall::mem_read(user_cr3, kernel_cr3, va, buf).is_ok() }
         });
     }
 
-    /// Injectable equivalent of [`Self::parse_modules`] over caller-supplied snapshot
-    /// and virtual-memory reader callbacks.
-    ///
-    /// Preserves the existing cache when the snapshot is unavailable (`is_empty()`), skips
-    /// `base == 0` entries, retains unchanged `(base, size)` entries without re-dumping,
-    /// dumps new/changed modules via [`crate::sys::dump::run`], extracts non-forwarded
-    /// [`pe::ImageRef::exports_bytes`] entries, and prunes unseen modules at completion.
-    pub fn parse_modules_with<FSnap, FRead>(&mut self, snapshot_modules: FSnap, mut read_virt: FRead)
+    fn parse_modules_snapshot<FRead>(&mut self, current: &KernelModules, mut read_virt: FRead)
     where
-        FSnap: FnOnce() -> KernelModules,
         FRead: FnMut(u64, &mut [u8]) -> bool,
     {
-        let current = snapshot_modules();
         if current.is_empty() {
             return;
         }
@@ -268,35 +470,33 @@ impl KernelState {
                 continue;
             }
 
-            let Some(dumped) = crate::sys::dump::run(base, &mut read_virt) else {
+            let Some(parsed) = parse_single_module(base, size, &mut read_virt) else {
                 continue;
             };
 
-            let image = dumped.image();
-            let mut exports = HashMap::new();
-            for exp in image.exports_bytes() {
-                if exp.forwarded {
-                    continue;
-                }
-
-                if !exports.contains_key(exp.name) {
-                    exports.insert(exp.name.to_vec(), base.wrapping_add(u64::from(exp.rva)));
-                }
-            }
-
-            self.modules_list.insert(
-                name_bytes.to_vec(),
-                KernelModule {
-                    base,
-                    size,
-                    exports,
-                },
-            );
+            self.modules_list.insert(name_bytes.to_vec(), parsed);
         }
 
         self.modules_list.retain(|name, _| seen.contains(name));
     }
 
+    /// Injectable equivalent of [`Self::parse_modules`] over caller-supplied snapshot
+    /// and virtual-memory reader callbacks.
+    ///
+    /// Preserves the existing cache when the snapshot is unavailable (`is_empty()`), skips
+    /// `base == 0` entries, retains unchanged `(base, size)` entries without re-dumping,
+    /// dumps new/changed modules via [`crate::sys::dump::run`], extracts non-forwarded
+    /// [`pe::ImageRef::exports_bytes`] entries, and prunes unseen modules at completion.
+    pub fn parse_modules_with<FSnap, FRead>(&mut self, snapshot_modules: FSnap, read_virt: FRead)
+    where
+        FSnap: FnOnce() -> KernelModules,
+        FRead: FnMut(u64, &mut [u8]) -> bool,
+    {
+        let current = snapshot_modules();
+        self.parse_modules_snapshot(&current, read_virt);
+    }
+
+    #[cfg(test)]
     fn read_bytes_with<FCopy>(
         &self,
         va: u64,
@@ -307,16 +507,18 @@ impl KernelState {
     where
         FCopy: FnMut(u64, u64, u64, u64, u64) -> bool,
     {
-        read_bytes_with_copy(self.curr_cr3, va, out, cr3, virt_copy)
+        read_bytes_with_copy(self.user_cr3, va, out, cr3, virt_copy)
     }
 
+    #[cfg(test)]
     fn read_bytes_curr_with<FCopy>(&self, va: u64, out: &mut [u8], virt_copy: FCopy) -> bool
     where
         FCopy: FnMut(u64, u64, u64, u64, u64) -> bool,
     {
-        self.read_bytes_with(va, out, self.curr_cr3, virt_copy)
+        self.read_bytes_with(va, out, self.kernel_cr3, virt_copy)
     }
 
+    #[cfg(test)]
     fn write_bytes_with<FCopy>(
         &self,
         va: u64,
@@ -332,16 +534,18 @@ impl KernelState {
         }
         let size = data.len() as u64;
         let src_va = data.as_ptr().expose_provenance() as u64;
-        virt_copy(self.curr_cr3, src_va, cr3, va, size)
+        virt_copy(self.user_cr3, src_va, cr3, va, size)
     }
 
+    #[cfg(test)]
     fn write_bytes_curr_with<FCopy>(&self, va: u64, data: &[u8], virt_copy: FCopy) -> bool
     where
         FCopy: FnMut(u64, u64, u64, u64, u64) -> bool,
     {
-        self.write_bytes_with(va, data, self.curr_cr3, virt_copy)
+        self.write_bytes_with(va, data, self.kernel_cr3, virt_copy)
     }
 
+    #[cfg(test)]
     fn read_val_with<T: Copy + Default, FCopy>(&self, va: u64, cr3: u64, mut virt_copy: FCopy) -> T
     where
         FCopy: FnMut(u64, u64, u64, u64, u64) -> bool,
@@ -352,10 +556,11 @@ impl KernelState {
             return out;
         }
         let dst_va = (&raw mut out).expose_provenance() as u64;
-        let _ = virt_copy(cr3, va, self.curr_cr3, dst_va, size as u64);
+        let _ = virt_copy(cr3, va, self.user_cr3, dst_va, size as u64);
         out
     }
 
+    #[cfg(test)]
     fn write_val_with<T: Copy, FCopy>(
         &self,
         va: u64,
@@ -371,90 +576,105 @@ impl KernelState {
             return true;
         }
         let src_va = from_ref(val).expose_provenance() as u64;
-        virt_copy(self.curr_cr3, src_va, cr3, va, size as u64)
+        virt_copy(self.user_cr3, src_va, cr3, va, size as u64)
     }
 
-    /// Reads `out.len()` bytes from `(cr3, va)` into `out` under `self.curr_cr3`.
+    /// Reads `out.len()` bytes from `(cr3, va)` into `out` (controller buffer under
+    /// `self.user_cr3`) via guarded `HcType::MemRead`.
     ///
     /// Returns `true` immediately when `out` is empty.
     ///
     /// # Safety
-    /// Caller must uphold all preconditions of `hypercall::virt_copy` for reading
-    /// `out.len()` bytes from `(cr3, va)` into `(self.curr_cr3, out)` (including page
-    /// residency of `out`, valid live CR3 roots, and absence of conflicting aliasing).
+    /// Caller must uphold all preconditions of `hypercall::mem_read` for reading
+    /// `out.len()` bytes from `(cr3, va)`.
     pub unsafe fn read_bytes(&self, va: u64, out: &mut [u8], cr3: u64) -> bool {
-        self.read_bytes_with(va, out, cr3, |sc, sv, dc, dv, sz| {
-            // SAFETY: Forwarded to caller's `read_bytes` contract.
-            unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-        })
+        // SAFETY: Forwarded to caller's `read_bytes` contract.
+        unsafe { crate::hypercall::mem_read(self.user_cr3, cr3, va, out).is_ok() }
     }
 
-    /// Reads `out.len()` bytes from `(self.curr_cr3, va)` into `out`.
+    /// Reads `out.len()` bytes from `(self.kernel_cr3, va)` into `out` (controller buffer
+    /// under `self.user_cr3`).
     ///
     /// # Safety
-    /// Caller must uphold all preconditions of [`Self::read_bytes`] with `cr3 = self.curr_cr3`.
+    /// Caller must uphold all preconditions of [`Self::read_bytes`] with `cr3 = self.kernel_cr3`.
     pub unsafe fn read_bytes_curr(&self, va: u64, out: &mut [u8]) -> bool {
-        self.read_bytes_curr_with(va, out, |sc, sv, dc, dv, sz| {
-            // SAFETY: Forwarded to caller's `read_bytes_curr` contract.
-            unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-        })
+        // SAFETY: Forwarded to caller's `read_bytes_curr` contract.
+        unsafe { crate::hypercall::mem_read(self.user_cr3, self.kernel_cr3, va, out).is_ok() }
     }
 
-    /// Writes `data` from `(self.curr_cr3, data)` into `(cr3, va)`.
+    /// Writes `data` (controller buffer under `self.user_cr3`) into `(cr3, va)` via guarded
+    /// `HcType::MemWrite`.
     ///
     /// Returns `true` immediately when `data` is empty.
     ///
     /// # Safety
-    /// Caller must uphold all preconditions of `hypercall::virt_copy` for writing
-    /// `data.len()` bytes from `(self.curr_cr3, data)` into `(cr3, va)`.
+    /// Caller must uphold all preconditions of `hypercall::mem_write` for writing
+    /// `data.len()` bytes into `(cr3, va)`.
     pub unsafe fn write_bytes(&self, va: u64, data: &[u8], cr3: u64) -> bool {
-        self.write_bytes_with(va, data, cr3, |sc, sv, dc, dv, sz| {
-            // SAFETY: Forwarded to caller's `write_bytes` contract.
-            unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-        })
+        // SAFETY: Forwarded to caller's `write_bytes` contract.
+        unsafe { crate::hypercall::mem_write(self.user_cr3, cr3, va, data).is_ok() }
     }
 
-    /// Writes `data` into `(self.curr_cr3, va)`.
+    /// Writes `data` (controller buffer under `self.user_cr3`) into `(self.kernel_cr3, va)`.
     ///
     /// # Safety
-    /// Caller must uphold all preconditions of [`Self::write_bytes`] with `cr3 = self.curr_cr3`.
+    /// Caller must uphold all preconditions of [`Self::write_bytes`] with `cr3 = self.kernel_cr3`.
     pub unsafe fn write_bytes_curr(&self, va: u64, data: &[u8]) -> bool {
-        self.write_bytes_curr_with(va, data, |sc, sv, dc, dv, sz| {
-            // SAFETY: Forwarded to caller's `write_bytes_curr` contract.
-            unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-        })
+        // SAFETY: Forwarded to caller's `write_bytes_curr` contract.
+        unsafe { crate::hypercall::mem_write(self.user_cr3, self.kernel_cr3, va, data).is_ok() }
     }
 
-    /// Reads a value of type `T` from `(cr3, va)` into an initialized default-constructed
-    /// local (never `MaybeUninit`, `docs/PORTING.md` §5 #13).
+    /// Reads a value of type `T` from `(cr3, va)` via guarded `HcType::MemRead` into an
+    /// initialized default-constructed local (never `MaybeUninit`, `docs/PORTING.md` §5 #13).
     ///
     /// Returns `T::default()` (or a partially written value on partial-prefix copy failure),
     /// matching `reference-hyper-reV/usermode/src/sys/kernel.hpp:31-36`.
     ///
     /// # Safety
-    /// - Caller must uphold all preconditions of `hypercall::virt_copy` for copying
-    ///   `size_of::<T>()` bytes from `(cr3, va)` to the stack local under `self.curr_cr3`.
+    /// - Caller must uphold all preconditions of `hypercall::mem_read` for reading
+    ///   `size_of::<T>()` bytes from `(cr3, va)`.
     /// - Any bytes written into the destination (including on partial failure) must form
     ///   a valid bit pattern for `T` (e.g., plain integer/POD types).
     pub unsafe fn read_val<T: Copy + Default>(&self, va: u64, cr3: u64) -> T {
-        self.read_val_with(va, cr3, |sc, sv, dc, dv, sz| {
-            // SAFETY: Forwarded to caller's `read_val` contract.
-            unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-        })
+        let mut out = T::default();
+        let size = size_of::<T>();
+        if size == 0 {
+            return out;
+        }
+        let mut bytes = vec![0u8; size];
+        // SAFETY: Forwarded to caller's `read_val` contract.
+        let copied = match unsafe { crate::hypercall::mem_read(self.user_cr3, cr3, va, &mut bytes) }
+        {
+            Ok(()) => size,
+            Err(err) => err.bytes_transferred.min(size),
+        };
+        if copied > 0 {
+            // SAFETY: `copied <= size == size_of::<T>()`, `bytes` is disjoint from `out`,
+            // and caller guarantees any transferred bytes form a valid bit pattern for `T`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), (&raw mut out).cast::<u8>(), copied);
+            }
+        }
+        out
     }
 
-    /// Writes `val` from `(self.curr_cr3, val)` into `(cr3, va)`.
+    /// Writes `val` into `(cr3, va)` via guarded `HcType::MemWrite`.
     ///
     /// # Safety
-    /// - Caller must uphold all preconditions of `hypercall::virt_copy` for copying
-    ///   `size_of::<T>()` bytes from `(self.curr_cr3, val)` to `(cr3, va)`.
+    /// - Caller must uphold all preconditions of `hypercall::mem_write` for writing
+    ///   `size_of::<T>()` bytes to `(cr3, va)`.
     /// - Reading `size_of::<T>()` bytes from `val` must be valid for the destination
     ///   (e.g., `T` contains no uninitialized padding bytes incompatible with the transfer).
     pub unsafe fn write_val<T: Copy>(&self, va: u64, val: &T, cr3: u64) -> bool {
-        self.write_val_with(va, val, cr3, |sc, sv, dc, dv, sz| {
-            // SAFETY: Forwarded to caller's `write_val` contract.
-            unsafe { crate::hypercall::virt_copy(sc, sv, dc, dv, sz) }
-        })
+        let size = size_of::<T>();
+        if size == 0 {
+            return true;
+        }
+        // SAFETY: Caller guarantees reading `size_of::<T>()` bytes from `val` is valid
+        // (no uninitialized padding bytes); `val` stays live for the duration of `mem_write`.
+        let src = unsafe { core::slice::from_raw_parts(from_ref(val).cast::<u8>(), size) };
+        // SAFETY: Forwarded to caller's `write_val` contract.
+        unsafe { crate::hypercall::mem_write(self.user_cr3, cr3, va, src).is_ok() }
     }
 }
 
@@ -663,7 +883,9 @@ mod tests {
         let new_state = KernelState::new();
         let default_state = KernelState::default();
         assert_eq!(new_state, default_state);
-        assert_eq!(new_state.curr_cr3, 0);
+        assert_eq!(new_state.user_cr3, 0);
+        assert_eq!(new_state.kernel_cr3, 0);
+        assert!(!new_state.is_kva_split());
         assert_eq!(new_state.modules_list, HashMap::new());
         assert_eq!(new_state.nt(), None);
 
@@ -699,7 +921,8 @@ mod tests {
         assert_eq!(state.nt(), Some(&exact_nt));
 
         let mut cloned_state = state.clone();
-        cloned_state.curr_cr3 = 0x1234_5000;
+        cloned_state.user_cr3 = 0x1234_5000;
+        cloned_state.kernel_cr3 = 0x1234_5000;
         cloned_state
             .modules_list
             .get_mut(b"ntoskrnl.exe".as_slice())
@@ -713,7 +936,8 @@ mod tests {
         cloned_mod.size = 0x3000;
         cloned_mod.exports.clear();
 
-        assert_eq!(state.curr_cr3, 0);
+        assert_eq!(state.user_cr3, 0);
+        assert_eq!(state.kernel_cr3, 0);
         assert_eq!(state.modules_list.len(), 7);
         assert_eq!(state.nt(), Some(&exact_nt));
         assert_eq!(
@@ -728,7 +952,8 @@ mod tests {
     #[test]
     fn unavailable_snapshot_preserves_and_available_empty_prunes() {
         let mut state = KernelState {
-            curr_cr3: 0x0000_0001_2345_6000,
+            user_cr3: 0x0000_0001_2345_6000,
+            kernel_cr3: 0x0000_0001_2345_6000,
             modules_list: HashMap::from([
                 (
                     b"ntoskrnl.exe".to_vec(),
@@ -752,7 +977,8 @@ mod tests {
 
         state.refresh_from_images(None::<std::iter::Empty<SnapshotRow<'static, 'static>>>);
         assert_eq!(state, original);
-        assert_eq!(state.curr_cr3, 0x0000_0001_2345_6000);
+        assert_eq!(state.user_cr3, 0x0000_0001_2345_6000);
+        assert_eq!(state.kernel_cr3, 0x0000_0001_2345_6000);
 
         let empty_into_calls = Cell::new(0usize);
         let empty_next_calls = Cell::new(0usize);
@@ -768,7 +994,8 @@ mod tests {
         assert_eq!(empty_into_calls.get(), 1);
         assert_eq!(empty_next_calls.get(), 1);
         assert!(empty_yielded.borrow().is_empty());
-        assert_eq!(state.curr_cr3, 0x0000_0001_2345_6000);
+        assert_eq!(state.user_cr3, 0x0000_0001_2345_6000);
+        assert_eq!(state.kernel_cr3, 0x0000_0001_2345_6000);
         assert_eq!(state.modules_list, HashMap::new());
 
         let img_zeta = build_pe_with_exports(0x40, &[(b"ZetaSym", ExportSpec::Ordinary(0x1100))]);
@@ -803,7 +1030,8 @@ mod tests {
             yielded.borrow().as_slice(),
             &[b"zeta.sys".to_vec(), b"alpha.sys".to_vec()]
         );
-        assert_eq!(state.curr_cr3, 0x0000_0001_2345_6000);
+        assert_eq!(state.user_cr3, 0x0000_0001_2345_6000);
+        assert_eq!(state.kernel_cr3, 0x0000_0001_2345_6000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -832,7 +1060,8 @@ mod tests {
         let img = build_pe_with_exports(0x40, &[(b"ExpA", ExportSpec::Ordinary(0x1230))]);
 
         let mut state = KernelState {
-            curr_cr3: 0x0000_0000_ABCD_0000,
+            user_cr3: 0x0000_0000_ABCD_0000,
+            kernel_cr3: 0x0000_0000_ABCD_0000,
             modules_list: HashMap::from([(
                 b"zero_cached.sys".to_vec(),
                 KernelModule {
@@ -855,7 +1084,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_ABCD_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_ABCD_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_ABCD_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([(
@@ -884,7 +1114,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(positive_rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_ABCD_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_ABCD_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_ABCD_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -921,7 +1152,8 @@ mod tests {
         let bad_bytes = [0xDEu8, 0xAD, 0xBE, 0xEF];
 
         let mut state = KernelState {
-            curr_cr3: 0x0000_0000_4444_0000,
+            user_cr3: 0x0000_0000_4444_0000,
+            kernel_cr3: 0x0000_0000_4444_0000,
             modules_list: HashMap::from([
                 (
                     b"same_with_diff_valid.sys".to_vec(),
@@ -995,7 +1227,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_4444_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_4444_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_4444_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -1079,7 +1312,8 @@ mod tests {
         malformed_img[0x40..0x44].copy_from_slice(b"XX\0\0");
 
         let mut state = KernelState {
-            curr_cr3: 0x0000_0000_5555_0000,
+            user_cr3: 0x0000_0000_5555_0000,
+            kernel_cr3: 0x0000_0000_5555_0000,
             modules_list: HashMap::from([
                 (
                     b"keep_absent.sys".to_vec(),
@@ -1154,7 +1388,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(first_rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_5555_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_5555_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_5555_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -1212,7 +1447,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(second_rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_5555_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_5555_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_5555_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -1814,7 +2050,8 @@ mod tests {
         bad_opt_size.0[1 + 0x58..1 + 0x5A].copy_from_slice(&0x006Fu16.to_le_bytes());
 
         let mut header_state = KernelState {
-            curr_cr3: 0x0000_0000_AA55_0000,
+            user_cr3: 0x0000_0000_AA55_0000,
+            kernel_cr3: 0x0000_0000_AA55_0000,
             modules_list: HashMap::from([
                 (
                     b"bad_dos_magic.sys".to_vec(),
@@ -1935,7 +2172,8 @@ mod tests {
         ];
         header_state.refresh_from_images(Some(repaired_rows));
 
-        assert_eq!(header_state.curr_cr3, 0x0000_0000_AA55_0000);
+        assert_eq!(header_state.user_cr3, 0x0000_0000_AA55_0000);
+        assert_eq!(header_state.kernel_cr3, 0x0000_0000_AA55_0000);
         assert_eq!(
             header_state.modules_list,
             HashMap::from([
@@ -2009,7 +2247,8 @@ mod tests {
         write_u32_le(&mut bad_pe_header_img, 0x40, 0x0000_0000);
 
         let mut state = KernelState {
-            curr_cr3: 0x0000_0000_7777_0000,
+            user_cr3: 0x0000_0000_7777_0000,
+            kernel_cr3: 0x0000_0000_7777_0000,
             modules_list: HashMap::from([
                 (
                     b"prefix_mod.sys".to_vec(),
@@ -2060,7 +2299,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(first_rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_7777_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_7777_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_7777_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -2116,7 +2356,8 @@ mod tests {
         ];
         state.refresh_from_images(Some(repaired_rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0000_7777_0000);
+        assert_eq!(state.user_cr3, 0x0000_0000_7777_0000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_7777_0000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -2164,7 +2405,8 @@ mod tests {
             build_pe_with_exports(0x40, &[(b"FollowupSym", ExportSpec::Ordinary(0x1330))]);
 
         let mut state = KernelState {
-            curr_cr3: 0x0000_0009_8765_4000,
+            user_cr3: 0x0000_0009_8765_4000,
+            kernel_cr3: 0x0000_0009_8765_4000,
             modules_list: HashMap::from([
                 (
                     b"preexisting_unseen.sys".to_vec(),
@@ -2222,7 +2464,8 @@ mod tests {
             events_first.borrow().as_slice(),
             &["iter_yield", "iter_panic", "iter_drop"]
         );
-        assert_eq!(state.curr_cr3, 0x0000_0009_8765_4000);
+        assert_eq!(state.user_cr3, 0x0000_0009_8765_4000);
+        assert_eq!(state.kernel_cr3, 0x0000_0009_8765_4000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -2282,7 +2525,8 @@ mod tests {
             events_second.borrow().as_slice(),
             &["iter_yield", "iter_panic", "iter_drop"]
         );
-        assert_eq!(state.curr_cr3, 0x0000_0009_8765_4000);
+        assert_eq!(state.user_cr3, 0x0000_0009_8765_4000);
+        assert_eq!(state.kernel_cr3, 0x0000_0009_8765_4000);
         assert_eq!(
             state.modules_list,
             HashMap::from([
@@ -2321,7 +2565,8 @@ mod tests {
         )];
         state.refresh_from_images(Some(followup_rows));
 
-        assert_eq!(state.curr_cr3, 0x0000_0009_8765_4000);
+        assert_eq!(state.user_cr3, 0x0000_0009_8765_4000);
+        assert_eq!(state.kernel_cr3, 0x0000_0009_8765_4000);
         assert_eq!(
             state.modules_list,
             HashMap::from([(
@@ -2345,7 +2590,9 @@ mod sys_kernel_tests {
 
     use crate::nt::kernel_module::{KernelModules, RawKernelModule};
 
-    use super::{KernelModule, KernelState, NTOSKRNL_UNAVAILABLE_ERR};
+    use super::{
+        KERNEL_CR3_UNAVAILABLE_ERR, KernelModule, KernelState, NTOSKRNL_UNAVAILABLE_ERR,
+    };
 
     const DOS_MAGIC: u16 = 0x5A4D;
     const NT_SIGNATURE: u32 = 0x0000_4550;
@@ -2504,7 +2751,8 @@ mod sys_kernel_tests {
             exports: HashMap::from([(b"KeBugCheck".to_vec(), 0xFFFF_F800_0100_1800)]),
         };
         let mut state = KernelState {
-            curr_cr3: 0x0000_0000_001A_D000,
+            user_cr3: 0x0000_0000_001A_D000,
+            kernel_cr3: 0x0000_0000_001A_D000,
             modules_list: HashMap::from([(b"ntoskrnl.exe".to_vec(), preserved_entry.clone())]),
         };
 
@@ -2516,30 +2764,32 @@ mod sys_kernel_tests {
             },
             || {
                 events.borrow_mut().push("snapshot");
-                panic!("snapshot_modules must not run when curr_cr3 == 0");
+                panic!("snapshot_modules must not run when user_cr3 == 0");
             },
             |_, _| {
                 events.borrow_mut().push("read_virt");
-                panic!("read_virt must not run when curr_cr3 == 0");
+                panic!("read_virt must not run when user_cr3 == 0");
             },
             |_| {
                 events.borrow_mut().push("log_err");
-                panic!("log_err must not run when curr_cr3 == 0");
+                panic!("log_err must not run when user_cr3 == 0");
             },
         );
 
         assert!(!ok);
-        assert_eq!(state.curr_cr3, 0);
+        assert_eq!(state.user_cr3, 0);
+        assert_eq!(state.kernel_cr3, 0);
         assert_eq!(*events.borrow(), vec!["get_cr3"]);
         assert_eq!(state.nt(), Some(&preserved_entry));
 
         let mut fresh = KernelState::new();
         assert!(!fresh.init_with(
             || 0,
-            || panic!("snapshot_modules must not run when curr_cr3 == 0"),
-            |_, _| panic!("read_virt must not run when curr_cr3 == 0"),
+            || panic!("snapshot_modules must not run when user_cr3 == 0"),
+            |_, _| panic!("read_virt must not run when user_cr3 == 0"),
         ));
-        assert_eq!(fresh.curr_cr3, 0);
+        assert_eq!(fresh.user_cr3, 0);
+        assert_eq!(fresh.kernel_cr3, 0);
         assert!(fresh.modules_list.is_empty());
     }
 
@@ -2560,9 +2810,9 @@ mod sys_kernel_tests {
             |msg| logged.borrow_mut().push(msg.to_owned()),
         );
         assert!(!ok);
-        assert_eq!(state.curr_cr3, 0x0000_0000_001A_D000);
+        assert_eq!(state.user_cr3, 0x0000_0000_001A_D000);
+        assert_eq!(state.kernel_cr3, 0);
         assert!(state.nt().is_none());
-        assert!(state.modules_list.contains_key(b"hal.dll".as_slice()));
         assert_eq!(*logged.borrow(), vec![NTOSKRNL_UNAVAILABLE_ERR.to_owned()]);
 
         // Case B: ntoskrnl.exe is present in snapshot, but reading its image fails.
@@ -2575,7 +2825,8 @@ mod sys_kernel_tests {
             |msg| logged.borrow_mut().push(msg.to_owned()),
         );
         assert!(!ok_unreadable);
-        assert_eq!(state_unreadable.curr_cr3, 0x0000_0000_002B_E000);
+        assert_eq!(state_unreadable.user_cr3, 0x0000_0000_002B_E000);
+        assert_eq!(state_unreadable.kernel_cr3, 0x0000_0000_002B_E000);
         assert!(state_unreadable.nt().is_none());
         assert_eq!(*logged.borrow(), vec![NTOSKRNL_UNAVAILABLE_ERR.to_owned()]);
 
@@ -2586,7 +2837,8 @@ mod sys_kernel_tests {
             || KernelModules::from_raw_buffer(Vec::new()),
             |_, _| panic!("read_virt must not run for unavailable snapshot"),
         ));
-        assert_eq!(fresh.curr_cr3, 0x0000_0000_003C_F000);
+        assert_eq!(fresh.user_cr3, 0x0000_0000_003C_F000);
+        assert_eq!(fresh.kernel_cr3, 0);
         assert!(fresh.nt().is_none());
     }
 
@@ -2625,7 +2877,9 @@ mod sys_kernel_tests {
         );
 
         assert!(ok);
-        assert_eq!(state.curr_cr3, 0x0000_0001_001A_D000);
+        assert_eq!(state.user_cr3, 0x0000_0001_001A_D000);
+        assert_eq!(state.kernel_cr3, 0x0000_0001_001A_D000);
+        assert!(!state.is_kva_split());
         assert_eq!(state.modules_list.len(), 2);
 
         let nt = state.nt().expect("ntoskrnl.exe must be cached");
@@ -2668,7 +2922,8 @@ mod sys_kernel_tests {
             build_mapped_pe_image(&[(b"BrandNew", MappedExport::Ordinary(0x1830))]);
 
         let mut state = KernelState::new();
-        state.curr_cr3 = 0x0000_0000_001A_D000;
+        state.user_cr3 = 0x0000_0000_001A_D000;
+        state.kernel_cr3 = 0x0000_0000_001A_D000;
 
         // Pass 1: initial populate; base == 0 entry is skipped without reading.
         let mut reads_pass1 = Vec::new();
@@ -2768,13 +3023,16 @@ mod sys_kernel_tests {
             |_, _| panic!("zero-count snapshot must not call read_virt"),
         );
         assert!(state.modules_list.is_empty());
-        assert_eq!(state.curr_cr3, 0x0000_0000_001A_D000);
+        assert_eq!(state.user_cr3, 0x0000_0000_001A_D000);
+        assert_eq!(state.kernel_cr3, 0x0000_0000_001A_D000);
     }
 
     #[test]
     fn read_and_write_bytes_core_forwards_cr3_addresses_lengths_and_empty_short_circuit() {
         let mut state = KernelState::new();
-        state.curr_cr3 = 0x0000_0000_001A_D000;
+        state.user_cr3 = 0x0000_0000_001A_D000;
+        state.kernel_cr3 = 0x0000_0000_004D_F000;
+        assert!(state.is_kva_split());
         let target_cr3 = 0x0000_0000_002B_E000;
         let target_va = 0xFFFF_F800_1234_5678u64;
 
@@ -2792,7 +3050,7 @@ mod sys_kernel_tests {
             panic!("empty write_bytes_curr must not invoke virt_copy");
         }));
 
-        // Nonempty read_bytes forwards (target_cr3, target_va, curr_cr3, dst_va, len)
+        // Nonempty read_bytes forwards (target_cr3, target_va, user_cr3, dst_va, len)
         // and writes back through exposed provenance.
         let mut dst = [0xAAu8; 6];
         let expected_dst_addr = dst.as_ptr().addr() as u64;
@@ -2815,11 +3073,11 @@ mod sys_kernel_tests {
         assert!(ok);
         assert_eq!(
             observed_read,
-            Some((target_cr3, target_va, state.curr_cr3, expected_dst_addr, 6))
+            Some((target_cr3, target_va, state.user_cr3, expected_dst_addr, 6))
         );
         assert_eq!(dst, payload);
 
-        // read_bytes_curr uses self.curr_cr3 as both src and dst CR3 and propagates false.
+        // read_bytes_curr uses self.kernel_cr3 as src CR3 and self.user_cr3 as dst CR3.
         let mut dst_curr = [0u8; 4];
         let expected_curr_addr = dst_curr.as_ptr().addr() as u64;
         let mut observed_read_curr = None;
@@ -2831,15 +3089,15 @@ mod sys_kernel_tests {
         assert_eq!(
             observed_read_curr,
             Some((
-                state.curr_cr3,
+                state.kernel_cr3,
                 target_va,
-                state.curr_cr3,
+                state.user_cr3,
                 expected_curr_addr,
                 4
             ))
         );
 
-        // Nonempty write_bytes forwards (curr_cr3, src_va, target_cr3, target_va, len)
+        // Nonempty write_bytes forwards (user_cr3, src_va, target_cr3, target_va, len)
         // and reads back exact bytes through exposed provenance.
         let src = [0xDEu8, 0xAD, 0xBE, 0xEF, 0x42];
         let expected_src_addr = src.as_ptr().addr() as u64;
@@ -2861,11 +3119,11 @@ mod sys_kernel_tests {
         assert!(write_ok);
         assert_eq!(
             observed_write,
-            Some((state.curr_cr3, expected_src_addr, target_cr3, target_va, 5))
+            Some((state.user_cr3, expected_src_addr, target_cr3, target_va, 5))
         );
         assert_eq!(copied_out, src);
 
-        // write_bytes_curr uses self.curr_cr3 for both CR3s and propagates false.
+        // write_bytes_curr uses self.user_cr3 as src CR3 and self.kernel_cr3 as dst CR3.
         let mut observed_write_curr = None;
         let write_curr_ok = state.write_bytes_curr_with(target_va, &src, |sc, sv, dc, dv, sz| {
             observed_write_curr = Some((sc, sv, dc, dv, sz));
@@ -2875,9 +3133,9 @@ mod sys_kernel_tests {
         assert_eq!(
             observed_write_curr,
             Some((
-                state.curr_cr3,
+                state.user_cr3,
                 expected_src_addr,
-                state.curr_cr3,
+                state.kernel_cr3,
                 target_va,
                 5
             ))
@@ -2887,7 +3145,8 @@ mod sys_kernel_tests {
     #[test]
     fn read_and_write_val_core_initializes_default_exposes_provenance_and_handles_zst() {
         let mut state = KernelState::new();
-        state.curr_cr3 = 0x0000_0000_001A_D000;
+        state.user_cr3 = 0x0000_0000_001A_D000;
+        state.kernel_cr3 = 0x0000_0000_005E_F000;
         let target_cr3 = 0x0000_0000_003C_F000;
         let target_va = 0xFFFF_F800_CAFE_BABEu64;
 
@@ -2907,7 +3166,7 @@ mod sys_kernel_tests {
             true
         });
         assert_eq!(got, expected_u64);
-        assert_eq!(observed_read, Some((target_cr3, target_va, state.curr_cr3, 8)));
+        assert_eq!(observed_read, Some((target_cr3, target_va, state.user_cr3, 8)));
 
         // Failed read returns T::default().
         let failed_val: u32 = state.read_val_with(target_va, target_cr3, |_, _, _, _, _| false);
@@ -2933,7 +3192,7 @@ mod sys_kernel_tests {
         assert!(wrote);
         assert_eq!(
             observed_write,
-            Some((state.curr_cr3, target_cr3, target_va, 8))
+            Some((state.user_cr3, target_cr3, target_va, 8))
         );
         assert_eq!(written_bytes, to_write.to_le_bytes());
 
@@ -2981,5 +3240,198 @@ mod sys_kernel_tests {
                 assert!(!core::hint::black_box(ptr).is_null());
             }
         }
+    }
+
+    #[test]
+    fn init_with_split_parses_ntoskrnl_pins_self_cr3_retries_refresh_and_preserves_non_split() {
+        const USER_CR3: u64 = 0x0000_0001_1111_0001;
+        const STALE_KCR3: u64 = 0x0000_0000_0BAD_0000;
+        const FRESH_KCR3: u64 = 0x0000_0000_001A_D000;
+        const PINNED_SELF_CR3: u64 = 0x0000_0001_4455_6000;
+
+        let nt_base = 0xFFFF_F800_0100_0000u64;
+        let hal_base = 0xFFFF_F800_0200_0000u64;
+        let acpi_base = 0xFFFF_F800_0300_0000u64;
+        let nt_img = build_mapped_pe_image(&[(b"NtClose", MappedExport::Ordinary(0x1810))]);
+        let hal_img = build_mapped_pe_image(&[(b"HalInit", MappedExport::Ordinary(0x1820))]);
+        let acpi_img = build_mapped_pe_image(&[(b"AcpiInit", MappedExport::Ordinary(0x1830))]);
+
+        // 1. Split CR3 with stale bootstrap CR3 -> retries ONCE with refresh=true -> parses
+        //    ntoskrnl.exe under FRESH_KCR3 -> pins self_proc.cr3 -> parses remaining modules
+        //    under PINNED_SELF_CR3 without re-dumping ntoskrnl.exe.
+        let mut state = KernelState::new();
+        let acquire_calls = RefCell::new(Vec::<(u64, bool)>::new());
+        let read_calls = RefCell::new(Vec::<(u64, u64)>::new());
+        let pin_saw = RefCell::new(None::<(u64, u64, bool)>);
+
+        let ok = state.init_with_split(
+            || USER_CR3,
+            |probe_va, refresh| {
+                acquire_calls.borrow_mut().push((probe_va, refresh));
+                if !refresh {
+                    Some(STALE_KCR3)
+                } else {
+                    Some(FRESH_KCR3)
+                }
+            },
+            || {
+                build_kernel_modules(&[
+                    (b"hal.dll", hal_base, IMAGE_SIZE as u32),
+                    (b"ntoskrnl.exe", nt_base, IMAGE_SIZE as u32),
+                    (b"acpi.sys", acpi_base, IMAGE_SIZE as u32),
+                ])
+            },
+            |cr3, va, out| {
+                read_calls.borrow_mut().push((cr3, va));
+                if cr3 == STALE_KCR3 {
+                    return false;
+                }
+                read_from_images(
+                    &[
+                        (nt_base, nt_img.as_slice()),
+                        (hal_base, hal_img.as_slice()),
+                        (acpi_base, acpi_img.as_slice()),
+                    ],
+                    va,
+                    out,
+                )
+            },
+            |k| {
+                *pin_saw.borrow_mut() = Some((k.user_cr3, k.kernel_cr3, k.nt().is_some()));
+                Some(PINNED_SELF_CR3 | 0x0002) // normalized when pinned
+            },
+        );
+
+        assert!(ok);
+        assert_eq!(state.user_cr3, USER_CR3);
+        assert_eq!(state.kernel_cr3, PINNED_SELF_CR3);
+        assert!(state.is_kva_split());
+        assert_eq!(
+            *acquire_calls.borrow(),
+            vec![(nt_base, false), (nt_base, true)]
+        );
+        assert_eq!(*pin_saw.borrow(), Some((USER_CR3, FRESH_KCR3, true)));
+        assert_eq!(state.modules_list.len(), 3);
+        assert_eq!(
+            state.nt().unwrap().exports.get(b"NtClose".as_slice()),
+            Some(&(nt_base + 0x1810))
+        );
+        assert_eq!(
+            state
+                .modules_list
+                .get(b"hal.dll".as_slice())
+                .unwrap()
+                .exports
+                .get(b"HalInit".as_slice()),
+            Some(&(hal_base + 0x1820))
+        );
+        assert_eq!(
+            state
+                .modules_list
+                .get(b"acpi.sys".as_slice())
+                .unwrap()
+                .exports
+                .get(b"AcpiInit".as_slice()),
+            Some(&(acpi_base + 0x1830))
+        );
+
+        // Verify read routing: ntoskrnl was read under STALE_KCR3 (failed) then FRESH_KCR3,
+        // and hal.dll / acpi.sys were read strictly under PINNED_SELF_CR3 (never STALE/USER/FRESH).
+        let reads = read_calls.borrow();
+        assert!(reads.iter().any(|&(c, va)| c == STALE_KCR3 && va == nt_base));
+        assert!(reads.iter().any(|&(c, va)| c == FRESH_KCR3 && va == nt_base));
+        assert!(
+            reads
+                .iter()
+                .filter(|&&(_, va)| va >= hal_base && va < hal_base + IMAGE_SIZE as u64)
+                .all(|&(c, _)| c == PINNED_SELF_CR3)
+        );
+        assert!(
+            reads
+                .iter()
+                .filter(|&&(_, va)| va >= acpi_base && va < acpi_base + IMAGE_SIZE as u64)
+                .all(|&(c, _)| c == PINNED_SELF_CR3)
+        );
+        assert!(
+            !reads
+                .iter()
+                .any(|&(c, va)| c == PINNED_SELF_CR3 && va >= nt_base && va < nt_base + IMAGE_SIZE as u64),
+            "ntoskrnl.exe must not be re-dumped after initial parse"
+        );
+
+        // 2. Non-split fast path (acquired kernel_cr3 normalizes to user_cr3): skips
+        //    resolve_self_cr3, preserves raw user_cr3 in kernel_cr3, and does not refresh.
+        let mut non_split = KernelState::new();
+        let non_split_acquires = RefCell::new(Vec::<(u64, bool)>::new());
+        let ok_non_split = non_split.init_with_split(
+            || USER_CR3,
+            |probe_va, refresh| {
+                non_split_acquires.borrow_mut().push((probe_va, refresh));
+                Some(USER_CR3 & !0xFFF)
+            },
+            || {
+                build_kernel_modules(&[
+                    (b"ntoskrnl.exe", nt_base, IMAGE_SIZE as u32),
+                    (b"hal.dll", hal_base, IMAGE_SIZE as u32),
+                ])
+            },
+            |cr3, va, out| {
+                assert_eq!(cr3, USER_CR3);
+                read_from_images(
+                    &[
+                        (nt_base, nt_img.as_slice()),
+                        (hal_base, hal_img.as_slice()),
+                    ],
+                    va,
+                    out,
+                )
+            },
+            |_| panic!("resolve_self_cr3 must not run when user_cr3 == kernel_cr3"),
+        );
+        assert!(ok_non_split);
+        assert_eq!(non_split.user_cr3, USER_CR3);
+        assert_eq!(non_split.kernel_cr3, USER_CR3);
+        assert!(!non_split.is_kva_split());
+        assert_eq!(*non_split_acquires.borrow(), vec![(nt_base, false)]);
+        assert_eq!(non_split.modules_list.len(), 2);
+
+        // 3. Failure when acquire_kernel_cr3 returns None logs KERNEL_CR3_UNAVAILABLE_ERR.
+        let mut fail_acquire = KernelState::new();
+        let logged = RefCell::new(Vec::<String>::new());
+        let ok_fail_acq = fail_acquire.init_with_split_logger(
+            || USER_CR3,
+            |probe_va, refresh| {
+                assert_eq!(probe_va, nt_base);
+                assert!(!refresh);
+                None
+            },
+            || build_kernel_modules(&[(b"ntoskrnl.exe", nt_base, IMAGE_SIZE as u32)]),
+            |_, _, _| panic!("read_virt must not run when kernel_cr3 acquisition fails"),
+            |_| panic!("resolve_self_cr3 must not run when kernel_cr3 acquisition fails"),
+            |msg| logged.borrow_mut().push(msg.to_owned()),
+        );
+        assert!(!ok_fail_acq);
+        assert_eq!(fail_acquire.user_cr3, USER_CR3);
+        assert_eq!(fail_acquire.kernel_cr3, 0);
+        assert_eq!(*logged.borrow(), vec![KERNEL_CR3_UNAVAILABLE_ERR.to_owned()]);
+
+        // 4. Failure when both initial and refresh ntoskrnl dumps fail retries only once.
+        let mut fail_refresh = KernelState::new();
+        let refresh_acquires = RefCell::new(Vec::<bool>::new());
+        logged.borrow_mut().clear();
+        let ok_fail_ref = fail_refresh.init_with_split_logger(
+            || USER_CR3,
+            |_, refresh| {
+                refresh_acquires.borrow_mut().push(refresh);
+                Some(if refresh { FRESH_KCR3 } else { STALE_KCR3 })
+            },
+            || build_kernel_modules(&[(b"ntoskrnl.exe", nt_base, IMAGE_SIZE as u32)]),
+            |_, _, _| false,
+            |_| panic!("resolve_self_cr3 must not run when ntoskrnl dump fails"),
+            |msg| logged.borrow_mut().push(msg.to_owned()),
+        );
+        assert!(!ok_fail_ref);
+        assert_eq!(*refresh_acquires.borrow(), vec![false, true]);
+        assert_eq!(*logged.borrow(), vec![NTOSKRNL_UNAVAILABLE_ERR.to_owned()]);
     }
 }

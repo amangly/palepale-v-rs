@@ -13,9 +13,10 @@ use ia32::ept::{EptPde, EptPde2Mb, EptPdpte, EptPdpte1Gb, EptPml4e, EptPte};
 use ia32::vmx::{
     InterruptionType, InveptDescriptor, InveptType, VMCS_CTRL_EPT_POINTER, VMCS_EXIT_QUALIFICATION,
     VMCS_EXIT_REASON, VMCS_GUEST_CR3, VMCS_GUEST_PHYSICAL_ADDRESS, VMCS_GUEST_RIP, VMCS_GUEST_RSP,
-    VMCS_VMEXIT_INSTRUCTION_LENGTH, VMCS_VMEXIT_INTERRUPTION_INFORMATION,
-    VMX_EXIT_REASON_EPT_VIOLATION, VMX_EXIT_REASON_EXCEPTION_OR_NMI, VMX_EXIT_REASON_EXECUTE_CPUID,
-    VmexitInterruptInformation, VmxExitQualificationEptViolation,
+    VMCS_GUEST_SS_ACCESS_RIGHTS, VMCS_VMEXIT_INSTRUCTION_LENGTH,
+    VMCS_VMEXIT_INTERRUPTION_INFORMATION, VMX_EXIT_REASON_EPT_VIOLATION,
+    VMX_EXIT_REASON_EXCEPTION_OR_NMI, VMX_EXIT_REASON_EXECUTE_CPUID, VmexitInterruptInformation,
+    VmxExitQualificationEptViolation,
 };
 use shared::boot_info::BootInfo;
 use shared::guest_regs::GuestRegs;
@@ -63,12 +64,16 @@ const _: () = {
 /// `Ordering::Release` in [`Intel::init`] and read lock-free/NMI-safe with `Ordering::Acquire`.
 static SINGLE_CONTEXT_INVEPT: AtomicBool = AtomicBool::new(false);
 
-/// Planned local `INVEPT` invalidation sequence for [`Intel::flush_slat_cache`].
+/// Planned local `INVEPT` invalidation sequence for Intel EPT cache flushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InveptPlan {
-    /// All-context `INVEPT` fallback (single-context unsupported or `HYPERV` unpublished).
+    /// No `INVEPT` required (pure `EPTP` switch between two unmodified EPT roots tagged by
+    /// distinct `EPTP[51:12]` values).
+    None,
+    /// All-context `INVEPT` fallback (single-context unsupported or target root unpublished).
     AllContext(InveptDescriptor),
-    /// Single-context `INVEPT` for one EPT root (`HYPERV` only, or deduplicated root).
+    /// Single-context `INVEPT` for one EPT root (`SHADOW` after page-split, `HYPERV` only, or
+    /// deduplicated root).
     Single(InveptDescriptor),
     /// Single-context `INVEPT` for both distinct `HYPERV` and `SHADOW` EPT roots.
     Both(InveptDescriptor, InveptDescriptor),
@@ -482,6 +487,37 @@ impl Intel {
         }
     }
 
+    /// Plans the local `INVEPT` operation for a pure EPT root switch (`HYPERV <-> SHADOW`).
+    ///
+    /// Intel EPT translations and paging-structure caches are tagged by `EPTP[51:12]` (`EP4TA`),
+    /// so switching `VMCS_CTRL_EPT_POINTER` between two unmodified EPT roots with distinct PML4
+    /// physical frames requires zero `INVEPT` invalidations.
+    #[inline]
+    pub const fn plan_slat_root_switch() -> InveptPlan {
+        InveptPlan::None
+    }
+
+    /// Plans the local `INVEPT` operation required to flush a single mutated EPT root (`root`).
+    ///
+    /// Issues [`InveptPlan::Single`] with `root` when `single_context` is `true` and
+    /// `root.raw() != 0`, falling back to [`InveptPlan::AllContext`] with an all-zero descriptor
+    /// when single-context `INVEPT` is unsupported or `root.raw() == 0` (passing `ept_pointer == 0`
+    /// to single-context `INVEPT` fails with VMfailValid because page-walk length 0 is illegal).
+    #[inline]
+    pub const fn plan_slat_single_flush(single_context: bool, root: Cr3) -> InveptPlan {
+        if !single_context || root.raw() == 0 {
+            return InveptPlan::AllContext(Self::build_invept_descriptor(
+                InveptType::AllContext,
+                Cr3::new(),
+            ));
+        }
+
+        InveptPlan::Single(Self::build_invept_descriptor(
+            InveptType::SingleContext,
+            root,
+        ))
+    }
+
     /// Plans the local `INVEPT` operation(s) required to flush `hyperv` and (when published and
     /// distinct) `shadow`.
     ///
@@ -513,6 +549,7 @@ impl Intel {
         F: FnMut(InveptType, &InveptDescriptor),
     {
         match plan {
+            InveptPlan::None => {}
             InveptPlan::AllContext(desc) => do_invept(InveptType::AllContext, &desc),
             InveptPlan::Single(desc) => do_invept(InveptType::SingleContext, &desc),
             InveptPlan::Both(first, second) => {
@@ -543,15 +580,45 @@ impl Intel {
         SINGLE_CONTEXT_INVEPT.store(Self::decode_single_context_invept(cap), Ordering::Release);
     }
 
-    /// Injectable core of [`Self::flush_slat_cache`]: reads the cached single-context capability
+    /// Injectable core of [`Self::flush_slat_on_root_switch`]: executes [`Self::plan_slat_root_switch`]
+    /// (`InveptPlan::None`), performing zero `do_invept` invocations.
+    #[inline]
+    pub fn flush_slat_on_root_switch_with<F>(do_invept: F)
+    where
+        F: FnMut(InveptType, &InveptDescriptor),
+    {
+        Self::execute_invept_plan_with(Self::plan_slat_root_switch(), do_invept);
+    }
+
+    /// Injectable core of [`Self::flush_slat_single`]: reads the cached single-context capability
+    /// and `root`, plans a single-root flush (with `AllContext` fallback), and invokes `do_invept`.
+    #[inline]
+    pub fn flush_slat_single_with<F>(root: Cr3, do_invept: F)
+    where
+        F: FnMut(InveptType, &InveptDescriptor),
+    {
+        let plan = Self::plan_slat_single_flush(Self::single_context_invept_supported(), root);
+        Self::execute_invept_plan_with(plan, do_invept);
+    }
+
+    /// Injectable core of [`Self::flush_slat_both`]: reads the cached single-context capability
     /// and the supplied `hyperv`/`shadow` roots, plans the flush, and invokes `do_invept`.
     #[inline]
-    pub fn flush_slat_cache_with<F>(hyperv: Cr3, shadow: Cr3, do_invept: F)
+    pub fn flush_slat_both_with<F>(hyperv: Cr3, shadow: Cr3, do_invept: F)
     where
         F: FnMut(InveptType, &InveptDescriptor),
     {
         let plan = Self::plan_slat_flush(Self::single_context_invept_supported(), hyperv, shadow);
         Self::execute_invept_plan_with(plan, do_invept);
+    }
+
+    /// Compatibility alias for [`Self::flush_slat_both_with`].
+    #[inline]
+    pub fn flush_slat_cache_with<F>(hyperv: Cr3, shadow: Cr3, do_invept: F)
+    where
+        F: FnMut(InveptType, &InveptDescriptor),
+    {
+        Self::flush_slat_both_with(hyperv, shadow, do_invept);
     }
 
     /// Probes `IA32_VMX_EPT_VPID_CAP` MSR (`0x48C`) bit 25 (single-context `INVEPT`) once during
@@ -736,6 +803,17 @@ impl Intel {
         unsafe { Self::vmwrite(VMCS_GUEST_RSP, regs.rsp) };
     }
 
+    /// Decodes the guest current privilege level (`CPL`, `0..=3`) from
+    /// `VMCS_GUEST_SS_ACCESS_RIGHTS` (`0x4818`, bits `[6:5]` = `SS.DPL`).
+    ///
+    /// Per Intel SDM Vol. 3, architectural CPL in VMX non-root operation is `SS.DPL`,
+    /// not `CS_SELECTOR & 3` (which can be `0` while CPL is `3` for conforming code
+    /// segments or virtual-8086 mode).
+    #[inline]
+    pub const fn decode_guest_cpl(ss_access_rights: u64) -> u8 {
+        ((ss_access_rights >> 5) & 0x3) as u8
+    }
+
     /// Reads `VMCS_GUEST_CR3`.
     ///
     /// # Safety
@@ -744,6 +822,17 @@ impl Intel {
     pub unsafe fn guest_cr3() -> Cr3 {
         // SAFETY: Caller guarantees VMX root operation with an active current VMCS.
         unsafe { Self::vmread_as::<Cr3>(VMCS_GUEST_CR3) }
+    }
+
+    /// Reads the current guest privilege level (`CPL`, `0..=3`) from
+    /// `VMCS_GUEST_SS_ACCESS_RIGHTS` (`0x4818`, bits `[6:5]` = `SS.DPL`).
+    ///
+    /// # Safety
+    /// Caller must execute in Intel VMX root operation with an active current VMCS.
+    #[inline]
+    pub unsafe fn guest_cpl() -> u8 {
+        // SAFETY: Caller guarantees VMX root operation with an active current VMCS.
+        Self::decode_guest_cpl(unsafe { Self::vmread(VMCS_GUEST_SS_ACCESS_RIGHTS) })
     }
 
     /// Reads `VMCS_GUEST_RIP`.
@@ -801,7 +890,50 @@ impl Intel {
         unsafe { Self::vmwrite_as(VMCS_CTRL_EPT_POINTER, cr3) };
     }
 
-    /// Flushes cached EPT translations on the current logical processor.
+    /// No-op on Intel VT-x for a pure EPT root switch (`HYPERV <-> SHADOW`).
+    ///
+    /// Intel EPT guest-physical translations, combined mappings, and paging-structure caches are
+    /// tagged by `EPTP[51:12]` (`EP4TA`, Intel SDM Vol. 3C §29.3.2), so switching
+    /// `VMCS_CTRL_EPT_POINTER` between two unmodified EPT hierarchies with distinct PML4 physical
+    /// frames requires zero `INVEPT` instructions.
+    ///
+    /// Lock-free and allocation-free (issues zero VMX instructions).
+    ///
+    /// # Safety
+    /// Caller must only omit `INVEPT` on a pure switch between distinct, unmodified EPT roots
+    /// (any prior mutation to `HYPERV` or `SHADOW` must have already been flushed).
+    #[inline]
+    pub unsafe fn flush_slat_on_root_switch() {
+        let _ = Self::plan_slat_root_switch();
+    }
+
+    /// Flushes cached EPT translations for a single mutated EPT root (`root`) on the current
+    /// logical processor (e.g., `SHADOW` after a `stay_in_shadow` page-split execute grant).
+    ///
+    /// Uses `INVEPT SingleContext(root)` when `IA32_VMX_EPT_VPID_CAP` (`0x48C`) bit 25 was
+    /// advertised during [`Self::init`] and `root.raw() != 0`, falling back to `INVEPT AllContext`
+    /// (all-zero descriptor) otherwise.
+    ///
+    /// Lock-free and allocation-free (never executes `VMREAD`); safe to call from host IDT\[2\]
+    /// NMI context when hardware preconditions hold.
+    ///
+    /// # Safety
+    /// - Caller must execute in Intel VMX root operation at CPL 0 strictly after [`Self::init`]
+    ///   on a CPU supporting the selected `INVEPT` invalidation type (single-context when bit 25
+    ///   is set and `root.raw() != 0`, all-context fallback otherwise).
+    /// - When `root.raw() != 0`, `root` must encode a valid hardware EPTP for single-context
+    ///   `INVEPT`.
+    #[inline]
+    pub unsafe fn flush_slat_single(root: Cr3) {
+        Self::flush_slat_single_with(root, |invept_type, desc| {
+            // SAFETY: Caller guarantees Intel VMX root operation at CPL 0 with INVEPT support
+            // matching the probed `IA32_VMX_EPT_VPID_CAP` capability and a valid EPTP descriptor.
+            unsafe { Self::invept(invept_type, desc) };
+        });
+    }
+
+    /// Flushes cached EPT translations across both `HYPERV` and `SHADOW` roots on the current
+    /// logical processor (used after SLAT table mutations and on cross-CPU NMI shootdowns).
     ///
     /// Uses single-context `INVEPT` for `slat::cr3::hyperv()` and (when published and distinct)
     /// `slat::cr3::shadow()` when `IA32_VMX_EPT_VPID_CAP` (`0x48C`) bit 25 was advertised during
@@ -818,8 +950,8 @@ impl Intel {
     /// - When `slat::cr3::hyperv()` (and optionally `slat::cr3::shadow()`) is non-zero, it must
     ///   encode a valid hardware EPTP for single-context `INVEPT`.
     #[inline]
-    pub unsafe fn flush_slat_cache() {
-        Self::flush_slat_cache_with(
+    pub unsafe fn flush_slat_both() {
+        Self::flush_slat_both_with(
             crate::slat::cr3::hyperv(),
             crate::slat::cr3::shadow(),
             |invept_type, desc| {
@@ -828,6 +960,16 @@ impl Intel {
                 unsafe { Self::invept(invept_type, desc) };
             },
         );
+    }
+
+    /// Zero-argument compatibility alias for [`Self::flush_slat_both`].
+    ///
+    /// # Safety
+    /// Uphold [`Self::flush_slat_both`] preconditions.
+    #[inline]
+    pub unsafe fn flush_slat_cache() {
+        // SAFETY: Preconditions match `Self::flush_slat_both`.
+        unsafe { Self::flush_slat_both() };
     }
 
     /// Reads and decodes the current EPT violation from `VMCS_EXIT_QUALIFICATION` and
@@ -896,6 +1038,12 @@ impl ArchBackend for Intel {
     }
 
     #[inline]
+    unsafe fn guest_cpl() -> u8 {
+        // SAFETY: Preconditions match `ArchBackend::guest_cpl`.
+        unsafe { Intel::guest_cpl() }
+    }
+
+    #[inline]
     unsafe fn rip() -> u64 {
         // SAFETY: Preconditions match `ArchBackend::rip`.
         unsafe { Intel::rip() }
@@ -957,6 +1105,24 @@ impl ArchBackend for Intel {
     }
 
     #[inline]
+    unsafe fn flush_slat_on_root_switch() {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_on_root_switch`.
+        unsafe { Intel::flush_slat_on_root_switch() };
+    }
+
+    #[inline]
+    unsafe fn flush_slat_single(root: Cr3) {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_single`.
+        unsafe { Intel::flush_slat_single(root) };
+    }
+
+    #[inline]
+    unsafe fn flush_slat_both() {
+        // SAFETY: Preconditions match `ArchBackend::flush_slat_both`.
+        unsafe { Intel::flush_slat_both() };
+    }
+
+    #[inline]
     unsafe fn flush_slat_cache() {
         // SAFETY: Preconditions match `ArchBackend::flush_slat_cache`.
         unsafe { Intel::flush_slat_cache() };
@@ -970,8 +1136,36 @@ impl ArchBackend for Intel {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static INTEL_GLOBALS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct IntelGlobalsGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl IntelGlobalsGuard {
+        pub(crate) fn acquire() -> Self {
+            let lock = INTEL_GLOBALS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !read_single_context_invept(),
+                "SINGLE_CONTEXT_INVEPT must be false on fixture entry"
+            );
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for IntelGlobalsGuard {
+        fn drop(&mut self) {
+            // `Drop::drop` runs before `_lock` drops, keeping `SINGLE_CONTEXT_INVEPT` serialized
+            // across normal exit and panic unwind.
+            reset_single_context_invept();
+        }
+    }
 
     pub(in crate::arch) fn read_single_context_invept() -> bool {
         SINGLE_CONTEXT_INVEPT.load(Ordering::Acquire)

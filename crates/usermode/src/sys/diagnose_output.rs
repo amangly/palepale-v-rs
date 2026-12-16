@@ -80,6 +80,33 @@ pub fn format_current_cr3(cr3: u64) -> Vec<u8> {
     finish_cstr_line(line)
 }
 
+/// Formats `user CR3: 0x{:x}\n` with lowercase unpadded hex.
+pub fn format_user_cr3(cr3: u64) -> Vec<u8> {
+    let mut line = Vec::new();
+    line.extend_from_slice(b"user CR3: 0x");
+    push_u64_hex_lower(&mut line, cr3);
+    finish_cstr_line(line)
+}
+
+/// Formats `kernel CR3: 0x{:x}\n` with lowercase unpadded hex.
+pub fn format_kernel_cr3(cr3: u64) -> Vec<u8> {
+    let mut line = Vec::new();
+    line.extend_from_slice(b"kernel CR3: 0x");
+    push_u64_hex_lower(&mut line, cr3);
+    finish_cstr_line(line)
+}
+
+/// Formats `KvaShadowEnabled: {true|false|unknown}\n`.
+pub fn format_kva_shadow(enabled: Option<bool>) -> Vec<u8> {
+    let mut line = Vec::new();
+    line.extend_from_slice(b"KvaShadowEnabled: ");
+    match enabled {
+        Some(v) => push_bool(&mut line, v),
+        None => line.extend_from_slice(b"unknown"),
+    }
+    finish_cstr_line(line)
+}
+
 /// Formats `self source: VA=0x{:x} GPA=0x{:x}\n` with lowercase unpadded hex.
 pub fn format_self_source(va: u64, gpa: u64) -> Vec<u8> {
     let mut line = Vec::new();
@@ -856,5 +883,31 @@ mod tests {
         assert_eq!(query_b, EXP_QUERY);
         assert_eq!(mod_b, EXP_MOD);
         assert_eq!(cache_b, EXP_CACHE);
+    }
+
+    #[test]
+    fn user_kernel_cr3_and_kva_shadow_lines() {
+        assert_eq!(super::format_user_cr3(0), b"user CR3: 0x0\n");
+        assert_eq!(
+            super::format_user_cr3(0x0000_0001_1111_0001),
+            b"user CR3: 0x111110001\n"
+        );
+        assert_eq!(super::format_kernel_cr3(0), b"kernel CR3: 0x0\n");
+        assert_eq!(
+            super::format_kernel_cr3(0x0000_0001_4455_6000),
+            b"kernel CR3: 0x144556000\n"
+        );
+        assert_eq!(
+            super::format_kva_shadow(Some(true)),
+            b"KvaShadowEnabled: true\n"
+        );
+        assert_eq!(
+            super::format_kva_shadow(Some(false)),
+            b"KvaShadowEnabled: false\n"
+        );
+        assert_eq!(
+            super::format_kva_shadow(None),
+            b"KvaShadowEnabled: unknown\n"
+        );
     }
 }

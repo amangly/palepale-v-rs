@@ -36,11 +36,22 @@ pub struct Cr3(pub u64);
 impl_bitfield_wrapper!(Cr3, u64);
 
 impl Cr3 {
+    /// Bitmask covering the 36-bit page-directory / PML4 physical frame field in bits `[47:12]`,
+    /// agreeing with `shared::hypercall::CR3_PAGE_TABLE_MASK` (`0x0000_FFFF_FFFF_F000`).
+    pub const PAGE_DIRECTORY_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+
     bitfield_bool!(page_level_write_through, set_page_level_write_through, 3, u64);
     bitfield_bool!(page_level_cache_disable, set_page_level_cache_disable, 4, u64);
     bitfield_bits!(address_of_page_directory, set_address_of_page_directory, 12, 36, u64, u64);
     bitfield_bool!(lam57_user_pointer_enable, set_lam57_user_pointer_enable, 61, u64);
     bitfield_bool!(lam48_user_pointer_enable, set_lam48_user_pointer_enable, 62, u64);
+
+    /// Returns the 4 KiB-aligned 48-bit physical address of the PML4 page directory
+    /// (`self.address_of_page_directory() << 12 == self.raw() & Self::PAGE_DIRECTORY_MASK`).
+    #[inline]
+    pub const fn page_directory_phys(self) -> u64 {
+        self.address_of_page_directory() << 12
+    }
 
     /// Alias for [`Self::page_level_write_through`] (bit 3).
     #[inline]
@@ -72,4 +83,7 @@ const _: () = {
     assert!(align_of::<Cr0>() == 8);
     assert!(size_of::<Cr3>() == 8);
     assert!(align_of::<Cr3>() == 8);
+    assert!(Cr3::PAGE_DIRECTORY_MASK == 0x0000_FFFF_FFFF_F000);
+    assert!(Cr3(u64::MAX).page_directory_phys() == Cr3::PAGE_DIRECTORY_MASK);
+    assert!(Cr3(0x000F_0000_0000_0018).page_directory_phys() == 0);
 };

@@ -1,4 +1,4 @@
-//! Lock-free per-vCPU SLAT TLB-shootdown handling and cross-CPU NMI broadcast.
+//! Lock-free per-vCPU SLAT TLB-shootdown handling, epoch tracking, and bounded quiesce wait.
 //!
 //! Reference sources:
 //! - `reference-hyper-reV/hyperv-attachment/src/slat/hook/cache.hpp`
@@ -7,64 +7,360 @@
 //! # NMI-Safety & Ordering Contract
 //!
 //! - [`handle`] runs from both host NMI IDT\[2\] context (`intr::nmi::process`) and guest NMI
-//!   VMEXIT context. It acquires **zero** locks and performs **zero** allocations, touching only
-//!   `vcpu::curr().flush_needed.swap(false, Ordering::AcqRel)` and calling
-//!   [`crate::arch::flush_slat_cache`] if and only if the flag was previously `true`.
-//! - [`flush_all`] executes in strict three-phase order:
-//!   1. Local SLAT cache flush via [`crate::arch::flush_slat_cache`].
-//!   2. Mark every remote vCPU (`id != curr_id()`) with `flush_needed.store(true, Ordering::Release)`
-//!      followed by `fence(Ordering::SeqCst)`.
-//!   3. Broadcast an asynchronous `AllButSelf` NMI via [`crate::intr::nmi::send_all_but_self`].
-//! - Matching reference `cache.cpp`, [`flush_all`] initiates remote NMI delivery asynchronously
-//!   and does **not** wait for remote CPUs to execute [`handle`] or acknowledge completion.
+//!   VMEXIT context. It acquires **zero** locks, performs **zero** allocations, and performs
+//!   **zero** Intel VMCS accesses (`VMREAD`/`VMWRITE`), touching only [`FLUSH_EPOCH`],
+//!   `vcpu::curr().{flush_needed, flush_epoch_acked}`, and [`crate::arch::flush_slat_cache`].
+//! - [`handle`] snapshots `target = FLUSH_EPOCH.load(Ordering::Acquire)` **strictly before**
+//!   executing [`crate::arch::flush_slat_cache`], and advances `flush_epoch_acked` monotonically
+//!   via `fetch_max(target, Ordering::Release)` **strictly after** flushing so a later epoch
+//!   bumped concurrently during the flush is never falsely acknowledged.
+//! - [`flush_all`] executes in strict five-phase order (outside NMI context, with no locks held):
+//!   1. Bump [`FLUSH_EPOCH`] monotonically (`Ordering::SeqCst`) to obtain `target_epoch`.
+//!   2. Local SLAT cache flush via [`crate::arch::flush_slat_cache`].
+//!   3. Acknowledge `target_epoch` on the current vCPU and mark every remote vCPU
+//!      (`id != curr_id()`) with `flush_needed.store(true, Ordering::Release)`.
+//!   4. `fence(Ordering::SeqCst)` followed by `AllButSelf` NMI broadcast via
+//!      [`crate::intr::nmi::send_all_but_self`].
+//!   5. Strictly bounded quiesce wait (capped by both iteration count and TSC cycles, never an
+//!      unbounded spin) returning [`QuiesceResult`], followed by best-effort reclamation of any
+//!      retired 4 KiB PT pages whose `retire_epoch <= min_acked_epoch()`.
 
 use crate::vcpu::Vcpu;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-/// Lock-free per-vCPU SLAT cache-flush core.
+/// Monotonically increasing global SLAT shootdown epoch counter.
 ///
-/// Atomically clears `cpu.flush_needed` via `swap(false, Ordering::AcqRel)` and invokes
-/// `flush_local()` if and only if `flush_needed` was previously `true`.
+/// Initialized to `0`; each [`flush_all`] bumps it by `1` (`Ordering::SeqCst`) strictly after
+/// SLAT page-table updates have been published with `Ordering::Release`.
+static FLUSH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Default maximum spin-loop iterations for [`flush_all`]'s bounded quiesce wait.
+///
+/// Strictly bounded so a parked, halted, offline, or NMI-masked remote vCPU can never cause an
+/// unbounded spin or deadlock in Ring -1.
+pub const DEFAULT_MAX_WAIT_ITERS: usize = 100_000;
+
+/// Default maximum TSC cycle budget for [`flush_all`]'s bounded quiesce wait
+/// (~2–5 ms on 2–5 GHz x86-64 processors).
+pub const DEFAULT_MAX_WAIT_TSC: u64 = 10_000_000;
+
+/// Result of a bounded cross-vCPU SLAT TLB-shootdown broadcast ([`flush_all`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuiesceResult {
+    /// `true` iff every initialized vCPU acknowledged `target_epoch` before the wait bound expired.
+    pub fully_acked: bool,
+    /// Monotonically increasing shootdown epoch assigned to this broadcast (`>= 1`).
+    pub target_epoch: u64,
+}
+
+/// Returns the current global SLAT shootdown epoch (`Ordering::Acquire`).
+///
+/// Lock-free, allocation-free, and NMI-safe.
+#[must_use]
+#[inline]
+pub fn current_epoch() -> u64 {
+    FLUSH_EPOCH.load(Ordering::Acquire)
+}
+
+/// Monotonically advances `cpu.flush_epoch_acked` to at least `epoch` (`Ordering::Release`).
+///
+/// Uses `AtomicU64::fetch_max` so a nested NMI preempting a local `flush_all` can never cause
+/// `flush_epoch_acked` to regress to an older epoch. Lock-free, allocation-free, and NMI-safe.
+#[inline]
+pub(crate) fn ack_epoch(cpu: &Vcpu, epoch: u64) {
+    cpu.flush_epoch_acked.fetch_max(epoch, Ordering::Release);
+}
+
+/// Returns the minimum `flush_epoch_acked` across all **active** initialized vCPUs
+/// (`Ordering::Acquire`), ignoring inactive vCPUs that have never entered Ring -1 so disabled,
+/// offline, or parked logical processors never pin reclamation at `0`.
+///
+/// Returns `0` if the vCPU table is uninitialized or no vCPU is active yet (fail-closed against
+/// premature page reclamation). Lock-free and allocation-free.
+#[must_use]
+pub fn min_acked_epoch() -> u64 {
+    let cpus = crate::vcpu::as_slice();
+    if cpus.is_empty() {
+        return 0;
+    }
+    let mut min_epoch = u64::MAX;
+    let mut any_active = false;
+    for cpu in cpus {
+        if !cpu.is_active() {
+            continue;
+        }
+        any_active = true;
+        let acked = cpu.flush_epoch_acked.load(Ordering::Acquire);
+        if acked < min_epoch {
+            min_epoch = acked;
+        }
+    }
+    if any_active { min_epoch } else { 0 }
+}
+
+/// Returns `true` iff at least one vCPU is active and every **active** initialized vCPU has
+/// `flush_epoch_acked >= target_epoch` (`Ordering::Acquire`).
+///
+/// Inactive vCPUs (never entered Ring -1) are skipped so disabled/offline/parked processors do not
+/// force every shootdown to hit the wait timeout, while still receiving `flush_needed = true`.
+#[inline]
+fn all_vcpus_acked(target_epoch: u64) -> bool {
+    let mut any_active = false;
+    for cpu in crate::vcpu::as_slice() {
+        if !cpu.is_active() {
+            continue;
+        }
+        any_active = true;
+        if cpu.flush_epoch_acked.load(Ordering::Acquire) < target_epoch {
+            return false;
+        }
+    }
+    any_active
+}
+
+/// Monotonically bumps `epoch_counter` by `1` (`Ordering::SeqCst`) and returns the new epoch.
+#[inline]
+fn bump_epoch(epoch_counter: &AtomicU64) -> u64 {
+    epoch_counter.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
+
+/// Reads the x86-64 hardware timestamp counter (`RDTSC`), or `0` on non-`x86_64`/Miri.
+#[inline]
+fn read_tsc_hw() -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        // SAFETY: `RDTSC` is an architectural counter read with no memory side effects in Ring -1.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        0
+    }
+}
+
+/// Lock-free, allocation-free per-vCPU SLAT cache-flush core parameterized over `epoch_counter`.
+///
+/// Atomically consumes `cpu.flush_needed` (`Ordering::AcqRel`). When `true`, snapshots
+/// `target = epoch_counter.load(Ordering::Acquire)` strictly **before** invoking `flush_local()`,
+/// then monotonically updates `cpu.flush_epoch_acked` via `fetch_max(target, Ordering::Release)`
+/// strictly **after** `flush_local()` returns.
+///
+/// Because [`flush_all_bounded_with`] allocates `target_epoch` (`Ordering::SeqCst`) strictly
+/// before setting `cpu.flush_needed.store(true, Ordering::Release)`, any `swap(false, AcqRel)`
+/// returning `true` establishes happens-before with every SLAT mutation and epoch increment
+/// preceding that store, while concurrent later stores leave `flush_needed == true` for the
+/// subsequent NMI.
+///
 /// Returns `true` if a local flush was triggered.
 #[inline]
-pub(crate) fn handle_vcpu_with<F: FnOnce()>(cpu: &Vcpu, flush_local: F) -> bool {
+pub(crate) fn handle_vcpu_with_epoch<F: FnOnce()>(
+    epoch_counter: &AtomicU64,
+    cpu: &Vcpu,
+    flush_local: F,
+) -> bool {
     if cpu.flush_needed.swap(false, Ordering::AcqRel) {
+        let target = epoch_counter.load(Ordering::Acquire);
         flush_local();
+        ack_epoch(cpu, target);
+        let _ = cpu.mark_active();
         true
     } else {
         false
     }
 }
 
-/// Three-phase SLAT cache-flush broadcast core:
-/// 1. `flush_local()` on the current logical processor,
-/// 2. `cpu.flush_needed.store(true, Ordering::Release)` on every vCPU except `current_cpu_id()`,
-/// 3. `fence(Ordering::SeqCst)` followed by `send_nmi()`.
+/// Services a newer shootdown epoch locally on `cpu` when `epoch_counter` has advanced past
+/// `cpu.flush_epoch_acked` (e.g., dual concurrent `flush_all` with masked NMIs / AMD `GIF=0`).
+///
+/// Mirrors [`handle_vcpu_with_epoch`]'s ordering: clears `cpu.flush_needed` (`Ordering::AcqRel`)
+/// **strictly before** reloading `latest = epoch_counter.load(Ordering::Acquire)`, then flushes
+/// and acknowledges `latest`. This prevents clearing a newer concurrent broadcast's `flush_needed`
+/// flag while only acknowledging the stale earlier epoch.
+///
+/// `after_behind_check` is an injectable deterministic test hook (no-op in production).
 #[inline]
-pub(crate) fn flush_all_with<FL, ID, SN>(flush_local: FL, current_cpu_id: ID, send_nmi: SN)
+fn service_self_if_behind_with<FL, FHook>(
+    epoch_counter: &AtomicU64,
+    cpu: &Vcpu,
+    flush_local: &mut FL,
+    after_behind_check: FHook,
+) -> bool
 where
-    FL: FnOnce(),
+    FL: FnMut(),
+    FHook: FnOnce(),
+{
+    if epoch_counter.load(Ordering::Acquire) > cpu.flush_epoch_acked.load(Ordering::Relaxed) {
+        after_behind_check();
+        let _ = cpu.flush_needed.swap(false, Ordering::AcqRel);
+        let latest = epoch_counter.load(Ordering::Acquire);
+        flush_local();
+        ack_epoch(cpu, latest);
+        true
+    } else {
+        false
+    }
+}
+
+/// Catches up a newly activated vCPU on its first VMEXIT if any shootdown epoch occurred while it
+/// was inactive.
+///
+/// Clears `cpu.flush_needed` (`Ordering::AcqRel`) **strictly before** reading
+/// `latest = epoch_counter.load(Ordering::Acquire)` so concurrent broadcasts either land after
+/// the swap (leaving `flush_needed == true` for their NMI) or are captured in `latest` and
+/// flushed+acknowledged here.
+///
+/// Returns `true` if a local SLAT flush was executed.
+#[inline]
+pub(crate) fn catch_up_vcpu_with_epoch<F: FnOnce()>(
+    epoch_counter: &AtomicU64,
+    cpu: &Vcpu,
+    flush_local: F,
+) -> bool {
+    let was_flagged = cpu.flush_needed.swap(false, Ordering::AcqRel);
+    let latest = epoch_counter.load(Ordering::Acquire);
+    if was_flagged || latest > cpu.flush_epoch_acked.load(Ordering::Relaxed) {
+        flush_local();
+        ack_epoch(cpu, latest);
+        true
+    } else {
+        false
+    }
+}
+
+/// Lock-free per-vCPU SLAT cache-flush core bound to the global [`FLUSH_EPOCH`].
+///
+/// Returns `true` if a local flush was triggered.
+#[inline]
+pub(crate) fn handle_vcpu_with<F: FnOnce()>(cpu: &Vcpu, flush_local: F) -> bool {
+    handle_vcpu_with_epoch(&FLUSH_EPOCH, cpu, flush_local)
+}
+
+/// Five-phase SLAT cache-flush broadcast and strictly bounded quiesce core:
+/// 1. Bump `epoch_counter` (`Ordering::SeqCst`) to allocate `target_epoch`,
+/// 2. `flush_local()` on the current logical processor,
+/// 3. Read `self_id = current_cpu_id()`, acknowledge `target_epoch` on `self_id` (if in bounds),
+///    and set `cpu.flush_needed.store(true, Ordering::Release)` on every other vCPU,
+/// 4. `fence(Ordering::SeqCst)` followed by `send_nmi()`,
+/// 5. Strictly bounded spin wait capped by both `max_iters` and `max_tsc` (never unbounded),
+///    servicing any newer epoch locally if a concurrent broadcaster advances `epoch_counter`
+///    while waiting.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn flush_all_bounded_with<FL, ID, SN, RT>(
+    epoch_counter: &AtomicU64,
+    mut flush_local: FL,
+    current_cpu_id: ID,
+    send_nmi: SN,
+    max_iters: usize,
+    max_tsc: u64,
+    mut read_tsc: RT,
+) -> QuiesceResult
+where
+    FL: FnMut(),
     ID: FnOnce() -> usize,
     SN: FnOnce(),
+    RT: FnMut() -> u64,
 {
+    let target_epoch = bump_epoch(epoch_counter);
+
     flush_local();
 
     let self_id = current_cpu_id();
+    let self_cpu = crate::vcpu::try_get(self_id);
+    if let Some(cpu) = self_cpu {
+        ack_epoch(cpu, target_epoch);
+        let _ = cpu.mark_active();
+    }
+
     crate::vcpu::foreach_except(self_id, |cpu, _| {
         cpu.flush_needed.store(true, Ordering::Release);
     });
 
     fence(Ordering::SeqCst);
     send_nmi();
+
+    // Helper: if a concurrent broadcaster advanced `epoch_counter` above our own acked epoch
+    // while we are waiting (e.g., dual concurrent `flush_all` with masked NMIs / AMD GIF=0),
+    // service the newer epoch locally so broadcasters cannot livelock waiting on each other.
+    // Swaps `flush_needed` false strictly BEFORE reloading `epoch_counter` to mirror
+    // `handle_vcpu_with_epoch` and avoid losing a concurrent newer broadcast's epoch ack.
+    let service_self_if_behind = |flush_local: &mut FL| {
+        if max_iters == 0 {
+            return;
+        }
+        if let Some(cpu) = self_cpu {
+            let _ = service_self_if_behind_with(epoch_counter, cpu, flush_local, || {});
+        }
+    };
+
+    if all_vcpus_acked(target_epoch) {
+        service_self_if_behind(&mut flush_local);
+        return QuiesceResult {
+            fully_acked: true,
+            target_epoch,
+        };
+    }
+
+    let start_tsc = read_tsc();
+    let mut iters = 0usize;
+    while iters < max_iters {
+        service_self_if_behind(&mut flush_local);
+
+        if all_vcpus_acked(target_epoch) {
+            service_self_if_behind(&mut flush_local);
+            return QuiesceResult {
+                fully_acked: true,
+                target_epoch,
+            };
+        }
+
+        if max_tsc > 0 && read_tsc().wrapping_sub(start_tsc) >= max_tsc {
+            break;
+        }
+
+        core::hint::spin_loop();
+        iters += 1;
+    }
+
+    service_self_if_behind(&mut flush_local);
+    QuiesceResult {
+        fully_acked: all_vcpus_acked(target_epoch),
+        target_epoch,
+    }
+}
+
+/// Broadcast core bound to [`FLUSH_EPOCH`] with zero extra spin wait (`max_iters = 0`) for
+/// single-threaded ordering tests.
+#[cfg(test)]
+#[inline]
+pub(crate) fn flush_all_with<FL, ID, SN>(
+    flush_local: FL,
+    current_cpu_id: ID,
+    send_nmi: SN,
+) -> QuiesceResult
+where
+    FL: FnMut(),
+    ID: FnOnce() -> usize,
+    SN: FnOnce(),
+{
+    flush_all_bounded_with(&FLUSH_EPOCH, flush_local, current_cpu_id, send_nmi, 0, 0, || 0)
+}
+
+/// Resets the global [`FLUSH_EPOCH`] counter to `0` during quiescent test teardown.
+#[cfg(test)]
+#[inline]
+pub(crate) fn reset_epoch_for_test() {
+    FLUSH_EPOCH.store(0, Ordering::Release);
 }
 
 /// Services a pending SLAT cache-flush request on the current logical processor.
 ///
-/// Strictly **lock-free** and **allocation-free** (NMI-safe). Atomically swaps
-/// `vcpu::curr().flush_needed` to `false` (`Ordering::AcqRel`) and invokes
-/// [`crate::arch::flush_slat_cache`] if and only if the prior value was `true`.
+/// Strictly **lock-free**, **allocation-free**, and **VMCS-free** (NMI-safe inside Intel IDT\[2\]
+/// and AMD NMI VMEXIT). Snapshots [`FLUSH_EPOCH`] strictly before [`crate::arch::flush_slat_cache`]
+/// and monotonically updates `vcpu::curr().flush_epoch_acked` strictly after flushing.
 ///
-/// Mirrors `slat::cache::handle` in `reference-hyper-reV/hyperv-attachment/src/slat/hook/cache.cpp`.
+/// Mirrors `slat::cache::handle` in `reference-hyper-reV/hyperv-attachment/src/slat/hook/cache.cpp`
+/// extended with monotonic epoch acknowledgement.
 ///
 /// # Safety
 /// - Caller must execute in Ring -1 VMX root / SVM host context strictly after
@@ -74,8 +370,8 @@ where
 ///   `curr_cpu_id_gs_off` with an in-bounds CPU ID `< vcpu::count()`, and no concurrent CPU
 ///   migration invalidating `GS`).
 /// - Caller must uphold [`crate::arch::flush_slat_cache`] hardware preconditions (Intel VMX root
-///   at CPL 0 with all-context `INVEPT` support; or AMD SVM host with valid initialized
-///   `VMCB_GADGET` and live exclusively accessible per-vCPU `Vmcb`).
+///   at CPL 0 with `INVEPT` support; or AMD SVM host with valid initialized `VMCB_GADGET` and
+///   live exclusively accessible per-vCPU `Vmcb`).
 #[inline]
 pub unsafe fn handle() {
     // SAFETY: Caller upholds `vcpu::curr` initialization and `GS` hardware preconditions.
@@ -88,14 +384,41 @@ pub unsafe fn handle() {
     });
 }
 
-/// Flushes the local SLAT cache, flags every other logical processor for flush, and broadcasts
-/// an asynchronous `AllButSelf` NMI.
+/// Catches up the current logical processor's SLAT cache and epoch acknowledgement on its first
+/// VMEXIT if any shootdown occurred while it was inactive.
 ///
-/// Mirrors `slat::cache::flush_all` in
-/// `reference-hyper-reV/hyperv-attachment/src/slat/hook/cache.cpp`.
+/// Lock-free, allocation-free, and VMCS-free.
 ///
-/// Note: The remote NMI broadcast is asynchronous; this function does **not** wait for remote
-/// CPUs to handle the NMI or acknowledge completion of their SLAT cache flushes.
+/// # Safety
+/// - Caller must execute in Ring -1 VMX root / SVM host context strictly after
+///   [`crate::vcpu::init`] and [`crate::arch::init`] have completed and been published.
+/// - Caller must uphold [`crate::vcpu::try_curr`] (`GS` preconditions) and
+///   [`crate::arch::flush_slat_cache`] hardware preconditions.
+#[inline]
+pub unsafe fn catch_up_curr() {
+    // SAFETY: Caller upholds `vcpu::try_curr` initialization and `GS` hardware preconditions.
+    if let Some(cpu) = unsafe { crate::vcpu::try_curr() } {
+        let _ = catch_up_vcpu_with_epoch(&FLUSH_EPOCH, cpu, || {
+            // SAFETY: Caller upholds `arch::flush_slat_cache` Ring -1 hardware preconditions.
+            unsafe {
+                crate::arch::flush_slat_cache();
+            }
+        });
+    }
+}
+
+/// Bumps [`FLUSH_EPOCH`], flushes the local SLAT cache and acknowledges self, flags every other
+/// logical processor, broadcasts an `AllButSelf` NMI, waits with a strictly bounded iteration and
+/// TSC cap for remote vCPUs to acknowledge `target_epoch`, and performs best-effort deferred
+/// reclamation of any retired 4 KiB PT pages whose `retire_epoch <= min_acked_epoch()`.
+///
+/// Returns [`QuiesceResult`] reporting whether every initialized vCPU acknowledged `target_epoch`
+/// before the wait bound expired.
+///
+/// # Concurrency & Lock Order
+/// - Must **never** be called from NMI context.
+/// - Caller must hold **no** attachment locks (`SHADOW_MTX`, `HOOKS`, `logs::STATE`,
+///   `slab::BUCKETS`, `page::PAGE_MTX`).
 ///
 /// # Safety
 /// - Caller must execute in Ring -1 VMX root / SVM host context strictly after
@@ -103,8 +426,8 @@ pub unsafe fn handle() {
 ///   and been published (with `vmexit::first::handle`'s 3-state `Once` `Release`/`Acquire`
 ///   publication edge for `APIC_INST`).
 /// - Caller must uphold [`crate::arch::flush_slat_cache`] hardware preconditions on the current
-///   logical processor (Intel VMX root at CPL 0 with all-context `INVEPT` support; or AMD SVM
-///   host with valid initialized `VMCB_GADGET` and live exclusively accessible per-vCPU `Vmcb`).
+///   logical processor (Intel VMX root at CPL 0 with `INVEPT` support; or AMD SVM host with valid
+///   initialized `VMCB_GADGET` and live exclusively accessible per-vCPU `Vmcb`).
 /// - Caller must uphold [`crate::vcpu::curr_id`] (`GS` base valid, stable, and readable at
 ///   `curr_cpu_id_gs_off`, with no concurrent CPU migration invalidating `GS`). In production,
 ///   `curr_id()` should be `< vcpu::count()` (if `curr_id() >= vcpu::count()`,
@@ -113,8 +436,9 @@ pub unsafe fn handle() {
 ///   (privilege, active APIC mode and physical base matching the stored `Controller`, live
 ///   aligned xAPIC MMIO mapping provenance or active x2APIC mode, same-CPU serialization across
 ///   ICR writes, and remote logical processors ready to service delivered NMIs).
-pub unsafe fn flush_all() {
-    flush_all_with(
+pub unsafe fn flush_all() -> QuiesceResult {
+    let result = flush_all_bounded_with(
+        &FLUSH_EPOCH,
         || {
             // SAFETY: Caller upholds `arch::flush_slat_cache` Ring -1 hardware preconditions.
             unsafe {
@@ -132,7 +456,18 @@ pub unsafe fn flush_all() {
                 crate::intr::nmi::send_all_but_self();
             }
         },
+        DEFAULT_MAX_WAIT_ITERS,
+        DEFAULT_MAX_WAIT_TSC,
+        read_tsc_hw,
     );
+
+    // SAFETY: Caller is outside NMI context and holds no attachment locks; any page queued in
+    // `HOOKS.retired_pts` was unlinked strictly before its `retire_epoch` and validated freeable.
+    unsafe {
+        let _ = super::try_reclaim_retired_pts();
+    }
+
+    result
 }
 
 #[cfg(test)]
@@ -216,6 +551,13 @@ mod tests {
             ..BootInfo::default()
         };
         assert_eq!(vcpu::init(&bi), Ok(()));
+    }
+
+    fn init_active_vcpus(cpu_count: usize) {
+        init_vcpus(cpu_count);
+        vcpu::foreach(|cpu, _| {
+            let _ = cpu.mark_active();
+        });
     }
 
     #[test]
@@ -694,6 +1036,550 @@ mod tests {
                     &["local_flush", "cpu_id", "send_nmi"]
                 );
             }
+        };
+
+        // SAFETY: Serialized single-threaded fixture with clean entry; no references escape.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn flush_all_bounded_wait_full_ack_synchronous_and_concurrent() {
+        let run = || {
+            init_active_vcpus(4);
+            assert_eq!(current_epoch(), 0);
+            assert_eq!(min_acked_epoch(), 0);
+
+            // 1. Synchronous NMI delivery inside `send_nmi` acks all remote vCPUs before wait.
+            let remote_flushes = Cell::new(0usize);
+            let res = flush_all_bounded_with(
+                &FLUSH_EPOCH,
+                || {},
+                || 1,
+                || {
+                    for id in [0usize, 2, 3] {
+                        assert!(handle_vcpu_with(vcpu::get(id), || {
+                            remote_flushes.set(remote_flushes.get() + 1);
+                        }));
+                    }
+                },
+                100,
+                1_000,
+                || 0,
+            );
+            assert_eq!(
+                res,
+                QuiesceResult {
+                    fully_acked: true,
+                    target_epoch: 1,
+                }
+            );
+            assert_eq!(remote_flushes.get(), 3);
+            assert_eq!(min_acked_epoch(), 1);
+            for id in 0..4 {
+                assert_eq!(vcpu::get(id).flush_epoch_acked.load(Ordering::Acquire), 1);
+            }
+
+            // 2. Concurrent remote threads service NMI while broadcaster spins in bounded wait.
+            let nmi_sent = AtomicBool::new(false);
+            let remote_handled = AtomicUsize::new(0);
+            let nmi_sent_ref = &nmi_sent;
+            let remote_handled_ref = &remote_handled;
+
+            let conc_res = std::thread::scope(|scope| {
+                let mut workers = std::vec::Vec::new();
+                for id in 1..4 {
+                    workers.push(scope.spawn(move || {
+                        while !nmi_sent_ref.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                        let mut spins = 0usize;
+                        while !handle_vcpu_with(vcpu::get(id), || {
+                            remote_handled_ref.fetch_add(1, Ordering::Relaxed);
+                        }) {
+                            spins += 1;
+                            assert!(spins < 1_000_000, "remote vCPU {id} never observed flush");
+                            std::thread::yield_now();
+                        }
+                    }));
+                }
+
+                #[cfg(miri)]
+                let wait_iters = 50_000;
+                #[cfg(not(miri))]
+                let wait_iters = 5_000_000;
+
+                let r = flush_all_bounded_with(
+                    &FLUSH_EPOCH,
+                    || {},
+                    || 0,
+                    || {
+                        nmi_sent_ref.store(true, Ordering::Release);
+                    },
+                    wait_iters,
+                    0,
+                    || 0,
+                );
+
+                for w in workers {
+                    w.join().expect("remote worker must not panic");
+                }
+                r
+            });
+
+            assert_eq!(
+                conc_res,
+                QuiesceResult {
+                    fully_acked: true,
+                    target_epoch: 2,
+                }
+            );
+            assert_eq!(remote_handled.load(Ordering::Relaxed), 3);
+            assert_eq!(min_acked_epoch(), 2);
+        };
+
+        // SAFETY: Serialized fixture with clean entry; scoped workers join before return/unwind.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn flush_all_bounded_wait_partial_ack_and_timeout_by_iters_and_tsc() {
+        let run = || {
+            init_active_vcpus(4);
+
+            // 1. Partial ack (vCPUs 1 and 2 ack, vCPU 3 stalls) -> stops strictly at `max_iters`.
+            let tsc_reads = Cell::new(0usize);
+            let res_iter = flush_all_bounded_with(
+                &FLUSH_EPOCH,
+                || {},
+                || 0,
+                || {
+                    assert!(handle_vcpu_with(vcpu::get(1), || {}));
+                    assert!(handle_vcpu_with(vcpu::get(2), || {}));
+                    // vCPU 3 deliberately does NOT service the NMI.
+                },
+                7,
+                0,
+                || {
+                    tsc_reads.set(tsc_reads.get() + 1);
+                    0
+                },
+            );
+            assert_eq!(
+                res_iter,
+                QuiesceResult {
+                    fully_acked: false,
+                    target_epoch: 1,
+                }
+            );
+            assert_eq!(tsc_reads.get(), 1); // only `start_tsc` read when `max_tsc == 0`
+            assert_eq!(vcpu::get(0).flush_epoch_acked.load(Ordering::Acquire), 1);
+            assert_eq!(vcpu::get(1).flush_epoch_acked.load(Ordering::Acquire), 1);
+            assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 1);
+            assert_eq!(vcpu::get(3).flush_epoch_acked.load(Ordering::Acquire), 0);
+            assert_eq!(min_acked_epoch(), 0);
+
+            // 2. TSC cap expiry stops strictly before `max_iters` when simulated TSC advances.
+            let fake_tsc = Cell::new(1_000u64);
+            let tsc_calls = Cell::new(0usize);
+            let res_tsc = flush_all_bounded_with(
+                &FLUSH_EPOCH,
+                || {},
+                || 0,
+                || {
+                    // Only vCPU 1 acks; vCPUs 2 and 3 stall.
+                    assert!(handle_vcpu_with(vcpu::get(1), || {}));
+                },
+                100_000,
+                50,
+                || {
+                    let cur = fake_tsc.get();
+                    tsc_calls.set(tsc_calls.get() + 1);
+                    fake_tsc.set(cur.wrapping_add(20));
+                    cur
+                },
+            );
+            assert_eq!(
+                res_tsc,
+                QuiesceResult {
+                    fully_acked: false,
+                    target_epoch: 2,
+                }
+            );
+            // start=1000, iter0=1020 (diff 20), iter1=1040 (diff 40), iter2=1060 (diff 60 >= 50 -> break)
+            assert_eq!(tsc_calls.get(), 4);
+            assert_eq!(vcpu::get(0).flush_epoch_acked.load(Ordering::Acquire), 2);
+            assert_eq!(vcpu::get(1).flush_epoch_acked.load(Ordering::Acquire), 2);
+            assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 1);
+            assert_eq!(vcpu::get(3).flush_epoch_acked.load(Ordering::Acquire), 0);
+            assert_eq!(min_acked_epoch(), 0);
+
+            // 3. Delayed NMI arrival on stalled vCPUs catches them up to epoch 2.
+            assert!(handle_vcpu_with(vcpu::get(2), || {}));
+            assert!(handle_vcpu_with(vcpu::get(3), || {}));
+            assert_eq!(min_acked_epoch(), 2);
+        };
+
+        // SAFETY: Serialized single-threaded fixture with clean entry; no references escape.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn epoch_monotonicity_snapshot_before_flush_and_nested_ack_non_regression() {
+        let run = || {
+            init_active_vcpus(3);
+            assert_eq!(current_epoch(), 0);
+
+            // 1. Successive `flush_all` calls assign strictly monotonically increasing epochs.
+            let mut prev_epoch = 0u64;
+            for step in 1..=6u64 {
+                let res = flush_all_bounded_with(
+                    &FLUSH_EPOCH,
+                    || {},
+                    || 0,
+                    || {
+                        assert!(handle_vcpu_with(vcpu::get(1), || {}));
+                        assert!(handle_vcpu_with(vcpu::get(2), || {}));
+                    },
+                    16,
+                    0,
+                    || 0,
+                );
+                assert!(res.fully_acked);
+                assert_eq!(res.target_epoch, step);
+                assert!(res.target_epoch > prev_epoch);
+                assert_eq!(current_epoch(), step);
+                assert_eq!(min_acked_epoch(), step);
+                prev_epoch = res.target_epoch;
+            }
+
+            // 2. Nested/out-of-order `ack_epoch` MUST NOT regress a vCPU's `flush_epoch_acked`.
+            let cpu1 = vcpu::get(1);
+            assert_eq!(cpu1.flush_epoch_acked.load(Ordering::Acquire), 6);
+            ack_epoch(cpu1, 2);
+            assert_eq!(cpu1.flush_epoch_acked.load(Ordering::Acquire), 6);
+            ack_epoch(cpu1, 6);
+            assert_eq!(cpu1.flush_epoch_acked.load(Ordering::Acquire), 6);
+            ack_epoch(cpu1, 10);
+            assert_eq!(cpu1.flush_epoch_acked.load(Ordering::Acquire), 10);
+            ack_epoch(cpu1, 7);
+            assert_eq!(cpu1.flush_epoch_acked.load(Ordering::Acquire), 10);
+
+            // 3. Snapshot-before-flush guarantee: if a concurrent broadcaster bumps the epoch and
+            //    re-flags `flush_needed` WHILE `flush_local` is executing on a remote vCPU, the
+            //    in-flight handler MUST only ack the earlier snapshotted epoch (100), leaving
+            //    `flush_needed == true` for the subsequent NMI to flush and ack epoch 101.
+            let isolated_epoch = AtomicU64::new(100);
+            let test_cpu = Vcpu::new();
+            test_cpu.flush_needed.store(true, Ordering::Release);
+            let did_flush = handle_vcpu_with_epoch(&isolated_epoch, &test_cpu, || {
+                // Mid-flush concurrent broadcast: bump 100 -> 101 and re-arm `flush_needed`.
+                isolated_epoch.store(101, Ordering::SeqCst);
+                test_cpu.flush_needed.store(true, Ordering::Release);
+            });
+            assert!(did_flush);
+            assert_eq!(
+                test_cpu.flush_epoch_acked.load(Ordering::Acquire),
+                100,
+                "NMI handler must only ack the epoch snapshotted strictly BEFORE flush_local"
+            );
+
+            // Subsequent NMI observes the re-armed `flush_needed`, flushes, and acks 101.
+            assert!(test_cpu.flush_needed.load(Ordering::Acquire));
+            let did_flush_again = handle_vcpu_with_epoch(&isolated_epoch, &test_cpu, || {});
+            assert!(did_flush_again);
+            assert_eq!(test_cpu.flush_epoch_acked.load(Ordering::Acquire), 101);
+            assert!(!test_cpu.flush_needed.load(Ordering::Acquire));
+            assert!(!handle_vcpu_with_epoch(&isolated_epoch, &test_cpu, || {
+                panic!("must not flush when flush_needed is false");
+            }));
+        };
+
+        // SAFETY: Serialized single-threaded fixture with clean entry; no references escape.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn concurrent_dual_broadcasters_self_help_without_livelock() {
+        let run = || {
+            init_vcpus(2);
+            let barrier = std::sync::Barrier::new(2);
+            let barrier_ref = &barrier;
+
+            #[cfg(miri)]
+            let wait_iters = 50_000;
+            #[cfg(not(miri))]
+            let wait_iters = 5_000_000;
+
+            let (r0, r1) = std::thread::scope(|scope| {
+                let t0 = scope.spawn(move || {
+                    // Rendezvous inside `send_nmi` (with no NMI delivery, simulating AMD GIF=0
+                    // or mutually masked NMIs) so both broadcasters are simultaneously in-flight
+                    // and must converge solely via self-help without livelock.
+                    flush_all_bounded_with(
+                        &FLUSH_EPOCH,
+                        || {},
+                        || 0,
+                        || {
+                            barrier_ref.wait();
+                        },
+                        wait_iters,
+                        0,
+                        || 0,
+                    )
+                });
+                let t1 = scope.spawn(move || {
+                    flush_all_bounded_with(
+                        &FLUSH_EPOCH,
+                        || {},
+                        || 1,
+                        || {
+                            barrier_ref.wait();
+                        },
+                        wait_iters,
+                        0,
+                        || 0,
+                    )
+                });
+                (t0.join().unwrap(), t1.join().unwrap())
+            });
+
+            assert!(r0.fully_acked, "CPU 0 must converge via self-help");
+            assert!(r1.fully_acked, "CPU 1 must converge via self-help");
+            assert_ne!(r0.target_epoch, r1.target_epoch);
+            assert_eq!(r0.target_epoch.min(r1.target_epoch), 1);
+            assert_eq!(r0.target_epoch.max(r1.target_epoch), 2);
+            assert_eq!(min_acked_epoch(), 2);
+        };
+
+        // SAFETY: Serialized fixture with clean entry; scoped threads join before exit/unwind.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn service_self_if_behind_swap_before_epoch_reload_prevents_lost_ack() {
+        let epoch_counter = AtomicU64::new(2);
+        let cpu = Vcpu::new();
+        let _ = cpu.mark_active();
+        ack_epoch(&cpu, 1);
+        cpu.flush_needed.store(true, Ordering::Release);
+
+        // 1. Interleaving between the initial behind-check (`epoch 2 > acked 1`) and
+        //    `flush_needed.swap(false, AcqRel)`: a concurrent broadcaster bumps the epoch to 3
+        //    and stores `flush_needed = true`. Because `service_self_if_behind_with` swaps
+        //    `flush_needed` to `false` strictly BEFORE reloading `epoch_counter`, it MUST capture
+        //    and acknowledge epoch 3 (not stale epoch 2) so epoch 3's ack is never lost.
+        let mut flushes = 0usize;
+        let serviced = service_self_if_behind_with(
+            &epoch_counter,
+            &cpu,
+            &mut || {
+                assert!(
+                    !cpu.flush_needed.load(Ordering::Acquire),
+                    "flush_needed must be cleared before flush_local executes"
+                );
+                flushes += 1;
+            },
+            || {
+                let ep = bump_epoch(&epoch_counter);
+                assert_eq!(ep, 3);
+                cpu.flush_needed.store(true, Ordering::Release);
+            },
+        );
+        assert!(serviced);
+        assert_eq!(flushes, 1);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        assert_eq!(
+            cpu.flush_epoch_acked.load(Ordering::Acquire),
+            3,
+            "reloading epoch_counter after swap(false) must acknowledge concurrent epoch 3"
+        );
+
+        // 2. Interleaving during `flush_local`: a broadcast bumping epoch 3 -> 4 arrives strictly
+        //    after `swap(false)` and epoch reload. Must ack only epoch 3 and leave `flush_needed`
+        //    armed so the follow-up NMI / self-help flushes and acks epoch 4.
+        let ep4 = bump_epoch(&epoch_counter);
+        assert_eq!(ep4, 4);
+        cpu.flush_needed.store(true, Ordering::Release);
+
+        let mut flushes2 = 0usize;
+        let serviced2 = service_self_if_behind_with(
+            &epoch_counter,
+            &cpu,
+            &mut || {
+                flushes2 += 1;
+                // Concurrent epoch 5 arrives mid-flush (after swap(false) & reload of 4).
+                let ep5 = bump_epoch(&epoch_counter);
+                assert_eq!(ep5, 5);
+                cpu.flush_needed.store(true, Ordering::Release);
+            },
+            || {},
+        );
+        assert!(serviced2);
+        assert_eq!(flushes2, 1);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 4);
+        assert!(
+            cpu.flush_needed.load(Ordering::Acquire),
+            "mid-flush broadcast must keep flush_needed armed for epoch 5"
+        );
+
+        // Follow-up NMI handler observes the armed flag, flushes, and acks epoch 5.
+        let mut nmi_flushes = 0usize;
+        assert!(handle_vcpu_with_epoch(&epoch_counter, &cpu, || {
+            nmi_flushes += 1;
+        }));
+        assert_eq!(nmi_flushes, 1);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 5);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+
+        // 3. Already caught up (`acked == 5 == epoch_counter`): no-op, leaves flush_needed intact.
+        cpu.flush_needed.store(true, Ordering::Release);
+        let mut noop_flushes = 0usize;
+        let serviced3 = service_self_if_behind_with(
+            &epoch_counter,
+            &cpu,
+            &mut || noop_flushes += 1,
+            || panic!("hook must not run when already caught up"),
+        );
+        assert!(!serviced3);
+        assert_eq!(noop_flushes, 0);
+        assert!(cpu.flush_needed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn inactive_vcpus_are_flagged_but_skipped_by_quiesce_and_min_acked_and_catch_up_on_activation()
+    {
+        let run = || {
+            init_vcpus(4);
+
+            // 1. Fail-closed when zero vCPUs are active yet.
+            assert_eq!(min_acked_epoch(), 0);
+            assert!(!all_vcpus_acked(0));
+            assert!(!all_vcpus_acked(1));
+
+            // 2. Activate only vCPUs 0 and 1; leave vCPUs 2 and 3 inactive (offline/parked).
+            assert!(vcpu::get(0).mark_active());
+            assert!(vcpu::get(1).mark_active());
+            assert!(!vcpu::get(2).is_active());
+            assert!(!vcpu::get(3).is_active());
+            assert_eq!(min_acked_epoch(), 0);
+
+            // Broadcast epoch 1 from CPU 0: only active CPU 1 handles the NMI; CPUs 2 and 3 never
+            // enter VMX/SVM and never handle the NMI. `flush_all` must converge immediately
+            // without hitting the timeout, `min_acked_epoch()` must advance to 1, AND inactive
+            // CPUs 2 and 3 must still have `flush_needed == true` set.
+            let res1 = flush_all_bounded_with(
+                &FLUSH_EPOCH,
+                || {},
+                || 0,
+                || {
+                    assert!(vcpu::get(1).flush_needed.load(Ordering::Acquire));
+                    assert!(vcpu::get(2).flush_needed.load(Ordering::Acquire));
+                    assert!(vcpu::get(3).flush_needed.load(Ordering::Acquire));
+                    assert!(handle_vcpu_with(vcpu::get(1), || {}));
+                },
+                10,
+                0,
+                || 0,
+            );
+            assert_eq!(
+                res1,
+                QuiesceResult {
+                    fully_acked: true,
+                    target_epoch: 1,
+                }
+            );
+            assert_eq!(min_acked_epoch(), 1);
+            assert!(!vcpu::get(2).is_active());
+            assert!(!vcpu::get(3).is_active());
+            assert!(vcpu::get(2).flush_needed.load(Ordering::Acquire));
+            assert!(vcpu::get(3).flush_needed.load(Ordering::Acquire));
+            assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 0);
+            assert_eq!(vcpu::get(3).flush_epoch_acked.load(Ordering::Acquire), 0);
+
+            // 3. Second broadcast (epoch 2) also advances `min_acked_epoch()` cleanly with CPUs 2
+            //    and 3 still inactive.
+            let res2 = flush_all_bounded_with(
+                &FLUSH_EPOCH,
+                || {},
+                || 1,
+                || {
+                    assert!(handle_vcpu_with(vcpu::get(0), || {}));
+                },
+                10,
+                0,
+                || 0,
+            );
+            assert_eq!(
+                res2,
+                QuiesceResult {
+                    fully_acked: true,
+                    target_epoch: 2,
+                }
+            );
+            assert_eq!(min_acked_epoch(), 2);
+
+            // 4. Late activation of CPU 2 (simulating first VMEXIT in `vmexit::detour`):
+            //    `mark_active()` transitions false -> true once, and `catch_up_vcpu_with_epoch`
+            //    flushes once, clears `flush_needed`, and acks epoch 2 so `min_acked_epoch()`
+            //    remains 2 while CPU 3 stays inactive.
+            assert!(vcpu::get(2).mark_active());
+            assert!(!vcpu::get(2).mark_active());
+            let mut catch_up_flushes = 0usize;
+            assert!(catch_up_vcpu_with_epoch(&FLUSH_EPOCH, vcpu::get(2), || {
+                catch_up_flushes += 1;
+            }));
+            assert_eq!(catch_up_flushes, 1);
+            assert!(!vcpu::get(2).flush_needed.load(Ordering::Acquire));
+            assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 2);
+            assert_eq!(min_acked_epoch(), 2);
+
+            // Second catch-up call when already caught up is a no-op.
+            assert!(!catch_up_vcpu_with_epoch(&FLUSH_EPOCH, vcpu::get(2), || {
+                catch_up_flushes += 1;
+            }));
+            assert_eq!(catch_up_flushes, 1);
+
+            // 5. Once active, CPU 2 DOES participate in quiescence: if CPU 2 stalls on epoch 3,
+            //    `flush_all_bounded_with` times out (`fully_acked == false`) and `min_acked_epoch`
+            //    stays at 2 until CPU 2 handles the NMI (while CPU 3 remains ignored).
+            let res3 = flush_all_bounded_with(
+                &FLUSH_EPOCH,
+                || {},
+                || 0,
+                || {
+                    assert!(handle_vcpu_with(vcpu::get(1), || {}));
+                    // Active CPU 2 stalls; inactive CPU 3 is ignored.
+                },
+                5,
+                0,
+                || 0,
+            );
+            assert_eq!(
+                res3,
+                QuiesceResult {
+                    fully_acked: false,
+                    target_epoch: 3,
+                }
+            );
+            assert_eq!(min_acked_epoch(), 2);
+
+            // Once active CPU 2 services the NMI, `min_acked_epoch()` advances to 3 even though
+            // inactive CPU 3 still has `flush_epoch_acked == 0`.
+            assert!(handle_vcpu_with(vcpu::get(2), || {}));
+            assert_eq!(min_acked_epoch(), 3);
+            assert!(!vcpu::get(3).is_active());
+            assert!(vcpu::get(3).flush_needed.load(Ordering::Acquire));
+            assert_eq!(vcpu::get(3).flush_epoch_acked.load(Ordering::Acquire), 0);
         };
 
         // SAFETY: Serialized single-threaded fixture with clean entry; no references escape.

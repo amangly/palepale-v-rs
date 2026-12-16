@@ -12,18 +12,268 @@ compile_error!("usermode::hypercall requires x86_64");
 use core::arch::asm;
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use shared::hypercall::{
-    ALLOWED_KEY, HcInfo, HcMemStatus, HcParams, HcType, MAX_MEM_OP_LEN, MEM_OP_RESP_STATUS_MASK,
-    MemOpRequest, MemOpResponse,
+    BIND_SESSION_ACK, BOOT_KEY_VAR_NAME, BOOT_KEY_VAR_NAME_UTF16, BOOT_KEY_VAR_SIZE,
+    BOOT_KEY_VENDOR_GUID_STR, HOOK_SHADOW_FLAG_MASK, HOOK_SHADOW_PAGE_SIZE, HcInfo, HcMemStatus,
+    HcParams, HcType, HookShadowRequest, HookSwapPairRequest, KERNEL_CR3_FLAG_MASK,
+    KERNEL_CR3_FLAG_REFRESH, MAX_MEM_OP_LEN, MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_STATUS_MASK,
+    MemOpRequest, MemOpResponse, UNBIND_SESSION_ACK, is_valid_key_value, normalize_cr3,
 };
 use shared::log::LogEntry;
 
 use crate::arch::PAGE_SIZE;
 use crate::nt::alloc::VirtualAllocBuf;
+#[cfg(all(windows, not(miri)))]
+use crate::nt::priv_guard::PrivilegeGuard;
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::Foundation::GetLastError;
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::System::Threading::{Sleep, SwitchToThread};
+#[cfg(all(windows, not(miri)))]
+use windows_sys::Win32::System::WindowsProgramming::GetFirmwareEnvironmentVariableExW;
+
+/// Bounded retry budget for [`acquire_kernel_cr3`] / [`acquire_kernel_cr3_refresh`].
+pub const KERNEL_CR3_ACQUIRE_ATTEMPTS: usize = 20;
 
 const MAX_MEM_OP_CHUNK: usize = MAX_MEM_OP_LEN as usize;
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
+
+// Win32 error codes mapped cleanly in both Windows native and host/Miri unit tests.
+const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+const WIN32_ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const WIN32_ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+
+/// Process-global per-boot 48-bit hypercall authentication key initialized once at startup
+/// from the volatile UEFI runtime variable (`PalePaleHcKey`) via [`init_boot_key_from_uefi`]
+/// (or injected in tests via [`init_key`] / [`with_test_key`]).
+///
+/// `0` means uninitialized (fail-closed: [`send`] dispatches nothing and returns `0`).
+static RUNTIME_KEY: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+std::thread_local! {
+    /// Per-thread test override for [`active_key`]:
+    /// - `None`: fall through to [`RUNTIME_KEY`].
+    /// - `Some(Some(k))`: force key `k` (if valid).
+    /// - `Some(None)`: force uninitialized (`None`) regardless of [`RUNTIME_KEY`].
+    static TEST_KEY_OVERRIDE: core::cell::Cell<Option<Option<u64>>> = const { core::cell::Cell::new(None) };
+}
+
+/// Errors returned while loading or initializing the per-boot hypercall key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootKeyError {
+    /// Failed to enable `SeSystemEnvironmentPrivilege` (`LUID 22`).
+    PrivilegeDenied { status: i32 },
+    /// The volatile UEFI runtime variable `PalePaleHcKey` was not found (e.g., `uefi-boot`
+    /// did not run this boot, `efi::boot_key::init` failed, or firmware dropped volatile RT
+    /// variables across `ExitBootServices`).
+    VariableNotFound { win32_error: u32 },
+    /// Firmware or OS rejected reading `PalePaleHcKey` due to missing elevation/privilege.
+    AccessDenied { win32_error: u32 },
+    /// `GetFirmwareEnvironmentVariableExW` failed with another Win32 error code.
+    ReadFailed { win32_error: u32 },
+    /// Variable payload length did not match the expected 8-byte `u64`.
+    InvalidLength { actual: usize },
+    /// Variable or supplied key value was `0` (uninitialized) or exceeded 48 bits.
+    InvalidKeyValue(u64),
+    /// [`init_key`] was called with a different key after a runtime key was already installed.
+    AlreadyInitialized,
+}
+
+impl fmt::Display for BootKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::PrivilegeDenied { status } => write!(
+                f,
+                "failed to enable SeSystemEnvironmentPrivilege (NTSTATUS=0x{:08x}); run elevated as Administrator",
+                status as u32
+            ),
+            Self::VariableNotFound { win32_error } => write!(
+                f,
+                "UEFI runtime variable '{}' ({}) not found (Win32 error {}); verify uefi-boot ran this boot and firmware preserved volatile RT variables",
+                BOOT_KEY_VAR_NAME, BOOT_KEY_VENDOR_GUID_STR, win32_error
+            ),
+            Self::AccessDenied { win32_error } => write!(
+                f,
+                "access denied reading UEFI runtime variable '{}' (Win32 error {}); run elevated as Administrator",
+                BOOT_KEY_VAR_NAME, win32_error
+            ),
+            Self::ReadFailed { win32_error } => write!(
+                f,
+                "failed to read UEFI runtime variable '{}' ({}) (Win32 error {})",
+                BOOT_KEY_VAR_NAME, BOOT_KEY_VENDOR_GUID_STR, win32_error
+            ),
+            Self::InvalidLength { actual } => write!(
+                f,
+                "UEFI runtime variable '{}' had unexpected length {} bytes (expected {})",
+                BOOT_KEY_VAR_NAME, actual, BOOT_KEY_VAR_SIZE
+            ),
+            Self::InvalidKeyValue(val) => write!(
+                f,
+                "invalid per-boot hypercall key value 0x{val:016x} (expected non-zero 48-bit key)"
+            ),
+            Self::AlreadyInitialized => {
+                write!(f, "runtime hypercall key is already initialized to a different value")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BootKeyError {}
+
+/// Initializes the process-global per-boot 48-bit hypercall key once at startup.
+///
+/// Rejects `0` and values with non-zero upper 16 bits. Calling again with the exact same
+/// key is idempotent (`Ok(())`); attempting to change an already-initialized key returns
+/// [`BootKeyError::AlreadyInitialized`].
+pub fn init_key(key: u64) -> Result<(), BootKeyError> {
+    if !is_valid_key_value(key) {
+        return Err(BootKeyError::InvalidKeyValue(key));
+    }
+    match RUNTIME_KEY.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(()),
+        Err(existing) if existing == key => Ok(()),
+        Err(_) => Err(BootKeyError::AlreadyInitialized),
+    }
+}
+
+/// Returns the active 48-bit per-boot hypercall key, or `None` if uninitialized.
+#[must_use]
+#[inline]
+pub fn active_key() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(override_opt) = TEST_KEY_OVERRIDE.with(core::cell::Cell::get) {
+        return override_opt.filter(|&k| is_valid_key_value(k));
+    }
+
+    let k = RUNTIME_KEY.load(Ordering::Acquire);
+    if is_valid_key_value(k) { Some(k) } else { None }
+}
+
+/// Runs `body` with a thread-local test key override (`Some(key)` or `None` for uninitialized),
+/// restoring the previous override on normal return or panic unwind.
+#[cfg(test)]
+pub(crate) fn with_test_key<R>(key: Option<u64>, body: impl FnOnce() -> R) -> R {
+    struct KeyOverrideGuard(Option<Option<u64>>);
+    impl Drop for KeyOverrideGuard {
+        fn drop(&mut self) {
+            TEST_KEY_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = TEST_KEY_OVERRIDE.with(|slot| slot.replace(Some(key)));
+    let _guard = KeyOverrideGuard(prev);
+    body()
+}
+
+/// Injectable core for read-only UEFI boot-key retrieval.
+///
+/// Per UEFI Spec §8.2 (`SetVariable`), volatile (`BS | RT`, non-`NV`) runtime variables are
+/// read-only after `ExitBootServices` and cannot be modified or deleted at OS runtime. They
+/// remain restricted to elevated Administrator processes holding `SeSystemEnvironmentPrivilege`
+/// and vanish automatically on reboot.
+///
+/// Sequence:
+/// 1. Acquires `SeSystemEnvironmentPrivilege` via `acquire_priv` (held across the read).
+/// 2. Reads [`BOOT_KEY_VAR_NAME`] under [`BOOT_KEY_VENDOR_GUID_STR`] via `read_var`.
+/// 3. Validates exact 8-byte payload length and non-zero 48-bit key format.
+/// 4. Returns `Ok(key)` without attempting any runtime UEFI variable write/delete.
+pub fn load_boot_key_with<G, FPriv, FRead>(
+    acquire_priv: FPriv,
+    read_var: FRead,
+) -> Result<u64, BootKeyError>
+where
+    FPriv: FnOnce() -> Result<G, i32>,
+    FRead: FnOnce(&str, &str) -> Result<Vec<u8>, u32>,
+{
+    let _priv_guard = acquire_priv().map_err(|status| BootKeyError::PrivilegeDenied { status })?;
+
+    let bytes = read_var(BOOT_KEY_VAR_NAME, BOOT_KEY_VENDOR_GUID_STR).map_err(|code| match code {
+        WIN32_ERROR_FILE_NOT_FOUND | WIN32_ERROR_ENVVAR_NOT_FOUND => {
+            BootKeyError::VariableNotFound { win32_error: code }
+        }
+        WIN32_ERROR_ACCESS_DENIED | WIN32_ERROR_PRIVILEGE_NOT_HELD => {
+            BootKeyError::AccessDenied { win32_error: code }
+        }
+        _ => BootKeyError::ReadFailed { win32_error: code },
+    })?;
+
+    if bytes.len() != BOOT_KEY_VAR_SIZE {
+        return Err(BootKeyError::InvalidLength {
+            actual: bytes.len(),
+        });
+    }
+
+    let raw_arr: [u8; BOOT_KEY_VAR_SIZE] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| BootKeyError::InvalidLength {
+            actual: bytes.len(),
+        })?;
+    let key = u64::from_le_bytes(raw_arr);
+    if !is_valid_key_value(key) {
+        return Err(BootKeyError::InvalidKeyValue(key));
+    }
+
+    Ok(key)
+}
+
+#[cfg(all(windows, not(miri)))]
+fn encode_wide_nul(s: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    wide.push(0);
+    wide
+}
+
+/// Reads the per-boot 48-bit hypercall key from the volatile (`BS | RT`, non-`NV`) UEFI runtime
+/// variable `PalePaleHcKey` using `GetFirmwareEnvironmentVariableExW` (requiring Administrator
+/// elevation and `SeSystemEnvironmentPrivilege`).
+///
+/// Per UEFI Spec §8.2, volatile `BS | RT` variables are read-only after `ExitBootServices`, so
+/// this function intentionally never calls `SetFirmwareEnvironmentVariableExW` at OS runtime.
+/// Never falls back to any static key on failure.
+#[cfg(all(windows, not(miri)))]
+pub fn load_boot_key_from_uefi() -> Result<u64, BootKeyError> {
+    let guid_wide = encode_wide_nul(BOOT_KEY_VENDOR_GUID_STR);
+    load_boot_key_with(PrivilegeGuard::try_system_environment, |_name, _guid| {
+        // Read into a 16-byte buffer so any unexpectedly oversized variable is detected
+        // as `InvalidLength` rather than `ERROR_INSUFFICIENT_BUFFER`.
+        let mut buf = [0u8; 16];
+        let mut attrs: u32 = 0;
+        // SAFETY: `BOOT_KEY_VAR_NAME_UTF16` and `guid_wide` are NUL-terminated UTF-16LE
+        // strings; `buf` is writable for `buf.len()` bytes and `attrs` is a live `u32`.
+        let read = unsafe {
+            GetFirmwareEnvironmentVariableExW(
+                BOOT_KEY_VAR_NAME_UTF16.as_ptr(),
+                guid_wide.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &raw mut attrs,
+            )
+        };
+        if read == 0 {
+            // SAFETY: Reads the calling thread's Win32 last-error code.
+            return Err(unsafe { GetLastError() });
+        }
+        let n = usize::try_from(read).unwrap_or(0).min(buf.len());
+        Ok(buf[..n].to_vec())
+    })
+}
+
+#[cfg(not(all(windows, not(miri))))]
+pub fn load_boot_key_from_uefi() -> Result<u64, BootKeyError> {
+    Err(BootKeyError::ReadFailed { win32_error: 1 })
+}
+
+/// Loads the per-boot hypercall key from the volatile (`BS | RT`) UEFI runtime variable and
+/// initializes the process-global runtime key for all subsequent hypercalls.
+pub fn init_boot_key_from_uefi() -> Result<u64, BootKeyError> {
+    let key = load_boot_key_from_uefi()?;
+    init_key(key)?;
+    Ok(key)
+}
 
 // Compile-time ABI pins for the `HcParams` layout consumed by `send_hypercall`
 // (`[rcx + 0..=40]`) and the 64-bit return / `LogEntry` / `MemOp*` alignment invariants.
@@ -39,6 +289,16 @@ const _: () = assert!(size_of::<LogEntry>() == 184);
 const _: () = assert!(align_of::<LogEntry>() == 8);
 const _: () = assert!(HcType::MemRead as u64 == 11);
 const _: () = assert!(HcType::MemWrite as u64 == 12);
+const _: () = assert!(HcType::HookSwap as u64 == 13);
+const _: () = assert!(HcType::HookSwapPair as u64 == 14);
+const _: () = assert!(HcType::BindSession as u64 == 15);
+const _: () = assert!(HcType::UnbindSession as u64 == 16);
+const _: () = assert!(HcType::KernelCr3 as u64 == 17);
+const _: () = assert!(KERNEL_CR3_FLAG_REFRESH == 1);
+const _: () = assert!(KERNEL_CR3_FLAG_MASK == KERNEL_CR3_FLAG_REFRESH);
+const _: () = assert!(KERNEL_CR3_ACQUIRE_ATTEMPTS == 20);
+const _: () = assert!(BIND_SESSION_ACK == 0x4856_4249_4E44_0001);
+const _: () = assert!(UNBIND_SESSION_ACK == 0x4856_554E_4244_0001);
 const _: () = assert!(MAX_MEM_OP_LEN == 64 * 1024);
 const _: () = assert!(MAX_MEM_OP_CHUNK == 64 * 1024);
 const _: () = assert!(PAGE_SIZE_USIZE == 4096);
@@ -47,14 +307,38 @@ const _: () = assert!(size_of::<MemOpRequest>() == 40);
 const _: () = assert!(align_of::<MemOpRequest>() == 8);
 const _: () = assert!(size_of::<MemOpResponse>() == 8);
 const _: () = assert!(align_of::<MemOpResponse>() == 8);
+const _: () = assert!(HOOK_SHADOW_PAGE_SIZE == PAGE_SIZE);
+const _: () = assert!(HOOK_SHADOW_FLAG_MASK == 0);
+const _: () = assert!(size_of::<HookShadowRequest>() == 40);
+const _: () = assert!(align_of::<HookShadowRequest>() == 8);
+const _: () = assert!(offset_of!(HookShadowRequest, target_gpa) == 0);
+const _: () = assert!(offset_of!(HookShadowRequest, staging_va) == 8);
+const _: () = assert!(offset_of!(HookShadowRequest, staging_len) == 16);
+const _: () = assert!(offset_of!(HookShadowRequest, flags) == 24);
+const _: () = assert!(offset_of!(HookShadowRequest, reserved) == 32);
+const _: () = assert!(size_of::<HookSwapPairRequest>() == 40);
+const _: () = assert!(align_of::<HookSwapPairRequest>() == 8);
+const _: () = assert!(offset_of!(HookSwapPairRequest, target0_gpa) == 0);
+const _: () = assert!(offset_of!(HookSwapPairRequest, staging0_va) == 8);
+const _: () = assert!(offset_of!(HookSwapPairRequest, target1_gpa) == 16);
+const _: () = assert!(offset_of!(HookSwapPairRequest, staging1_va) == 24);
+const _: () = assert!(offset_of!(HookSwapPairRequest, staging_len) == 32);
 
-/// Builds the 48-byte `HcParams` payload matching `hypercall.cpp::send`.
+/// Builds the 48-byte `HcParams` payload for an explicit 48-bit `key`.
 #[inline]
-const fn build_params(hc_type: HcType, args: [u64; 5]) -> HcParams {
+const fn build_params_with_key(hc_type: HcType, key: u64, args: [u64; 5]) -> HcParams {
     HcParams {
-        info: HcInfo::new(hc_type, ALLOWED_KEY),
+        info: HcInfo::new(hc_type, key),
         args,
     }
+}
+
+/// Builds the 48-byte `HcParams` payload using the initialized per-boot runtime key,
+/// returning `None` fail-closed if no runtime key has been initialized.
+#[inline]
+fn build_params(hc_type: HcType, args: [u64; 5]) -> Option<HcParams> {
+    let key = active_key()?;
+    Some(build_params_with_key(hc_type, key, args))
 }
 
 /// Low-level `cpuid` hypercall stub matching `hc_stub.asm::send_hypercall`.
@@ -134,18 +418,56 @@ unsafe fn dispatch_hypercall(params: *const HcParams) -> u64 {
     unsafe { test_transport::dispatch(params) }
 }
 
-/// Builds `HcParams` on the stack and dispatches it via the active transport.
+/// Builds `HcParams` on the stack using the initialized runtime key and dispatches it via the
+/// active transport. Returns `0` fail-closed without issuing `cpuid` if no key is initialized.
 ///
 /// # Safety
 /// Caller must uphold all hardware, hypervisor ABI, memory, residency, lifetime,
 /// and aliasing preconditions required by `hc_type` and `args`.
 #[inline]
 unsafe fn send(hc_type: HcType, args: [u64; 5]) -> u64 {
-    let params = build_params(hc_type, args);
+    let Some(params) = build_params(hc_type, args) else {
+        return 0;
+    };
     // SAFETY: `params` is a live, initialized, 8-byte-aligned stack `HcParams`
     // for the full duration of `dispatch_hypercall`, and the caller upholds all
     // hypercall-specific preconditions.
     unsafe { dispatch_hypercall(&raw const params) }
+}
+
+/// Sends `HcType::BindSession` (`15`) to bind (or re-bind) the calling process's current
+/// normalized guest `CR3` in Ring -1 using the per-boot key.
+///
+/// Returns `true` iff Ring -1 acknowledged with [`BIND_SESSION_ACK`].
+///
+/// # Safety
+/// Either the compatible `hyperv-attachment` handler is active in Ring -1, or no attachment
+/// is loaded (in which case hardware executes ordinary `cpuid` leaf 0 whose zero-extended
+/// 32-bit `rax` never equals `BIND_SESSION_ACK`).
+pub unsafe fn bind_session() -> bool {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { send(HcType::BindSession, [0; 5]) == BIND_SESSION_ACK }
+}
+
+/// Sends `HcType::BindSession` (`15`) with an explicit `expected_cr3` assertion in `args[0]`.
+///
+/// # Safety
+/// Same preconditions as [`bind_session`].
+pub unsafe fn bind_session_with_cr3(expected_cr3: u64) -> bool {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { send(HcType::BindSession, [expected_cr3, 0, 0, 0, 0]) == BIND_SESSION_ACK }
+}
+
+/// Sends `HcType::UnbindSession` (`16`) to atomically clear Ring -1's `BOUND_CR3` back to `0`
+/// when the calling process currently owns the bound session.
+///
+/// Returns `true` iff Ring -1 acknowledged with [`UNBIND_SESSION_ACK`].
+///
+/// # Safety
+/// Same preconditions as [`bind_session`].
+pub unsafe fn unbind_session() -> bool {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { send(HcType::UnbindSession, [0; 5]) == UNBIND_SESSION_ACK }
 }
 
 /// Sends `HcType::Test` (`0`) and returns the raw 64-bit hypervisor response.
@@ -153,14 +475,18 @@ unsafe fn send(hc_type: HcType, args: [u64; 5]) -> u64 {
 /// # Safety
 /// Either the compatible `hyperv-attachment` handler is active in Ring -1 and ready
 /// to service `HcType::Test`, or no attachment is loaded (in which case hardware
-/// executes ordinary `cpuid` leaf 0 while preserving `rbx`). No incompatible
-/// hypervisor may intercept `ALLOWED_KEY` with unexpected register/memory effects.
+/// executes ordinary `cpuid` leaf 0 while preserving `rbx`).
 pub unsafe fn test() -> u64 {
     // SAFETY: Forwarded to caller contract.
     unsafe { send(HcType::Test, [0; 5]) }
 }
 
 /// Sends `HcType::CurrCr3` (`1`) and returns the current guest CR3 snapshot.
+///
+/// Because usermode hypercalls execute at CPL 3, this returns the hardware CPL-3 `CR3`
+/// (`KPROCESS.UserDirectoryTableBase` under Windows KVA Shadow / KPTI, or the unified
+/// `KPROCESS.DirectoryTableBase` when KVA Shadow is inactive). Use [`kernel_cr3`] or
+/// [`acquire_kernel_cr3`] to obtain a kernel-capable `CR3` for upper-half kernel VAs.
 ///
 /// # Safety
 /// Compatible `hyperv-attachment` must be active in Ring -1. The returned CR3 is
@@ -172,78 +498,133 @@ pub unsafe fn curr_cr3() -> u64 {
     unsafe { send(HcType::CurrCr3, [0; 5]) }
 }
 
-/// Sends `HcType::PhysMemOp` (`2`) to copy `size` bytes from `src_phys` to `dest_phys`.
+/// Sends `HcType::KernelCr3` (`17`) with `(probe_va, flags)` to query or arm capture of a
+/// validated normalized kernel `CR3` capable of translating `probe_va` (e.g., `ntoskrnl.exe`
+/// base).
 ///
-/// Returns `true` if the 64-bit hypervisor return value is nonzero.
+/// - On non-KVA-Shadow systems with `refresh == false`, Ring -1 validates that the caller's own
+///   `CR3` translates `probe_va` and returns the normalized caller `CR3` immediately without
+///   arming CPL-0 capture.
+/// - On KVA-Shadow (KPTI) systems, Ring -1 returns a validated cached CPL-0 kernel `CR3` if
+///   available (and `!refresh`), or clears any stale capture, arms on-demand CPL-0 observation
+///   for `probe_va`, and returns `0`.
 ///
 /// # Safety
-/// - Compatible `hyperv-attachment` must be active in Ring -1.
-/// - When `size == 0`, the backend performs zero iterations and accesses no mappings
-///   or memory; `src_phys` and `dest_phys` may be arbitrary.
-/// - For `size > 0`, the backend copies in ascending 4 KiB-bounded chunks
-///   (`chunk = remaining.min(0x1000 - (curr_src & 0xFFF)).min(0x1000 - (curr_dest & 0xFFF))`)
-///   using per-chunk overlap-permitting `core::ptr::copy` (`PORTING.md` §5 #33, not
-///   whole-range `memmove`: earlier chunk writes affect later source chunks; a missing
-///   mapping returns `false` while preserving any already-copied prefix). Neither
-///   cursor may wrap except at the unused post-end address.
-/// - Every accessed chunk must resolve to valid, live, mapped, resident physical
-///   memory suitable for Ring -1 copying (the hypervisor cannot service guest page
-///   faults; keep local `<= 8`-byte transfers within a single 4 KiB page, e.g.
-///   8-byte aligned, per `PORTING.md` §5 #13), and destination writes must not
-///   corrupt hypervisor/attachment code, heap, stack, or allocator state, nor OS,
-///   MMIO, or live page-table state.
-/// - For any source or destination bytes backed by local Rust allocations in this
-///   process: the originating pointer's provenance must be exposed before crossing
-///   this integer/translated boundary; the allocation must remain live and resident
-///   for the full call; source bytes must be initialized and readable with no live
-///   `&mut` borrow or concurrent writes; destination bytes must be writable with no
-///   live conflicting `&`/`&mut` references or concurrent reads/writes. When source
-///   and destination overlap within the same local allocation, both endpoints must
-///   carry compatible exposed raw writable provenance covering both endpoints, with
-///   no access through an incompatible live borrow.
-pub unsafe fn phys_copy(src_phys: u64, dest_phys: u64, size: u64) -> bool {
+/// Compatible `hyperv-attachment` must be active in Ring -1 and bound to the calling session.
+pub unsafe fn kernel_cr3(probe_va: u64, refresh: bool) -> u64 {
+    let flags = if refresh { KERNEL_CR3_FLAG_REFRESH } else { 0 };
     // SAFETY: Forwarded to caller contract.
-    unsafe { send(HcType::PhysMemOp, [src_phys, dest_phys, size, 0, 0]) != 0 }
+    unsafe { send(HcType::KernelCr3, [probe_va, flags, 0, 0, 0]) }
 }
 
-/// Sends `HcType::VirtMemOp` (`3`) to copy `size` bytes from `(src_cr3, src_va)` to
-/// `(dest_cr3, dest_va)`.
+/// Injectable bounded retry loop for acquiring a validated kernel `CR3` translating `probe_va`.
 ///
-/// Returns `true` if the 64-bit hypervisor return value is nonzero.
+/// - Sends `refresh = refresh_first` on attempt `0` and `refresh = false` on subsequent attempts.
+/// - Returns immediately on the first non-zero normalized `CR3` (zero yields/sleeps on the
+///   non-KVA fast path or cached hit).
+/// - Between failed attempts (`attempt + 1 < max_attempts`), executes `yield_cpu` (`SwitchToThread`)
+///   on the first retry (`attempt == 0`) to enter CPL 0 without sleeping, then `sleep_1ms`
+///   (`Sleep(1)`) on subsequent retries to force kernel scheduling / idle VMEXITs.
+/// - Returns `None` if `probe_va == 0`, `max_attempts == 0`, or all attempts return `0`.
+pub fn acquire_kernel_cr3_with<FQuery, FYield, FSleep>(
+    probe_va: u64,
+    refresh_first: bool,
+    max_attempts: usize,
+    mut query: FQuery,
+    mut yield_cpu: FYield,
+    mut sleep_1ms: FSleep,
+) -> Option<u64>
+where
+    FQuery: FnMut(u64, bool) -> u64,
+    FYield: FnMut(),
+    FSleep: FnMut(),
+{
+    if probe_va == 0 || max_attempts == 0 {
+        return None;
+    }
+
+    for attempt in 0..max_attempts {
+        let refresh = refresh_first && attempt == 0;
+        let cr3 = normalize_cr3(query(probe_va, refresh));
+        if cr3 != 0 {
+            return Some(cr3);
+        }
+        if attempt + 1 < max_attempts {
+            if attempt == 0 {
+                yield_cpu();
+            } else {
+                sleep_1ms();
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(all(windows, not(miri)))]
+#[inline]
+fn os_yield_cpu() {
+    // SAFETY: Win32 `SwitchToThread` takes no arguments and enters CPL 0 (`NtYieldExecution`).
+    let _ = unsafe { SwitchToThread() };
+}
+
+#[cfg(not(all(windows, not(miri))))]
+#[inline]
+fn os_yield_cpu() {
+    std::thread::yield_now();
+}
+
+#[cfg(all(windows, not(miri)))]
+#[inline]
+fn os_sleep_1ms() {
+    // SAFETY: Win32 `Sleep(1)` enters CPL 0 (`NtDelayExecution`) for 1 ms.
+    unsafe { Sleep(1) };
+}
+
+#[cfg(not(all(windows, not(miri))))]
+#[inline]
+fn os_sleep_1ms() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
+
+/// Acquires a validated normalized kernel `CR3` translating `probe_va` via `HcType::KernelCr3`
+/// with bounded retry (`SwitchToThread` then `Sleep(1)`, up to [`KERNEL_CR3_ACQUIRE_ATTEMPTS`]).
+///
+/// On non-KVA systems this succeeds on attempt 0 with zero yields or sleeps.
 ///
 /// # Safety
-/// - Compatible `hyperv-attachment` must be active in Ring -1.
-/// - When `size == 0`, the backend accesses no guest page tables or buffers; CR3 and
-///   virtual-address arguments may be arbitrary.
-/// - For `size > 0`, `src_cr3` and `dest_cr3` must be valid, live guest CR3 roots
-///   for the full call. The backend translates and copies in ascending 4 KiB-bounded
-///   chunks (`chunk = remaining.min(0x1000 - (curr_src & 0xFFF)).min(0x1000 - (curr_dest & 0xFFF))`)
-///   using per-chunk overlap-permitting `core::ptr::copy` (`PORTING.md` §5 #33, not
-///   whole-range `memmove`: earlier chunk writes affect later source chunks; a missing
-///   translation returns `false` while preserving any already-copied prefix). Neither
-///   virtual cursor may wrap except at the unused post-end address.
-/// - Every accessed chunk must be mapped and resident in physical memory (any local
-///   buffer touched/initialized beforehand, never `MaybeUninit`, as the hypervisor
-///   cannot service guest page faults, `PORTING.md` §5 #13), and destination writes
-///   must not corrupt hypervisor/attachment code, heap, stack, or allocator state,
-///   nor OS/process, MMIO, or live page-table state.
-/// - For any source or destination bytes backed by local Rust allocations in this
-///   process: the originating pointer's provenance must be exposed before crossing
-///   this integer/translated boundary; the allocation must remain live and resident
-///   for the full call; source bytes must be initialized and readable with no live
-///   `&mut` borrow or concurrent writes; destination bytes must be writable with no
-///   live conflicting `&`/`&mut` references or concurrent reads/writes. When source
-///   and destination overlap within the same local allocation, both endpoints must
-///   carry compatible exposed raw writable provenance covering both endpoints, with
-///   no access through an incompatible live borrow.
-pub unsafe fn virt_copy(src_cr3: u64, src_va: u64, dest_cr3: u64, dest_va: u64, size: u64) -> bool {
-    // SAFETY: Forwarded to caller contract.
-    unsafe {
-        send(
-            HcType::VirtMemOp,
-            [src_cr3, src_va, dest_cr3, dest_va, size],
-        ) != 0
-    }
+/// Same preconditions as [`kernel_cr3`].
+pub unsafe fn acquire_kernel_cr3(probe_va: u64) -> Option<u64> {
+    acquire_kernel_cr3_with(
+        probe_va,
+        false,
+        KERNEL_CR3_ACQUIRE_ATTEMPTS,
+        |va, refresh| {
+            // SAFETY: Forwarded to caller contract.
+            unsafe { kernel_cr3(va, refresh) }
+        },
+        os_yield_cpu,
+        os_sleep_1ms,
+    )
+}
+
+/// Forces a fresh CPL-0 kernel `CR3` capture (`KERNEL_CR3_FLAG_REFRESH` on attempt 0) and polls
+/// with bounded retry (`SwitchToThread` then `Sleep(1)`, up to [`KERNEL_CR3_ACQUIRE_ATTEMPTS`]).
+///
+/// # Safety
+/// Same preconditions as [`kernel_cr3`].
+pub unsafe fn acquire_kernel_cr3_refresh(probe_va: u64) -> Option<u64> {
+    acquire_kernel_cr3_with(
+        probe_va,
+        true,
+        KERNEL_CR3_ACQUIRE_ATTEMPTS,
+        |va, refresh| {
+            // SAFETY: Forwarded to caller contract.
+            unsafe { kernel_cr3(va, refresh) }
+        },
+        os_yield_cpu,
+        os_sleep_1ms,
+    )
 }
 
 /// Sends `HcType::TranslateVa` (`4`) to translate `va` under `cr3` to a guest physical
@@ -259,34 +640,109 @@ pub unsafe fn translate_va(cr3: u64, va: u64) -> u64 {
     unsafe { send(HcType::TranslateVa, [cr3, va, 0, 0, 0]) }
 }
 
-/// Sends `HcType::HookAdd` (`5`) to install a SLAT shadow hook redirecting execution
-/// of `target_gpa` to `shadow_gpa`.
+/// Sends `HcType::HookAdd` (`5`) to install a SLAT shadow hook on `target_gpa` backed by a
+/// freshly allocated 4 KiB Ring -1 hidden-heap page populated from the caller's transient
+/// staging buffer `(staging_va, staging_len)`.
+///
+/// Ring -1 validates `[staging_va, staging_va + staging_len)` (`staging_len == 4096`) under the
+/// caller's current `CR3` and `HYPERV` SLAT with `PhysMemGuard`, copies the 4 KiB staging image
+/// into a Ring -1 hidden-heap shadow page, publishes `HYPERV` (`RW`) and `SHADOW` (`RWX`, hidden
+/// heap HPA), and broadcasts a SLAT shootdown. The caller may free the transient staging buffer
+/// immediately once `hook_add` returns.
 ///
 /// Returns `true` if the 64-bit hypervisor return value is nonzero.
 ///
 /// # Safety
 /// - Compatible `hyperv-attachment` must be active in Ring -1.
-/// - `target_gpa` and `shadow_gpa` must be valid, page-aligned GPAs of resident, locked
-///   pages; `shadow_gpa`'s backing allocation must remain pinned and live until removed
-///   with `hook_remove(target_gpa)` strictly before freeing (`PORTING.md` §5 #2 & #16).
-/// - The shadow page must contain valid code/data compatible with guest execution.
-pub unsafe fn hook_add(target_gpa: u64, shadow_gpa: u64) -> bool {
+/// - `target_gpa` must be a valid guest physical address of a resident code page.
+/// - `staging_va` must refer to a valid, resident, pre-faulted, working-set-locked (`VirtualLock`)
+///   initialized `staging_len`-byte buffer with exposed readable provenance for the duration of
+///   the hypercall (`PORTING.md` §5 #13), containing valid code/data compatible with guest
+///   execution.
+pub unsafe fn hook_add(target_gpa: u64, staging_va: u64, staging_len: u64) -> bool {
+    let req = HookShadowRequest {
+        target_gpa,
+        staging_va,
+        staging_len,
+        flags: 0,
+        reserved: 0,
+    };
     // SAFETY: Forwarded to caller contract.
-    unsafe { send(HcType::HookAdd, [target_gpa, shadow_gpa, 0, 0, 0]) != 0 }
+    unsafe { send(HcType::HookAdd, req.to_args()) != 0 }
 }
 
-/// Sends `HcType::HookRemove` (`6`) to remove an active SLAT shadow hook on `target_gpa`.
+/// Sends `HcType::HookRemove` (`6`) to remove an active SLAT shadow hook on `target_gpa` and
+/// schedule deferred epoch-acknowledged reclamation of its Ring -1-owned shadow page.
 ///
 /// Returns `true` if the 64-bit hypervisor return value is nonzero.
 ///
 /// # Safety
 /// - Compatible `hyperv-attachment` must be active in Ring -1.
-/// - `target_gpa` must be a valid GPA; callers tearing down a shadow page must ensure
-///   `hook_remove` completes before unlocking/freeing the shadow backing and that no
-///   concurrent execution still relies on the hook.
+/// - `target_gpa` must be a valid GPA and callers must ensure no concurrent execution relies on
+///   the hook after removal.
 pub unsafe fn hook_remove(target_gpa: u64) -> bool {
     // SAFETY: Forwarded to caller contract.
     unsafe { send(HcType::HookRemove, [target_gpa, 0, 0, 0, 0]) != 0 }
+}
+
+/// Sends `HcType::HookSwap` (`13`) to allocate a fresh Ring -1 hidden-heap shadow page populated
+/// from the caller's transient staging buffer `(staging_va, staging_len)`, atomically replace
+/// ONLY the published `SHADOW` leaf PFN of an already-hooked `target_gpa`, broadcast a bounded
+/// epoch-acked SLAT shootdown, and defer reclamation of the superseded Ring -1-owned shadow page
+/// until every vCPU acknowledges the shootdown epoch.
+///
+/// The caller may free the transient staging buffer immediately once `hook_swap` returns.
+///
+/// Returns `true` if the 64-bit hypervisor return value is nonzero.
+///
+/// # Safety
+/// - Compatible `hyperv-attachment` must be active in Ring -1.
+/// - `target_gpa` must identify an already-active SLAT shadow hook installed via `hook_add`.
+/// - `staging_va` must refer to a valid, resident, pre-faulted, working-set-locked (`VirtualLock`)
+///   initialized `staging_len`-byte buffer (`4096`) with exposed readable provenance for the
+///   duration of the hypercall (`PORTING.md` §5 #13), containing valid code/data compatible with
+///   guest execution.
+pub unsafe fn hook_swap(target_gpa: u64, staging_va: u64, staging_len: u64) -> bool {
+    let req = HookShadowRequest {
+        target_gpa,
+        staging_va,
+        staging_len,
+        flags: 0,
+        reserved: 0,
+    };
+    // SAFETY: Forwarded to caller contract.
+    unsafe { send(HcType::HookSwap, req.to_args()) != 0 }
+}
+
+/// Sends `HcType::HookSwapPair` (`14`) to stage two fresh Ring -1 hidden-heap shadow pages from
+/// the caller's transient staging buffers (`staging0_va`, `staging1_va`, each `staging_len`
+/// bytes) and atomically replace the published `SHADOW` leaf PFNs of two distinct already-hooked
+/// pages (`target0_gpa`, `target1_gpa`) in a single Ring -1 lock acquisition and single bounded
+/// epoch-acked SLAT shootdown.
+///
+/// Both transient staging buffers may be freed immediately once `hook_swap_pair` returns.
+///
+/// Returns `true` if the 64-bit hypervisor return value is nonzero.
+///
+/// # Safety
+/// Same preconditions as [`hook_swap`] applied to both `(target0_gpa, staging0_va)` and
+/// `(target1_gpa, staging1_va)`, with `target0_gpa` and `target1_gpa` on distinct 4 KiB pages.
+pub unsafe fn hook_swap_pair(
+    target0_gpa: u64,
+    staging0_va: u64,
+    target1_gpa: u64,
+    staging1_va: u64,
+    staging_len: u64,
+) -> bool {
+    let req = HookSwapPairRequest {
+        target0_gpa,
+        staging0_va,
+        target1_gpa,
+        staging1_va,
+        staging_len,
+    };
+    // SAFETY: Forwarded to caller contract.
+    unsafe { send(HcType::HookSwapPair, req.to_args()) != 0 }
 }
 
 /// Sends `HcType::HidePage` (`7`) to hide `target_gpa` in SLAT behind the zero page.
@@ -312,30 +768,24 @@ pub unsafe fn rem_heap_size() -> usize {
     unsafe { send(HcType::RemHeapSize, [0; 5]) as usize }
 }
 
-/// Sends `HcType::AddLog` (`9`) to record a guest register and stack snapshot into
-/// the hypervisor log ring.
-///
-/// Returns `true` if the 64-bit hypervisor return value is nonzero.
-///
-/// # Safety
-/// Compatible `hyperv-attachment` must be active in Ring -1 and ready to snapshot
-/// the current guest registers and top 5 `u64` stack words at `rsp`.
-pub unsafe fn add_log() -> bool {
-    // SAFETY: Forwarded to caller contract.
-    unsafe { send(HcType::AddLog, [0; 5]) != 0 }
-}
+// Note: `HcType::AddLog` (`9`) is intentionally not exported as a usermode hypercall wrapper.
+// Ring -1 enforces `arch::guest_cpl() == 0` on `HcType::AddLog`, so CPL-3 usermode calls are
+// always rejected silently; `HcType::AddLog` is emitted only by CPL-0 kernel monitor stubs via
+// `crate::hook::encode`.
 
 /// Sends `HcType::FlushLogs` (`10`) to copy `n = min(count, ring.len())` queued log
 /// entries into `out` and returns the number of copied entries (or `0`).
 ///
-/// Matches `hypercall.cpp::flush_logs` and backend `logs::flush`:
+/// Matches `hypercall.cpp::flush_logs` and hardened backend `logs::flush`:
 /// - Passes `out`'s address in `args[0]` and exact `count` in `args[1]` without
 ///   client-side clamping or extra validation.
 /// - If `n == 0` (`count == 0` or the ring is empty), the backend returns `0` with
 ///   no effect: no SLAT, guest-table, or guest-memory accesses and no ring clear.
-/// - If the guest copy fails, the backend returns `0` and retains the entire ring
-///   intact, though an earlier page-bounded prefix may already have been written into
-///   `out` (copying is not all-or-nothing / atomic).
+/// - Ring -1 validates the entire destination range (`is_valid_va_range`, `< 512 GiB`
+///   bounded walks, and `PhysMemGuard` rejecting `heap_range`, `boot_img`, and
+///   MMIO/outside-RAM) strictly before writing any bytes: if any page is invalid or
+///   unmapped, the backend returns `0` with zero bytes written (no partial leak) and
+///   retains the entire ring intact.
 /// - If a positive copy (`n > 0`) succeeds, the backend clears the **entire** ring
 ///   even when `count < ring.len()` limited the copied count (unreturned entries are
 ///   discarded rather than paginated) and returns `n`.
@@ -359,6 +809,46 @@ pub unsafe fn flush_logs(out: *mut LogEntry, count: u16) -> usize {
     let out_addr = out.expose_provenance() as u64;
     // SAFETY: Forwarded to caller contract; `usize` is pinned to 8 bytes above.
     unsafe { send(HcType::FlushLogs, [out_addr, u64::from(count), 0, 0, 0]) as usize }
+}
+
+/// Touches every 4 KiB page spanned by `out` via volatile read-modify-write so normal usermode
+/// buffers (including full 800-entry `RING_CAPACITY` = `147,200`-byte allocations) have resident
+/// hardware PTEs before Ring -1 walks guest page tables for [`HcType::FlushLogs`], then invokes
+/// [`flush_logs`].
+///
+/// # Safety
+/// Same hypervisor preconditions as [`flush_logs`] (`out` is a live, uniquely borrowed,
+/// initialized normal usermode slice).
+pub unsafe fn flush_logs_slice(out: &mut [LogEntry]) -> usize {
+    let count = u16::try_from(out.len()).unwrap_or(u16::MAX);
+    let active_len = usize::from(count);
+    let byte_len = active_len.saturating_mul(size_of::<LogEntry>());
+    if byte_len > 0 {
+        let base = out.as_mut_ptr().cast::<u8>();
+        let mut off = 0usize;
+        while off < byte_len {
+            // SAFETY: `off < byte_len` lies within the uniquely borrowed, initialized,
+            // padding-free `out` slice; volatile RMW faults the page in without mutating data.
+            unsafe {
+                let p = base.add(off);
+                let b = core::ptr::read_volatile(p);
+                core::ptr::write_volatile(p, b);
+            }
+            off = off.saturating_add(PAGE_SIZE_USIZE);
+        }
+        // Touch the trailing byte as well for unaligned slices whose tail enters an extra page.
+        let last = byte_len - 1;
+        // SAFETY: `last < byte_len` lies within `out`.
+        unsafe {
+            let p = base.add(last);
+            let b = core::ptr::read_volatile(p);
+            core::ptr::write_volatile(p, b);
+        }
+    }
+    let ptr = out.as_mut_ptr();
+    // SAFETY: `ptr` covers `active_len` contiguous, aligned, initialized, pre-touched `LogEntry`
+    // slots with no live references aliasing `out` across the hypercall.
+    unsafe { flush_logs(ptr, count) }
 }
 
 /// High-level failure classification for [`MemOpError`].
@@ -985,6 +1475,255 @@ pub unsafe fn mem_write_locked(
     Ok(())
 }
 
+/// Shared chunked `HcType::MemRead` (`11`) driver parameterized by `flags` (`0` for virtual
+/// address mode, [`MEM_OP_FLAG_PHYSICAL`] for GPA mode).
+unsafe fn mem_read_flagged(
+    target_cr3: u64,
+    target_addr: u64,
+    flags: u64,
+    out: &mut [u8],
+) -> Result<(), MemOpError> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    if !check_target_span(target_addr, out.len()) {
+        return Err(MemOpError::address_overflow(0));
+    }
+
+    let mut transferred = 0usize;
+    for out_chunk in out.chunks_mut(MAX_MEM_OP_CHUNK) {
+        let chunk_len = out_chunk.len();
+        let chunk_addr = target_addr
+            .checked_add(transferred as u64)
+            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
+
+        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
+        {
+            let Some(dst) = staging.try_as_mut_slice() else {
+                return Err(MemOpError::local_alloc_failed(transferred));
+            };
+            touch_pages_zero(dst);
+        }
+
+        let buf_va = staging.as_mut_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags,
+        };
+
+        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
+        // working-set-locked, zero-initialized `VirtualAllocBuf` covering `chunk_len` bytes
+        // with exposed writable provenance and no live Rust references across the call.
+        let resp = unsafe { mem_read_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                let Some(src) = staging.try_as_slice() else {
+                    return Err(MemOpError::local_alloc_failed(transferred));
+                };
+                out_chunk.copy_from_slice(&src[..chunk_len]);
+                transferred += chunk_len;
+            }
+            Err((partial, err)) => {
+                if partial > 0
+                    && let Some(src) = staging.try_as_slice()
+                {
+                    out_chunk[..partial].copy_from_slice(&src[..partial]);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Shared chunked `HcType::MemWrite` (`12`) driver parameterized by `flags` (`0` for virtual
+/// address mode, [`MEM_OP_FLAG_PHYSICAL`] for GPA mode).
+unsafe fn mem_write_flagged(
+    target_cr3: u64,
+    target_addr: u64,
+    flags: u64,
+    data: &[u8],
+) -> Result<(), MemOpError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if !check_target_span(target_addr, data.len()) {
+        return Err(MemOpError::address_overflow(0));
+    }
+
+    let mut transferred = 0usize;
+    for in_chunk in data.chunks(MAX_MEM_OP_CHUNK) {
+        let chunk_len = in_chunk.len();
+        let chunk_addr = target_addr
+            .checked_add(transferred as u64)
+            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
+
+        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
+        {
+            let Some(dst) = staging.try_as_mut_slice() else {
+                return Err(MemOpError::local_alloc_failed(transferred));
+            };
+            dst[..chunk_len].copy_from_slice(in_chunk);
+            touch_pages_preserve(dst);
+        }
+
+        let buf_va = staging.as_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags,
+        };
+
+        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
+        // working-set-locked `VirtualAllocBuf` initialized with `in_chunk` in `0..chunk_len`,
+        // with exposed readable provenance and no live Rust references across the call.
+        let resp = unsafe { mem_write_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                transferred += chunk_len;
+            }
+            Err((_, err)) => {
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Reads `out.len()` bytes from guest physical address `target_gpa` in chunks of at most
+/// [`MAX_MEM_OP_LEN`] (64 KiB) via guarded `HcType::MemRead` (`11`) with
+/// [`MEM_OP_FLAG_PHYSICAL`] (enforcing Ring -1 `PhysMemGuard` and `< 512 GiB` bounds).
+///
+/// # Safety
+/// Same hypervisor and side-effect preconditions as [`mem_read`], applied to guest physical
+/// memory `[target_gpa, target_gpa + out.len())`.
+pub unsafe fn mem_read_phys(target_gpa: u64, out: &mut [u8]) -> Result<(), MemOpError> {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { mem_read_flagged(0, target_gpa, MEM_OP_FLAG_PHYSICAL, out) }
+}
+
+/// Writes `data` to guest physical address `target_gpa` in chunks of at most
+/// [`MAX_MEM_OP_LEN`] (64 KiB) via guarded `HcType::MemWrite` (`12`) with
+/// [`MEM_OP_FLAG_PHYSICAL`] (enforcing Ring -1 `PhysMemGuard` and `< 512 GiB` bounds).
+///
+/// # Safety
+/// Same hypervisor and memory-safety preconditions as [`mem_write`], applied to guest physical
+/// memory `[target_gpa, target_gpa + data.len())`.
+pub unsafe fn mem_write_phys(target_gpa: u64, data: &[u8]) -> Result<(), MemOpError> {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { mem_write_flagged(0, target_gpa, MEM_OP_FLAG_PHYSICAL, data) }
+}
+
+/// Guarded replacement for legacy `HcType::PhysMemOp` / `phys_copy`: copies `size` bytes from
+/// `src_phys` to `dest_phys` in `<= 64 KiB` locked-staging chunks via `HcType::MemRead` +
+/// `HcType::MemWrite` (`MEM_OP_FLAG_PHYSICAL`), so every byte passes through Ring -1
+/// `PhysMemGuard` and `< 512 GiB` checks.
+///
+/// # Safety
+/// Compatible `hyperv-attachment` must be active in Ring -1 and reading `src_phys` / writing
+/// `dest_phys` for `size` bytes must satisfy all guest physical memory and aliasing invariants.
+pub unsafe fn mem_copy_phys(src_phys: u64, dest_phys: u64, size: u64) -> bool {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { mem_copy_chunked(0, src_phys, 0, dest_phys, size, MEM_OP_FLAG_PHYSICAL) }
+}
+
+/// Guarded replacement for legacy `HcType::VirtMemOp` / `virt_copy`: copies `size` bytes from
+/// `(src_cr3, src_va)` to `(dest_cr3, dest_va)` in `<= 64 KiB` locked-staging chunks via
+/// `HcType::MemRead` + `HcType::MemWrite`, so every byte passes through Ring -1 `PhysMemGuard`
+/// and `< 512 GiB` checks.
+///
+/// # Safety
+/// Compatible `hyperv-attachment` must be active in Ring -1 and reading `(src_cr3, src_va)` /
+/// writing `(dest_cr3, dest_va)` for `size` bytes must satisfy all guest virtual memory and
+/// aliasing invariants.
+pub unsafe fn mem_copy_virt(
+    src_cr3: u64,
+    src_va: u64,
+    dest_cr3: u64,
+    dest_va: u64,
+    size: u64,
+) -> bool {
+    // SAFETY: Forwarded to caller contract.
+    unsafe { mem_copy_chunked(src_cr3, src_va, dest_cr3, dest_va, size, 0) }
+}
+
+/// Shared chunked copy core backed strictly by guarded `HcType::MemRead` + `HcType::MemWrite`.
+unsafe fn mem_copy_chunked(
+    src_cr3: u64,
+    src_addr: u64,
+    dest_cr3: u64,
+    dest_addr: u64,
+    size: u64,
+    flags: u64,
+) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let last_off = size - 1;
+    if src_addr.checked_add(last_off).is_none() || dest_addr.checked_add(last_off).is_none() {
+        return false;
+    }
+
+    let first_chunk = usize::try_from(size.min(MAX_MEM_OP_LEN)).unwrap_or(MAX_MEM_OP_CHUNK);
+    let Ok(mut staging) = prepare_chunk_buffer(first_chunk, 0) else {
+        return false;
+    };
+
+    let mut copied: u64 = 0;
+    while copied < size {
+        let remaining = size - copied;
+        let chunk_len = usize::try_from(remaining.min(MAX_MEM_OP_LEN)).unwrap_or(MAX_MEM_OP_CHUNK);
+        let Some(curr_src) = src_addr.checked_add(copied) else {
+            return false;
+        };
+        let Some(curr_dest) = dest_addr.checked_add(copied) else {
+            return false;
+        };
+
+        let buf_va = staging.as_mut_ptr().expose_provenance() as u64;
+        let read_req = MemOpRequest {
+            target_cr3: src_cr3,
+            target_addr: curr_src,
+            buf_va,
+            len: chunk_len as u64,
+            flags,
+        };
+        // SAFETY: `staging` is page-aligned, pre-touched, and `VirtualLock`ed with exposed
+        // writable provenance for at least `chunk_len` bytes.
+        let read_resp = unsafe { mem_read_raw(read_req) };
+        if evaluate_chunk_response(read_resp, chunk_len, 0).is_err() {
+            return false;
+        }
+
+        let write_req = MemOpRequest {
+            target_cr3: dest_cr3,
+            target_addr: curr_dest,
+            buf_va,
+            len: chunk_len as u64,
+            flags,
+        };
+        // SAFETY: `staging` remains page-aligned, `VirtualLock`ed, and initialized with the
+        // `chunk_len` bytes written by `mem_read_raw`.
+        let write_resp = unsafe { mem_write_raw(write_req) };
+        if evaluate_chunk_response(write_resp, chunk_len, 0).is_err() {
+            return false;
+        }
+
+        copied += chunk_len as u64;
+    }
+
+    true
+}
+
 #[cfg(test)]
 pub(crate) mod test_transport {
     use core::cell::Cell;
@@ -1063,8 +1802,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use shared::hypercall::{
-        HcInfo, HcMemStatus, HcParams, HcType, MAX_MEM_OP_LEN, MEM_OP_FLAG_PHYSICAL,
-        MEM_OP_RESP_ACK_BIT, MEM_OP_RESP_BYTES_SHIFT, MemOpRequest, MemOpResponse,
+        BIND_SESSION_ACK, BOOT_KEY_VAR_NAME, BOOT_KEY_VENDOR_GUID_STR, HOOK_SHADOW_PAGE_SIZE,
+        HcInfo, HcMemStatus, HcParams, HcType, KERNEL_CR3_FLAG_REFRESH, MAX_MEM_OP_LEN,
+        MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_ACK_BIT, MEM_OP_RESP_BYTES_SHIFT, MemOpRequest,
+        MemOpResponse, UNBIND_SESSION_ACK,
     };
     use shared::log::LogEntry;
     use windows_sys::core::BOOL;
@@ -1074,18 +1815,34 @@ mod tests {
         with_default_alloc_transport, with_synthetic_backend,
     };
 
-    use super::test_transport::with_mock_transport;
     use super::{
-        MAX_MEM_OP_CHUNK, MemOpError, MemOpErrorKind, PAGE_SIZE_USIZE, add_log, build_params,
-        curr_cr3, flush_logs, hide_page, hook_add, hook_remove, mem_read, mem_read_locked,
-        mem_read_raw, mem_write, mem_write_locked, mem_write_raw, phys_copy, rem_heap_size,
-        test as hc_test, translate_va, virt_copy,
+        BootKeyError, KERNEL_CR3_ACQUIRE_ATTEMPTS, MAX_MEM_OP_CHUNK, MemOpError, MemOpErrorKind,
+        PAGE_SIZE_USIZE, WIN32_ERROR_ACCESS_DENIED, WIN32_ERROR_ENVVAR_NOT_FOUND,
+        WIN32_ERROR_FILE_NOT_FOUND, WIN32_ERROR_PRIVILEGE_NOT_HELD, acquire_kernel_cr3_with,
+        active_key, bind_session, bind_session_with_cr3, build_params, build_params_with_key,
+        curr_cr3, flush_logs, flush_logs_slice, hide_page, hook_add, hook_remove, hook_swap,
+        hook_swap_pair, kernel_cr3, load_boot_key_with, mem_copy_phys, mem_copy_virt, mem_read,
+        mem_read_locked, mem_read_phys, mem_read_raw, mem_write, mem_write_locked, mem_write_phys,
+        mem_write_raw, rem_heap_size, test as hc_test, translate_va, unbind_session, with_test_key,
     };
 
-    // Independent literal key-shifted base: `0x08A3_B55C_7927 << 16`.
-    const LITERAL_INFO_BASE: u64 = 0x08A3_B55C_7927_0000;
+    // Per-test injected 48-bit key (distinct from retired static constant).
+    const TEST_BOOT_KEY: u64 = 0x0000_B4E1_92D3_47A5;
+    // Independent literal key-shifted base: `TEST_BOOT_KEY << 16`.
+    const LITERAL_INFO_BASE: u64 = 0xB4E1_92D3_47A5_0000;
     const EXPECTED_NO_MOCK_PANIC: &str =
         "hypercall invoked in test without an active mock transport";
+
+    /// Installs both the thread-local test key (`TEST_BOOT_KEY`) and the mock transport so
+    /// unit tests exercise runtime key plumbing without accessing host UEFI firmware.
+    fn with_mock_transport<F, R>(handler: F, body: impl FnOnce() -> R) -> R
+    where
+        F: Fn(*const HcParams) -> u64,
+    {
+        with_test_key(Some(TEST_BOOT_KEY), || {
+            super::test_transport::with_mock_transport(handler, body)
+        })
+    }
 
     fn panic_payload_str(payload: &(dyn Any + Send)) -> Option<&str> {
         if let Some(s) = payload.downcast_ref::<&'static str>() {
@@ -1258,7 +2015,7 @@ mod tests {
         assert_eq!(align_of::<LogEntry>(), 8);
 
         let p = HcParams {
-            info: HcInfo::from_raw(0x08A3_B55C_7927_0003),
+            info: HcInfo::from_raw(0xB4E1_92D3_47A5_0003),
             args: [
                 0x8100_0000_0000_0011,
                 0x8200_0000_0000_0022,
@@ -1284,7 +2041,7 @@ mod tests {
         let raw_bytes: [u8; 48] = unsafe { core::ptr::read(base.cast::<[u8; 48]>()) };
         assert_eq!(
             u64::from_le_bytes(raw_bytes[0..8].try_into().unwrap()),
-            0x08A3_B55C_7927_0003
+            0xB4E1_92D3_47A5_0003
         );
         assert_eq!(
             u64::from_le_bytes(raw_bytes[8..16].try_into().unwrap()),
@@ -1320,35 +2077,51 @@ mod tests {
 
     #[test]
     fn build_params_packs_independent_literal_info_and_all_five_slots() {
-        let cases: [(HcType, u64); 11] = [
-            (HcType::Test, 0x08A3_B55C_7927_0000),
-            (HcType::CurrCr3, 0x08A3_B55C_7927_0001),
-            (HcType::PhysMemOp, 0x08A3_B55C_7927_0002),
-            (HcType::VirtMemOp, 0x08A3_B55C_7927_0003),
-            (HcType::TranslateVa, 0x08A3_B55C_7927_0004),
-            (HcType::HookAdd, 0x08A3_B55C_7927_0005),
-            (HcType::HookRemove, 0x08A3_B55C_7927_0006),
-            (HcType::HidePage, 0x08A3_B55C_7927_0007),
-            (HcType::RemHeapSize, 0x08A3_B55C_7927_0008),
-            (HcType::AddLog, 0x08A3_B55C_7927_0009),
-            (HcType::FlushLogs, 0x08A3_B55C_7927_000A),
+        let cases: [(HcType, u64); 17] = [
+            (HcType::Test, 0xB4E1_92D3_47A5_0000),
+            (HcType::CurrCr3, 0xB4E1_92D3_47A5_0001),
+            (HcType::PhysMemOp, 0xB4E1_92D3_47A5_0002),
+            (HcType::VirtMemOp, 0xB4E1_92D3_47A5_0003),
+            (HcType::TranslateVa, 0xB4E1_92D3_47A5_0004),
+            (HcType::HookAdd, 0xB4E1_92D3_47A5_0005),
+            (HcType::HookRemove, 0xB4E1_92D3_47A5_0006),
+            (HcType::HidePage, 0xB4E1_92D3_47A5_0007),
+            (HcType::RemHeapSize, 0xB4E1_92D3_47A5_0008),
+            (HcType::AddLog, 0xB4E1_92D3_47A5_0009),
+            (HcType::FlushLogs, 0xB4E1_92D3_47A5_000A),
+            (HcType::MemRead, 0xB4E1_92D3_47A5_000B),
+            (HcType::MemWrite, 0xB4E1_92D3_47A5_000C),
+            (HcType::HookSwap, 0xB4E1_92D3_47A5_000D),
+            (HcType::HookSwapPair, 0xB4E1_92D3_47A5_000E),
+            (HcType::BindSession, 0xB4E1_92D3_47A5_000F),
+            (HcType::UnbindSession, 0xB4E1_92D3_47A5_0010),
         ];
 
-        for (idx, (hc_type, expected_raw)) in cases.into_iter().enumerate() {
-            assert_eq!(expected_raw, LITERAL_INFO_BASE | (idx as u64));
-            let args = [
-                0x8000_0000_0000_0001_u64 ^ ((idx as u64) << 40),
-                0x9000_0000_0000_0002_u64 ^ ((idx as u64) << 32),
-                0xA000_0000_0000_0003_u64 ^ ((idx as u64) << 24),
-                0xB000_0000_0000_0004_u64 ^ ((idx as u64) << 16),
-                0xC000_0000_0000_0005_u64 ^ ((idx as u64) << 8),
-            ];
-            let built = build_params(hc_type, args);
-            assert_eq!(built.info.raw(), expected_raw);
-            assert_eq!(built.info.hc_type(), Some(hc_type));
-            assert_eq!(built.info.key(), 0x08A3_B55C_7927);
-            assert_eq!(built.args, args);
-        }
+        with_test_key(Some(TEST_BOOT_KEY), || {
+            for (idx, (hc_type, expected_raw)) in cases.into_iter().enumerate() {
+                assert_eq!(expected_raw, LITERAL_INFO_BASE | (idx as u64));
+                let args = [
+                    0x8000_0000_0000_0001_u64 ^ ((idx as u64) << 40),
+                    0x9000_0000_0000_0002_u64 ^ ((idx as u64) << 32),
+                    0xA000_0000_0000_0003_u64 ^ ((idx as u64) << 24),
+                    0xB000_0000_0000_0004_u64 ^ ((idx as u64) << 16),
+                    0xC000_0000_0000_0005_u64 ^ ((idx as u64) << 8),
+                ];
+                let built = build_params(hc_type, args).expect("active test key must build params");
+                assert_eq!(built, build_params_with_key(hc_type, TEST_BOOT_KEY, args));
+                assert_eq!(built.info.raw(), expected_raw);
+                assert_eq!(built.info.hc_type(), Some(hc_type));
+                assert_eq!(built.info.key(), TEST_BOOT_KEY);
+                assert_eq!(built.args, args);
+            }
+        });
+
+        // Without an active key, `build_params` fails closed (`None`).
+        with_test_key(None, || {
+            assert!(build_params(HcType::Test, [0; 5]).is_none());
+            assert!(build_params(HcType::BindSession, [0; 5]).is_none());
+            assert!(build_params(HcType::UnbindSession, [0; 5]).is_none());
+        });
     }
 
     #[test]
@@ -1361,7 +2134,7 @@ mod tests {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { hc_test() }
             });
-            assert_eq!(p_test.info.raw(), 0x08A3_B55C_7927_0000);
+            assert_eq!(p_test.info.raw(), 0xB4E1_92D3_47A5_0000);
             assert_eq!(p_test.args, [0, 0, 0, 0, 0]);
             assert_eq!(r_test, expected);
 
@@ -1369,7 +2142,7 @@ mod tests {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { curr_cr3() }
             });
-            assert_eq!(p_cr3.info.raw(), 0x08A3_B55C_7927_0001);
+            assert_eq!(p_cr3.info.raw(), 0xB4E1_92D3_47A5_0001);
             assert_eq!(p_cr3.args, [0, 0, 0, 0, 0]);
             assert_eq!(r_cr3, expected);
 
@@ -1377,66 +2150,70 @@ mod tests {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { rem_heap_size() }
             });
-            assert_eq!(p_heap.info.raw(), 0x08A3_B55C_7927_0008);
+            assert_eq!(p_heap.info.raw(), 0xB4E1_92D3_47A5_0008);
             assert_eq!(p_heap.args, [0, 0, 0, 0, 0]);
             assert_eq!(r_heap, expected as usize);
-
-            let (p_log, r_log) = capture_single(expected, || {
-                // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { add_log() }
-            });
-            assert_eq!(p_log.info.raw(), 0x08A3_B55C_7927_0009);
-            assert_eq!(p_log.args, [0, 0, 0, 0, 0]);
-            assert_eq!(r_log, expected != 0);
         }
     }
 
     #[test]
-    fn phys_copy_and_virt_copy_map_exact_distinct_highbit_slots_and_asymmetric_zeros() {
-        let phys_cases: [(u64, u64, u64); 4] = [
-            (
-                0x8000_0000_1111_1000,
-                0x9000_0000_2222_2000,
-                0xA000_0000_0000_0040,
-            ),
-            (0, 0xFEDC_BA98_7654_3210, 0x8000_0000_0000_0008),
-            (0x8000_1234_5678_9ABC, 0, 0x0000_0001_0000_0001),
-            (0xFFFF_0000_0000_0001, 0x8000_0000_0000_0002, 0),
-        ];
+    fn bind_session_wrappers_require_exact_ack_and_pack_expected_cr3() {
+        let (p_bind, ok_bind) = capture_single(BIND_SESSION_ACK, || {
+            // SAFETY: Pure mock transport active; no real `cpuid` issued.
+            unsafe { bind_session() }
+        });
+        assert_eq!(p_bind.info.raw(), LITERAL_INFO_BASE | 15);
+        assert_eq!(p_bind.args, [0, 0, 0, 0, 0]);
+        assert!(ok_bind);
 
-        for (src, dst, size) in phys_cases {
-            let (params, ok) = capture_single(1, || {
+        let cr3 = 0x0000_0001_2345_6018u64;
+        let (p_cr3, ok_cr3) = capture_single(BIND_SESSION_ACK, || {
+            // SAFETY: Pure mock transport active; no real `cpuid` issued.
+            unsafe { bind_session_with_cr3(cr3) }
+        });
+        assert_eq!(p_cr3.info.raw(), LITERAL_INFO_BASE | 15);
+        assert_eq!(p_cr3.args, [cr3, 0, 0, 0, 0]);
+        assert!(ok_cr3);
+
+        // Raw CPUID leaf 0 values or mismatched non-zero values must NOT pass as ACK.
+        for bad_ret in [
+            0u64,
+            1,
+            0x16,
+            0x20,
+            BIND_SESSION_ACK ^ 1,
+            UNBIND_SESSION_ACK,
+            u64::MAX,
+        ] {
+            let (_, ok) = capture_single(bad_ret, || {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { phys_copy(src, dst, size) }
+                unsafe { bind_session() }
             });
-            assert_eq!(params.info.raw(), 0x08A3_B55C_7927_0002);
-            assert_eq!(params.args, [src, dst, size, 0, 0]);
-            assert!(ok);
+            assert!(!ok, "non-ACK return {bad_ret:#x} must fail bind_session");
         }
 
-        let virt_cases: [(u64, u64, u64, u64, u64); 6] = [
-            (
-                0x8000_0000_0010_0000,
-                0xFFFF_F801_1111_1111,
-                0x9000_0000_0020_0000,
-                0xFFFF_F802_2222_2222,
-                0xA000_0000_0000_0100,
-            ),
-            (0, 0x8001, 0x8002, 0x8003, 0x8004),
-            (0x8001, 0, 0x8002, 0x8003, 0x8004),
-            (0x8001, 0x8002, 0, 0x8003, 0x8004),
-            (0x8001, 0x8002, 0x8003, 0, 0x8004),
-            (0x8001, 0x8002, 0x8003, 0x8004, 0),
-        ];
+        let (p_unbind, ok_unbind) = capture_single(UNBIND_SESSION_ACK, || {
+            // SAFETY: Pure mock transport active; no real `cpuid` issued.
+            unsafe { unbind_session() }
+        });
+        assert_eq!(p_unbind.info.raw(), LITERAL_INFO_BASE | 16);
+        assert_eq!(p_unbind.args, [0, 0, 0, 0, 0]);
+        assert!(ok_unbind);
 
-        for (src_cr3, src_va, dest_cr3, dest_va, size) in virt_cases {
-            let (params, ok) = capture_single(1, || {
+        for bad_ret in [
+            0u64,
+            1,
+            0x16,
+            0x20,
+            BIND_SESSION_ACK,
+            UNBIND_SESSION_ACK ^ 1,
+            u64::MAX,
+        ] {
+            let (_, ok) = capture_single(bad_ret, || {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { virt_copy(src_cr3, src_va, dest_cr3, dest_va, size) }
+                unsafe { unbind_session() }
             });
-            assert_eq!(params.info.raw(), 0x08A3_B55C_7927_0003);
-            assert_eq!(params.args, [src_cr3, src_va, dest_cr3, dest_va, size]);
-            assert!(ok);
+            assert!(!ok, "non-ACK return {bad_ret:#x} must fail unbind_session");
         }
     }
 
@@ -1458,24 +2235,24 @@ mod tests {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { translate_va(cr3, va) }
             });
-            assert_eq!(params.info.raw(), 0x08A3_B55C_7927_0004);
+            assert_eq!(params.info.raw(), 0xB4E1_92D3_47A5_0004);
             assert_eq!(params.args, [cr3, va, 0, 0, 0]);
             assert_eq!(gpa, ret);
         }
 
-        let hook_add_cases: [(u64, u64); 3] = [
-            (0x8000_0000_0040_0000, 0xC000_0000_0050_0000),
-            (0, 0x8000_0000_0060_0000),
-            (0x8000_0000_0070_0000, 0),
+        let hook_add_cases: [(u64, u64, u64); 3] = [
+            (0x0000_0000_0040_0000, 0x0000_7FF6_0050_0000, HOOK_SHADOW_PAGE_SIZE),
+            (0, 0x0000_7FF6_0060_0000, HOOK_SHADOW_PAGE_SIZE),
+            (0x0000_0000_0070_0000, 0, 0),
         ];
 
-        for (target_gpa, shadow_gpa) in hook_add_cases {
+        for (target_gpa, staging_va, staging_len) in hook_add_cases {
             let (params, ok) = capture_single(1, || {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { hook_add(target_gpa, shadow_gpa) }
+                unsafe { hook_add(target_gpa, staging_va, staging_len) }
             });
-            assert_eq!(params.info.raw(), 0x08A3_B55C_7927_0005);
-            assert_eq!(params.args, [target_gpa, shadow_gpa, 0, 0, 0]);
+            assert_eq!(params.info.raw(), 0xB4E1_92D3_47A5_0005);
+            assert_eq!(params.args, [target_gpa, staging_va, staging_len, 0, 0]);
             assert!(ok);
         }
 
@@ -1484,7 +2261,7 @@ mod tests {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { hook_remove(target_gpa) }
             });
-            assert_eq!(p_rem.info.raw(), 0x08A3_B55C_7927_0006);
+            assert_eq!(p_rem.info.raw(), 0xB4E1_92D3_47A5_0006);
             assert_eq!(p_rem.args, [target_gpa, 0, 0, 0, 0]);
             assert!(ok_rem);
 
@@ -1492,10 +2269,45 @@ mod tests {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { hide_page(target_gpa) }
             });
-            assert_eq!(p_hide.info.raw(), 0x08A3_B55C_7927_0007);
+            assert_eq!(p_hide.info.raw(), 0xB4E1_92D3_47A5_0007);
             assert_eq!(p_hide.args, [target_gpa, 0, 0, 0, 0]);
             assert!(ok_hide);
         }
+
+        for (target_gpa, staging_va, staging_len) in hook_add_cases {
+            let (p_swap, ok_swap) = capture_single(1, || {
+                // SAFETY: Pure mock transport active; no real `cpuid` issued.
+                unsafe { hook_swap(target_gpa, staging_va, staging_len) }
+            });
+            assert_eq!(p_swap.info.raw(), 0xB4E1_92D3_47A5_000D);
+            assert_eq!(p_swap.args, [target_gpa, staging_va, staging_len, 0, 0]);
+            assert!(ok_swap);
+        }
+
+        let (p_pair, ok_pair) = capture_single(1, || {
+            // SAFETY: Pure mock transport active; no real `cpuid` issued.
+            unsafe {
+                hook_swap_pair(
+                    0x0000_0000_0040_1000,
+                    0x0000_7FF6_0050_1000,
+                    0x0000_0000_0040_2000,
+                    0x0000_7FF6_0050_2000,
+                    HOOK_SHADOW_PAGE_SIZE,
+                )
+            }
+        });
+        assert_eq!(p_pair.info.raw(), 0xB4E1_92D3_47A5_000E);
+        assert_eq!(
+            p_pair.args,
+            [
+                0x0000_0000_0040_1000,
+                0x0000_7FF6_0050_1000,
+                0x0000_0000_0040_2000,
+                0x0000_7FF6_0050_2000,
+                HOOK_SHADOW_PAGE_SIZE,
+            ]
+        );
+        assert!(ok_pair);
     }
 
     #[test]
@@ -1510,21 +2322,9 @@ mod tests {
         ];
 
         for (raw_ret, expected) in return_cases {
-            let (_, r_phys) = capture_single(raw_ret, || {
-                // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { phys_copy(0x1000, 0x2000, 8) }
-            });
-            assert_eq!(r_phys, expected, "phys_copy raw_ret={raw_ret:#x}");
-
-            let (_, r_virt) = capture_single(raw_ret, || {
-                // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { virt_copy(0x1000, 0x2000, 0x3000, 0x4000, 8) }
-            });
-            assert_eq!(r_virt, expected, "virt_copy raw_ret={raw_ret:#x}");
-
             let (_, r_add) = capture_single(raw_ret, || {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { hook_add(0x5000, 0x6000) }
+                unsafe { hook_add(0x5000, 0x0000_7FF6_0000_6000, HOOK_SHADOW_PAGE_SIZE) }
             });
             assert_eq!(r_add, expected, "hook_add raw_ret={raw_ret:#x}");
 
@@ -1534,17 +2334,31 @@ mod tests {
             });
             assert_eq!(r_rem, expected, "hook_remove raw_ret={raw_ret:#x}");
 
+            let (_, r_swap) = capture_single(raw_ret, || {
+                // SAFETY: Pure mock transport active; no real `cpuid` issued.
+                unsafe { hook_swap(0x5000, 0x0000_7FF6_0000_6000, HOOK_SHADOW_PAGE_SIZE) }
+            });
+            assert_eq!(r_swap, expected, "hook_swap raw_ret={raw_ret:#x}");
+
+            let (_, r_swap_pair) = capture_single(raw_ret, || {
+                // SAFETY: Pure mock transport active; no real `cpuid` issued.
+                unsafe {
+                    hook_swap_pair(
+                        0x5000,
+                        0x0000_7FF6_0000_6000,
+                        0x7000,
+                        0x0000_7FF6_0000_8000,
+                        HOOK_SHADOW_PAGE_SIZE,
+                    )
+                }
+            });
+            assert_eq!(r_swap_pair, expected, "hook_swap_pair raw_ret={raw_ret:#x}");
+
             let (_, r_hide) = capture_single(raw_ret, || {
                 // SAFETY: Pure mock transport active; no real `cpuid` issued.
                 unsafe { hide_page(0x7000) }
             });
             assert_eq!(r_hide, expected, "hide_page raw_ret={raw_ret:#x}");
-
-            let (_, r_log) = capture_single(raw_ret, || {
-                // SAFETY: Pure mock transport active; no real `cpuid` issued.
-                unsafe { add_log() }
-            });
-            assert_eq!(r_log, expected, "add_log raw_ret={raw_ret:#x}");
         }
     }
 
@@ -1577,7 +2391,7 @@ mod tests {
                 // zero-initialized `LogEntry` elements (`count <= 4`).
                 unsafe { flush_logs(base_ptr, count) }
             });
-            assert_eq!(params.info.raw(), 0x08A3_B55C_7927_000A);
+            assert_eq!(params.info.raw(), 0xB4E1_92D3_47A5_000A);
             assert_eq!(params.args, [base_addr, u64::from(count), 0, 0, 0]);
             assert_eq!(flushed, mock_ret as usize);
         }
@@ -1588,7 +2402,7 @@ mod tests {
             // aligned, zero-initialized `LogEntry` elements.
             unsafe { flush_logs(second_ptr, 3) }
         });
-        assert_eq!(params_off.info.raw(), 0x08A3_B55C_7927_000A);
+        assert_eq!(params_off.info.raw(), 0xB4E1_92D3_47A5_000A);
         assert_eq!(params_off.args, [second_addr, 3, 0, 0, 0]);
         assert_eq!(flushed_off, 2);
 
@@ -1626,7 +2440,7 @@ mod tests {
                 // contiguous aligned, zero-initialized `LogEntry` elements (`count <= u16::MAX`).
                 unsafe { flush_logs(backing_ptr, count) }
             });
-            assert_eq!(params.info.raw(), 0x08A3_B55C_7927_000A);
+            assert_eq!(params.info.raw(), 0xB4E1_92D3_47A5_000A);
             assert_eq!(params.args, [backing_addr, u64::from(count), 0, 0, 0]);
             assert_eq!(flushed, mock_ret as usize);
         }
@@ -1653,7 +2467,7 @@ mod tests {
             // without creating a conflicting `&mut` alias during mock inspection.
             unsafe { flush_logs(sentinel_ptr, 2) }
         });
-        assert_eq!(params_sent.info.raw(), 0x08A3_B55C_7927_000A);
+        assert_eq!(params_sent.info.raw(), 0xB4E1_92D3_47A5_000A);
         assert_eq!(params_sent.args, [sentinel_addr, 2, 0, 0, 0]);
         assert_eq!(flushed_sent, 2);
 
@@ -1718,7 +2532,7 @@ mod tests {
             |params| {
                 // SAFETY: `send` passes a valid, aligned, initialized `HcParams` for this callback only.
                 let p = unsafe { *params };
-                assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000A);
+                assert_eq!(p.info.raw(), 0xB4E1_92D3_47A5_000A);
                 assert_eq!(p.args, [expected_target_addr, 2, 0, 0, 0]);
 
                 let out_ptr: *mut LogEntry =
@@ -1752,24 +2566,53 @@ mod tests {
             // SAFETY: Pure mock transport active; `count == 0` requires no output buffer.
             unsafe { flush_logs(core::ptr::null_mut(), 0) }
         });
-        assert_eq!(params_null.info.raw(), 0x08A3_B55C_7927_000A);
+        assert_eq!(params_null.info.raw(), 0xB4E1_92D3_47A5_000A);
         assert_eq!(params_null.args, [0, 0, 0, 0, 0]);
         assert_eq!(flushed_null, 0);
+
+        // `flush_logs_slice` pre-touches every 4 KiB page of a normal 800-entry user buffer
+        // (`147,200` bytes) without mutating contents and forwards exact pointer/count.
+        let mut large_user_buf = vec![LogEntry::default(); shared::log::RING_CAPACITY];
+        large_user_buf[0].rip = 0x1111_2222_3333_4444;
+        large_user_buf[shared::log::RING_CAPACITY - 1].rip = 0x5555_6666_7777_8888;
+        let expected_large_addr = large_user_buf.as_mut_ptr().addr() as u64;
+        let (params_large, flushed_large) = capture_single(800, || {
+            // SAFETY: Pure mock transport active; `large_user_buf` is a live user heap slice.
+            unsafe { flush_logs_slice(&mut large_user_buf) }
+        });
+        assert_eq!(params_large.info.raw(), 0xB4E1_92D3_47A5_000A);
+        assert_eq!(params_large.args, [expected_large_addr, 800, 0, 0, 0]);
+        assert_eq!(flushed_large, 800);
+        assert_eq!(large_user_buf[0].rip, 0x1111_2222_3333_4444);
+        assert_eq!(
+            large_user_buf[shared::log::RING_CAPACITY - 1].rip,
+            0x5555_6666_7777_8888
+        );
+
+        let mut empty_buf: [LogEntry; 0] = [];
+        let (params_empty, flushed_empty) = capture_single(0, || {
+            // SAFETY: Pure mock transport active; zero-length slice forwards count 0.
+            unsafe { flush_logs_slice(&mut empty_buf) }
+        });
+        assert_eq!(params_empty.info.raw(), 0xB4E1_92D3_47A5_000A);
+        assert_eq!(params_empty.args[1], 0);
+        assert_eq!(flushed_empty, 0);
     }
 
     #[test]
     fn mock_transport_fail_closed_nested_and_unwind_restoration() {
-        // Without an installed mock transport, test dispatch fails closed rather than
-        // executing `cpuid` or returning a dummy success.
-        let unguarded = catch_unwind(|| {
-            // SAFETY: In `#[cfg(test)]`, `dispatch_hypercall` panics when no mock is active.
-            unsafe { hc_test() }
-        });
-        let unguarded_err = unguarded.expect_err("unguarded dispatch must panic");
-        assert_eq!(
-            panic_payload_str(unguarded_err.as_ref()),
-            Some(EXPECTED_NO_MOCK_PANIC)
-        );
+        with_test_key(Some(TEST_BOOT_KEY), || {
+            // Without an installed mock transport, test dispatch fails closed rather than
+            // executing `cpuid` or returning a dummy success.
+            let unguarded = catch_unwind(|| {
+                // SAFETY: In `#[cfg(test)]`, `dispatch_hypercall` panics when no mock is active.
+                unsafe { hc_test() }
+            });
+            let unguarded_err = unguarded.expect_err("unguarded dispatch must panic");
+            assert_eq!(
+                panic_payload_str(unguarded_err.as_ref()),
+                Some(EXPECTED_NO_MOCK_PANIC)
+            );
 
         let events = RefCell::new(Vec::<(&'static str, u64)>::new());
 
@@ -1812,7 +2655,7 @@ mod tests {
                         },
                         || {
                             // SAFETY: Inner mock transport is active.
-                            assert!(unsafe { add_log() });
+                            assert!(unsafe { hook_remove(0x1000) });
                             panic!("simulated inner test failure");
                         },
                     );
@@ -1859,13 +2702,13 @@ mod tests {
         assert_eq!(
             *events.borrow(),
             vec![
-                ("outer", 0x08A3_B55C_7927_0000),
-                ("inner-ok", 0x08A3_B55C_7927_0001),
-                ("outer", 0x08A3_B55C_7927_0008),
-                ("inner-panic", 0x08A3_B55C_7927_0009),
-                ("outer", 0x08A3_B55C_7927_0004),
-                ("inner-handler-panic", 0x08A3_B55C_7927_0007),
-                ("outer", 0x08A3_B55C_7927_0000),
+                ("outer", 0xB4E1_92D3_47A5_0000),
+                ("inner-ok", 0xB4E1_92D3_47A5_0001),
+                ("outer", 0xB4E1_92D3_47A5_0008),
+                ("inner-panic", 0xB4E1_92D3_47A5_0006),
+                ("outer", 0xB4E1_92D3_47A5_0004),
+                ("inner-handler-panic", 0xB4E1_92D3_47A5_0007),
+                ("outer", 0xB4E1_92D3_47A5_0000),
             ]
         );
 
@@ -1917,7 +2760,7 @@ mod tests {
                         assert_eq!(nested_ret, 0x5555_0000_0000_0002_usize);
 
                         // SAFETY: Same outer handler was restored after nested scope exited.
-                        assert!(unsafe { add_log() });
+                        assert!(unsafe { hook_remove(0x1000) });
                         reentry_events
                             .borrow_mut()
                             .push(("reentry-outer-exit", raw));
@@ -1948,11 +2791,11 @@ mod tests {
         assert_eq!(
             *reentry_events.borrow(),
             vec![
-                ("reentry-outer-enter", 0x08A3_B55C_7927_0000),
-                ("reentry-same-handler", 0x08A3_B55C_7927_0001),
-                ("nested-from-handler", 0x08A3_B55C_7927_0008),
-                ("reentry-after-nested", 0x08A3_B55C_7927_0009),
-                ("reentry-outer-exit", 0x08A3_B55C_7927_0000),
+                ("reentry-outer-enter", 0xB4E1_92D3_47A5_0000),
+                ("reentry-same-handler", 0xB4E1_92D3_47A5_0001),
+                ("nested-from-handler", 0xB4E1_92D3_47A5_0008),
+                ("reentry-after-nested", 0xB4E1_92D3_47A5_0006),
+                ("reentry-outer-exit", 0xB4E1_92D3_47A5_0000),
             ]
         );
         let post_reentry_err = catch_unwind(|| {
@@ -2029,6 +2872,7 @@ mod tests {
             let mut spawn_done_guard = RendezvousAbortGuard::new(&done_gate);
 
             let ha = s.spawn(|| {
+                with_test_key(Some(TEST_BOOT_KEY), || {
                 let mut g_installed = RendezvousAbortGuard::new(&installed_gate);
                 let mut g_done = RendezvousAbortGuard::new(&done_gate);
                 let seen = RefCell::new(Vec::<u64>::new());
@@ -2066,9 +2910,11 @@ mod tests {
                     Some(EXPECTED_NO_MOCK_PANIC)
                 );
                 seen.into_inner()
+                })
             });
 
             let hb = s.spawn(|| {
+                with_test_key(Some(TEST_BOOT_KEY), || {
                 let mut g_installed = RendezvousAbortGuard::new(&installed_gate);
                 let mut g_done = RendezvousAbortGuard::new(&done_gate);
                 let seen = RefCell::new(Vec::<u64>::new());
@@ -2109,9 +2955,11 @@ mod tests {
                     Some(EXPECTED_NO_MOCK_PANIC)
                 );
                 seen.into_inner()
+                })
             });
 
             let hc = s.spawn(|| {
+                with_test_key(Some(TEST_BOOT_KEY), || {
                 let mut g_installed = RendezvousAbortGuard::new(&installed_gate);
                 let mut g_done = RendezvousAbortGuard::new(&done_gate);
 
@@ -2134,6 +2982,7 @@ mod tests {
                     .arrive_and_wait(CONCURRENT_TIMEOUT)
                     .expect("thread C done_gate");
                 g_done.disarm();
+                })
             });
 
             spawn_installed_guard.disarm();
@@ -2145,8 +2994,8 @@ mod tests {
         let seen_a = res_a.expect("thread A panicked");
         let seen_b = res_b.expect("thread B panicked");
         res_c.expect("thread C panicked");
-        assert_eq!(seen_a, vec![0x08A3_B55C_7927_0000, 0x08A3_B55C_7927_0001]);
-        assert_eq!(seen_b, vec![0x08A3_B55C_7927_0008, 0x08A3_B55C_7927_0004]);
+        assert_eq!(seen_a, vec![0xB4E1_92D3_47A5_0000, 0xB4E1_92D3_47A5_0001]);
+        assert_eq!(seen_b, vec![0xB4E1_92D3_47A5_0008, 0xB4E1_92D3_47A5_0004]);
 
         let final_unguarded_err = catch_unwind(|| {
             // SAFETY: Main thread still has no active mock transport.
@@ -2157,6 +3006,7 @@ mod tests {
             panic_payload_str(final_unguarded_err.as_ref()),
             Some(EXPECTED_NO_MOCK_PANIC)
         );
+        });
     }
 
     fn pattern_byte(index: usize, seed: u8) -> u8 {
@@ -2197,10 +3047,10 @@ mod tests {
                     // SAFETY: Pure mock transport active; no real `cpuid` issued.
                     unsafe { mem_read_raw(req) }
                 });
-                assert_eq!(p_read.info.raw(), 0x08A3_B55C_7927_000B);
+                assert_eq!(p_read.info.raw(), 0xB4E1_92D3_47A5_000B);
                 assert_eq!(p_read.info.raw(), LITERAL_INFO_BASE | 11);
                 assert_eq!(p_read.info.hc_type(), Some(HcType::MemRead));
-                assert_eq!(p_read.info.key(), 0x08A3_B55C_7927);
+                assert_eq!(p_read.info.key(), 0xB4E1_92D3_47A5);
                 assert_eq!(p_read.args, req.to_args());
                 assert_eq!(MemOpRequest::from_args(p_read.args), req);
                 assert_eq!(r_read, expected_resp);
@@ -2209,10 +3059,10 @@ mod tests {
                     // SAFETY: Pure mock transport active; no real `cpuid` issued.
                     unsafe { mem_write_raw(req) }
                 });
-                assert_eq!(p_write.info.raw(), 0x08A3_B55C_7927_000C);
+                assert_eq!(p_write.info.raw(), 0xB4E1_92D3_47A5_000C);
                 assert_eq!(p_write.info.raw(), LITERAL_INFO_BASE | 12);
                 assert_eq!(p_write.info.hc_type(), Some(HcType::MemWrite));
-                assert_eq!(p_write.info.key(), 0x08A3_B55C_7927);
+                assert_eq!(p_write.info.key(), 0xB4E1_92D3_47A5);
                 assert_eq!(p_write.args, req.to_args());
                 assert_eq!(MemOpRequest::from_args(p_write.args), req);
                 assert_eq!(r_write, expected_resp);
@@ -2253,7 +3103,7 @@ mod tests {
                         // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
                         let p = unsafe { *params };
                         let req = MemOpRequest::from_args(p.args);
-                        assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000B);
+                        assert_eq!(p.info.raw(), 0xB4E1_92D3_47A5_000B);
                         assert_eq!(req.target_cr3, target_cr3);
                         assert_eq!(req.flags, 0);
                         assert_ne!(req.buf_va, 0);
@@ -2295,7 +3145,7 @@ mod tests {
             for ((info_raw, req), &expected_len) in
                 recorded_reads.iter().zip(expected_chunks.iter())
             {
-                assert_eq!(*info_raw, 0x08A3_B55C_7927_000B);
+                assert_eq!(*info_raw, 0xB4E1_92D3_47A5_000B);
                 assert_eq!(req.target_cr3, target_cr3);
                 assert_eq!(req.target_addr, base_addr + cursor as u64);
                 assert_eq!(req.len, expected_len as u64);
@@ -2336,7 +3186,7 @@ mod tests {
                         // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
                         let p = unsafe { *params };
                         let req = MemOpRequest::from_args(p.args);
-                        assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000C);
+                        assert_eq!(p.info.raw(), 0xB4E1_92D3_47A5_000C);
                         assert_eq!(req.target_cr3, target_cr3);
                         assert_eq!(req.flags, 0);
                         assert_ne!(req.buf_va, 0);
@@ -2376,7 +3226,7 @@ mod tests {
             for ((info_raw, req), &expected_len) in
                 recorded_writes.iter().zip(expected_chunks.iter())
             {
-                assert_eq!(*info_raw, 0x08A3_B55C_7927_000C);
+                assert_eq!(*info_raw, 0xB4E1_92D3_47A5_000C);
                 assert_eq!(req.target_cr3, target_cr3);
                 assert_eq!(req.target_addr, base_addr + write_cursor as u64);
                 assert_eq!(req.len, expected_len as u64);
@@ -3085,7 +3935,7 @@ mod tests {
                 |params| {
                     // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
                     let p = unsafe { *params };
-                    assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000B);
+                    assert_eq!(p.info.raw(), 0xB4E1_92D3_47A5_000B);
                     let req = MemOpRequest::from_args(p.args);
                     assert_eq!(req.target_cr3, target_cr3);
                     assert_eq!(req.target_addr, base_addr);
@@ -3121,7 +3971,7 @@ mod tests {
                 |params| {
                     // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
                     let p = unsafe { *params };
-                    assert_eq!(p.info.raw(), 0x08A3_B55C_7927_000C);
+                    assert_eq!(p.info.raw(), 0xB4E1_92D3_47A5_000C);
                     let req = MemOpRequest::from_args(p.args);
                     assert_eq!(req.target_cr3, target_cr3);
                     assert_eq!(req.target_addr, base_addr + 0x10_0000);
@@ -3184,5 +4034,412 @@ mod tests {
         assert_eq!(model.live_count(), 0);
         // Exactly 1 Alloc + 1 Lock + 1 Free total across all calls.
         assert_eq!(model.events().len(), 3);
+    }
+
+    #[test]
+    fn uninitialized_key_fails_closed_without_invoking_transport() {
+        with_test_key(None, || {
+            assert_eq!(active_key(), None);
+            assert!(build_params(HcType::Test, [0; 5]).is_none());
+
+            let transport_calls = Cell::new(0usize);
+            super::test_transport::with_mock_transport(
+                |_params| {
+                    transport_calls.set(transport_calls.get() + 1);
+                    0x1337
+                },
+                || {
+                    // SAFETY: Mock transport active; uninitialized key must return 0 / false
+                    // before ever invoking the transport.
+                    unsafe {
+                        assert_eq!(hc_test(), 0);
+                        assert!(!bind_session());
+                        assert!(!unbind_session());
+                        assert_eq!(curr_cr3(), 0);
+                        assert_eq!(translate_va(0x1000, 0x2000), 0);
+                        assert!(!hook_add(0x1000, 0x2000, HOOK_SHADOW_PAGE_SIZE));
+                        assert!(!hook_remove(0x1000));
+                        assert!(!hide_page(0x1000));
+                        assert_eq!(rem_heap_size(), 0);
+                        assert_eq!(flush_logs(core::ptr::null_mut(), 0), 0);
+                        let resp = mem_read_raw(MemOpRequest::default());
+                        assert!(!resp.is_acknowledged());
+                    }
+                },
+            );
+            assert_eq!(
+                transport_calls.get(),
+                0,
+                "uninitialized runtime key must never dispatch any hypercall"
+            );
+        });
+    }
+
+    #[test]
+    fn dynamic_test_key_propagates_to_wire_and_restores_on_unwind() {
+        const KEY_1: u64 = 0x0000_1122_3344_5566;
+        const KEY_2: u64 = 0x0000_FEDC_BA98_7654;
+
+        with_test_key(Some(KEY_1), || {
+            assert_eq!(active_key(), Some(KEY_1));
+            let seen = Cell::new(0u64);
+            super::test_transport::with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned `HcParams`.
+                    seen.set(unsafe { (*params).info.key() });
+                    0x1337
+                },
+                || {
+                    assert_eq!(unsafe { hc_test() }, 0x1337);
+                },
+            );
+            assert_eq!(seen.get(), KEY_1);
+
+            // Nested key override + panic unwind must restore outer KEY_1 cleanly.
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                with_test_key(Some(KEY_2), || {
+                    assert_eq!(active_key(), Some(KEY_2));
+                    super::test_transport::with_mock_transport(
+                        |params| {
+                            // SAFETY: `send` passes a live, aligned `HcParams`.
+                            seen.set(unsafe { (*params).info.key() });
+                            BIND_SESSION_ACK
+                        },
+                        || {
+                            assert!(unsafe { bind_session() });
+                        },
+                    );
+                    assert_eq!(seen.get(), KEY_2);
+                    panic!("nested unwind");
+                });
+            }));
+            assert!(res.is_err());
+            assert_eq!(active_key(), Some(KEY_1));
+        });
+    }
+
+    #[test]
+    fn load_boot_key_with_reads_readonly_validates_and_maps_errors() {
+        const BOOT_KEY: u64 = 0x0000_CAFE_BABE_1337;
+
+        // 1. Happy path: acquires privilege, reads exact 8-byte 48-bit key without attempting
+        //    any UEFI runtime write/delete, and drops privilege guard cleanly.
+        {
+            let events = RefCell::new(Vec::<&'static str>::new());
+            struct Guard<'a>(&'a RefCell<Vec<&'static str>>);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.borrow_mut().push("priv_drop");
+                }
+            }
+
+            let key = load_boot_key_with(
+                || {
+                    events.borrow_mut().push("priv_acquire");
+                    Ok(Guard(&events))
+                },
+                |name, guid| {
+                    assert_eq!(name, BOOT_KEY_VAR_NAME);
+                    assert_eq!(guid, BOOT_KEY_VENDOR_GUID_STR);
+                    events.borrow_mut().push("read");
+                    Ok(BOOT_KEY.to_le_bytes().to_vec())
+                },
+            )
+            .expect("happy path must succeed");
+
+            assert_eq!(key, BOOT_KEY);
+            assert_eq!(*events.borrow(), vec!["priv_acquire", "read", "priv_drop"]);
+        }
+
+        // 2. Repeated reads across sequential controller invocations (e.g. `--check` then
+        //    `--bridge`) succeed cleanly because volatile BS|RT variables are read-only at OS
+        //    runtime and never deleted/overwritten.
+        {
+            let key_1 = load_boot_key_with(|| Ok(()), |_, _| Ok(BOOT_KEY.to_le_bytes().to_vec()))
+                .expect("first read must succeed");
+            let key_2 = load_boot_key_with(|| Ok(()), |_, _| Ok(BOOT_KEY.to_le_bytes().to_vec()))
+                .expect("second read must succeed");
+            assert_eq!(key_1, BOOT_KEY);
+            assert_eq!(key_2, BOOT_KEY);
+        }
+
+        // 3. Privilege failure stops before touching UEFI variables.
+        {
+            let err = load_boot_key_with(
+                || Err::<(), i32>(0xC000_0061_u32 as i32),
+                |_, _| panic!("must not read variable if privilege acquisition fails"),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                BootKeyError::PrivilegeDenied {
+                    status: 0xC000_0061_u32 as i32
+                }
+            );
+            assert!(err.to_string().contains("SeSystemEnvironmentPrivilege"));
+        }
+
+        // 4. Missing variable, access denied, other read error, bad length, zero or >48-bit key.
+        for (code, expected) in [
+            (
+                WIN32_ERROR_FILE_NOT_FOUND,
+                BootKeyError::VariableNotFound {
+                    win32_error: WIN32_ERROR_FILE_NOT_FOUND,
+                },
+            ),
+            (
+                WIN32_ERROR_ENVVAR_NOT_FOUND,
+                BootKeyError::VariableNotFound {
+                    win32_error: WIN32_ERROR_ENVVAR_NOT_FOUND,
+                },
+            ),
+            (
+                WIN32_ERROR_ACCESS_DENIED,
+                BootKeyError::AccessDenied {
+                    win32_error: WIN32_ERROR_ACCESS_DENIED,
+                },
+            ),
+            (
+                WIN32_ERROR_PRIVILEGE_NOT_HELD,
+                BootKeyError::AccessDenied {
+                    win32_error: WIN32_ERROR_PRIVILEGE_NOT_HELD,
+                },
+            ),
+            (87, BootKeyError::ReadFailed { win32_error: 87 }),
+        ] {
+            let err = load_boot_key_with(|| Ok(()), |_, _| Err(code)).unwrap_err();
+            assert_eq!(err, expected);
+            assert!(!err.to_string().is_empty());
+        }
+
+        for bad_len in [0usize, 4, 7, 9, 16] {
+            assert_eq!(
+                load_boot_key_with(|| Ok(()), |_, _| Ok(vec![0xAA; bad_len])).unwrap_err(),
+                BootKeyError::InvalidLength { actual: bad_len }
+            );
+        }
+
+        for bad_val in [0u64, 1u64 << 48, u64::MAX] {
+            assert_eq!(
+                load_boot_key_with(|| Ok(()), |_, _| Ok(bad_val.to_le_bytes().to_vec()))
+                    .unwrap_err(),
+                BootKeyError::InvalidKeyValue(bad_val)
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_mem_read_phys_write_phys_and_chunked_copy_use_only_mem_op_hypercalls() {
+        let model = SyntheticModel::new();
+        let src_gpa = 0x0000_0000_1000_0000u64;
+        let dst_gpa = 0x0000_0000_2000_0000u64;
+        let total = MAX_MEM_OP_CHUNK + 123;
+        let src_bytes: Vec<u8> = (0..total).map(|i| pattern_byte(i, 0x71)).collect();
+        let dst_bytes = RefCell::new(vec![0u8; total]);
+        let seen_types = RefCell::new(Vec::<(HcType, u64)>::new());
+
+        with_synthetic_backend(8, None, &model, || {
+            with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned `HcParams`.
+                    let p = unsafe { *params };
+                    let hc = p.info.hc_type().expect("valid HcType");
+                    assert_eq!(p.info.key(), TEST_BOOT_KEY);
+                    assert!(
+                        matches!(hc, HcType::MemRead | HcType::MemWrite),
+                        "guarded copy must NEVER emit legacy PhysMemOp/VirtMemOp; got {hc:?}"
+                    );
+                    let req = MemOpRequest::from_args(p.args);
+                    seen_types.borrow_mut().push((hc, req.flags));
+                    let len = usize::try_from(req.len).unwrap();
+                    match hc {
+                        HcType::MemRead => {
+                            let off = usize::try_from(req.target_addr - src_gpa).unwrap();
+                            let dst: *mut u8 =
+                                core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                            // SAFETY: Locked staging buffer covers `len` bytes.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    src_bytes[off..off + len].as_ptr(),
+                                    dst,
+                                    len,
+                                );
+                            }
+                            MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                        }
+                        HcType::MemWrite => {
+                            let off = usize::try_from(req.target_addr - dst_gpa).unwrap();
+                            let src: *const u8 =
+                                core::ptr::with_exposed_provenance(req.buf_va as usize);
+                            // SAFETY: Locked staging buffer covers `len` bytes.
+                            let slice = unsafe { core::slice::from_raw_parts(src, len) };
+                            dst_bytes.borrow_mut()[off..off + len].copy_from_slice(slice);
+                            MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                        }
+                        _ => unreachable!(),
+                    }
+                },
+                || {
+                    // 1. mem_read_phys + mem_write_phys
+                    let mut tmp = vec![0u8; 64];
+                    unsafe {
+                        mem_read_phys(src_gpa, &mut tmp).expect("mem_read_phys");
+                        assert_eq!(tmp, src_bytes[..64]);
+                        mem_write_phys(dst_gpa, &tmp).expect("mem_write_phys");
+                    }
+                    assert_eq!(&dst_bytes.borrow()[..64], &src_bytes[..64]);
+
+                    // 2. mem_copy_phys across >64 KiB boundary
+                    dst_bytes.borrow_mut().fill(0);
+                    assert!(unsafe { mem_copy_phys(src_gpa, dst_gpa, total as u64) });
+                    assert_eq!(*dst_bytes.borrow(), src_bytes);
+
+                    // 3. mem_copy_virt across >64 KiB boundary (uses flags == 0)
+                    dst_bytes.borrow_mut().fill(0);
+                    assert!(unsafe {
+                        mem_copy_virt(0x1111_0000, src_gpa, 0x2222_0000, dst_gpa, total as u64)
+                    });
+                    assert_eq!(*dst_bytes.borrow(), src_bytes);
+
+                    // 4. Zero-size copy succeeds without any hypercall; overflowing range fails closed.
+                    assert!(unsafe { mem_copy_phys(u64::MAX, u64::MAX, 0) });
+                    assert!(!unsafe { mem_copy_phys(u64::MAX, dst_gpa, 2) });
+                    assert!(!unsafe { mem_copy_virt(0x1000, src_gpa, 0x2000, u64::MAX, 2) });
+                },
+            );
+        });
+
+        assert_eq!(model.live_count(), 0);
+        let ops = seen_types.into_inner();
+        // 2 (phys read/write) + 4 (2 chunks * read/write phys) + 4 (2 chunks * read/write virt) = 10
+        assert_eq!(ops.len(), 10);
+        assert!(ops[..6].iter().all(|&(_, f)| f == MEM_OP_FLAG_PHYSICAL));
+        assert!(ops[6..].iter().all(|&(_, f)| f == 0));
+    }
+
+    #[test]
+    fn kernel_cr3_wire_encoding_and_acquire_retry_timeout() {
+        const PROBE_VA: u64 = 0xFFFF_F800_1000_0000;
+        const KERNEL_CR3: u64 = 0x0000_0001_CAFE_0000;
+
+        // 1. Wire encoding of `kernel_cr3(probe_va, false / true)`.
+        let seen = RefCell::new(Vec::<(HcType, [u64; 5])>::new());
+        with_mock_transport(
+            |params| {
+                // SAFETY: `send` passes a valid aligned `HcParams`.
+                let p = unsafe { *params };
+                assert_eq!(p.info.key(), TEST_BOOT_KEY);
+                seen.borrow_mut().push((p.info.hc_type().unwrap(), p.args));
+                if p.args[1] == KERNEL_CR3_FLAG_REFRESH {
+                    0
+                } else {
+                    KERNEL_CR3
+                }
+            },
+            || {
+                assert_eq!(unsafe { kernel_cr3(PROBE_VA, false) }, KERNEL_CR3);
+                assert_eq!(unsafe { kernel_cr3(PROBE_VA, true) }, 0);
+            },
+        );
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                (HcType::KernelCr3, [PROBE_VA, 0, 0, 0, 0]),
+                (
+                    HcType::KernelCr3,
+                    [PROBE_VA, KERNEL_CR3_FLAG_REFRESH, 0, 0, 0]
+                ),
+            ]
+        );
+
+        // 2. Immediate success on attempt 0 (non-KVA fast path): zero yields, zero sleeps.
+        let events = RefCell::new(Vec::<&'static str>::new());
+        let got = acquire_kernel_cr3_with(
+            PROBE_VA,
+            false,
+            KERNEL_CR3_ACQUIRE_ATTEMPTS,
+            |va, refresh| {
+                assert_eq!(va, PROBE_VA);
+                assert!(!refresh);
+                events.borrow_mut().push("query");
+                KERNEL_CR3 | 0x18 // normalized
+            },
+            || panic!("yield must not run on fast path"),
+            || panic!("sleep must not run on fast path"),
+        );
+        assert_eq!(got, Some(KERNEL_CR3));
+        assert_eq!(*events.borrow(), vec!["query"]);
+
+        // 3. Delayed capture with refresh_first=true: attempt 0 sends refresh=true -> 0,
+        //    yields once, attempt 1 sends refresh=false -> 0, sleeps once, attempt 2 succeeds.
+        events.borrow_mut().clear();
+        let refresh_flags = RefCell::new(Vec::<bool>::new());
+        let attempt_ctr = Cell::new(0usize);
+        let got_retry = acquire_kernel_cr3_with(
+            PROBE_VA,
+            true,
+            KERNEL_CR3_ACQUIRE_ATTEMPTS,
+            |va, refresh| {
+                assert_eq!(va, PROBE_VA);
+                events.borrow_mut().push("query");
+                refresh_flags.borrow_mut().push(refresh);
+                let n = attempt_ctr.get();
+                attempt_ctr.set(n + 1);
+                if n == 2 { KERNEL_CR3 } else { 0 }
+            },
+            || events.borrow_mut().push("yield"),
+            || events.borrow_mut().push("sleep"),
+        );
+        assert_eq!(got_retry, Some(KERNEL_CR3));
+        assert_eq!(*refresh_flags.borrow(), vec![true, false, false]);
+        assert_eq!(
+            *events.borrow(),
+            vec!["query", "yield", "query", "sleep", "query"]
+        );
+
+        // 4. Exhaustion/timeout: 20 attempts, 1 yield, 18 sleeps (no trailing sleep after last),
+        //    returns None (also ignores raw CPUID leaf-0 style values < 0x1000).
+        let queries = Cell::new(0usize);
+        let yields = Cell::new(0usize);
+        let sleeps = Cell::new(0usize);
+        let timed_out = acquire_kernel_cr3_with(
+            PROBE_VA,
+            false,
+            KERNEL_CR3_ACQUIRE_ATTEMPTS,
+            |_, _| {
+                queries.set(queries.get() + 1);
+                0x20 // raw CPUID leaf 0 value normalizes to 0
+            },
+            || yields.set(yields.get() + 1),
+            || sleeps.set(sleeps.get() + 1),
+        );
+        assert_eq!(timed_out, None);
+        assert_eq!(queries.get(), KERNEL_CR3_ACQUIRE_ATTEMPTS);
+        assert_eq!(yields.get(), 1);
+        assert_eq!(sleeps.get(), KERNEL_CR3_ACQUIRE_ATTEMPTS - 2);
+
+        // 5. Invalid probe_va == 0 or max_attempts == 0 fails closed with zero calls.
+        assert_eq!(
+            acquire_kernel_cr3_with(
+                0,
+                false,
+                KERNEL_CR3_ACQUIRE_ATTEMPTS,
+                |_, _| panic!("query must not run for probe_va == 0"),
+                || panic!("yield must not run"),
+                || panic!("sleep must not run"),
+            ),
+            None
+        );
+        assert_eq!(
+            acquire_kernel_cr3_with(
+                PROBE_VA,
+                false,
+                0,
+                |_, _| panic!("query must not run for max_attempts == 0"),
+                || panic!("yield must not run"),
+                || panic!("sleep must not run"),
+            ),
+            None
+        );
     }
 }

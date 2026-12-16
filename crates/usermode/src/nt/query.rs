@@ -42,6 +42,9 @@ use windows_sys::core::BOOL;
 /// `SystemModuleInformation` (`11`) information class for `NtQuerySystemInformation`.
 pub const SYSTEM_MODULE_INFORMATION_CLASS: u32 = 11;
 
+/// `SystemKernelVaShadowInformation` (`196`) information class for `NtQuerySystemInformation`.
+pub const SYSTEM_KERNEL_VA_SHADOW_INFORMATION_CLASS: u32 = 196;
+
 const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
 const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
@@ -68,6 +71,7 @@ const _: () = assert!(size_of::<TOKEN_MANDATORY_LABEL>() == 16);
 const _: () = assert!(align_of::<TOKEN_MANDATORY_LABEL>() == 8);
 const _: () = assert!(offset_of!(TOKEN_MANDATORY_LABEL, Label) == 0);
 const _: () = assert!(SYSTEM_MODULE_INFORMATION_CLASS == 11);
+const _: () = assert!(SYSTEM_KERNEL_VA_SHADOW_INFORMATION_CLASS == 196);
 const _: () = assert!(MAXIMUM_QUERY_BYTES == 0x0400_0000);
 const _: () = assert!((MAXIMUM_QUERY_BYTES as usize) <= (isize::MAX as usize));
 const _: () = assert!(TOKEN_QUERY == 8);
@@ -612,6 +616,102 @@ pub fn query_system_information(info_class: u32) -> QueryBuffer {
     QueryBuffer::empty()
 }
 
+/// Decoded `SYSTEM_KERNEL_VA_SHADOW_INFORMATION` (`NtQuerySystemInformation(196)`) bitfield.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelVaShadowInfo {
+    /// Raw 32-bit `KvaShadowFlags` word returned by Windows.
+    pub raw_flags: u32,
+}
+
+impl KernelVaShadowInfo {
+    /// Bit 0: `KvaShadowEnabled` (KPTI split user/kernel page tables active).
+    pub const KVA_SHADOW_ENABLED_BIT: u32 = 1 << 0;
+    /// Bit 1: `KvaShadowUserGlobal`.
+    pub const KVA_SHADOW_USER_GLOBAL_BIT: u32 = 1 << 1;
+    /// Bit 2: `KvaShadowPcid`.
+    pub const KVA_SHADOW_PCID_BIT: u32 = 1 << 2;
+    /// Bit 3: `KvaShadowInvpcid`.
+    pub const KVA_SHADOW_INVPCID_BIT: u32 = 1 << 3;
+    /// Bit 4: `KvaShadowRequired`.
+    pub const KVA_SHADOW_REQUIRED_BIT: u32 = 1 << 4;
+    /// Bit 5: `KvaShadowRequiredAvailable`.
+    pub const KVA_SHADOW_REQUIRED_AVAILABLE_BIT: u32 = 1 << 5;
+
+    /// Wraps a raw 32-bit `KvaShadowFlags` value.
+    #[inline]
+    pub const fn from_raw(raw_flags: u32) -> Self {
+        Self { raw_flags }
+    }
+
+    /// Decodes a little-endian `SYSTEM_KERNEL_VA_SHADOW_INFORMATION` buffer (`>= 4` bytes).
+    #[inline]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < size_of::<u32>() {
+            return None;
+        }
+        let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        Some(Self::from_raw(raw))
+    }
+
+    /// Returns `true` iff `KvaShadowEnabled` (bit 0) is set.
+    #[inline]
+    pub const fn kva_shadow_enabled(self) -> bool {
+        (self.raw_flags & Self::KVA_SHADOW_ENABLED_BIT) != 0
+    }
+
+    /// Returns `true` iff `KvaShadowUserGlobal` (bit 1) is set.
+    #[inline]
+    pub const fn kva_shadow_user_global(self) -> bool {
+        (self.raw_flags & Self::KVA_SHADOW_USER_GLOBAL_BIT) != 0
+    }
+
+    /// Returns `true` iff `KvaShadowPcid` (bit 2) is set.
+    #[inline]
+    pub const fn kva_shadow_pcid(self) -> bool {
+        (self.raw_flags & Self::KVA_SHADOW_PCID_BIT) != 0
+    }
+
+    /// Returns `true` iff `KvaShadowInvpcid` (bit 3) is set.
+    #[inline]
+    pub const fn kva_shadow_invpcid(self) -> bool {
+        (self.raw_flags & Self::KVA_SHADOW_INVPCID_BIT) != 0
+    }
+}
+
+/// Queries `NtQuerySystemInformation(SystemKernelVaShadowInformation = 196)` for the OS's
+/// KVA Shadow (KPTI) mitigation flags.
+///
+/// Returns `None` on non-success `NTSTATUS` (e.g., older Windows builds that do not implement
+/// class `196`) or malformed returned length (`1..=3` bytes) without emitting error logs.
+pub fn query_kva_shadow_info() -> Option<KernelVaShadowInfo> {
+    let mut aligned_word: u64 = 0;
+    let mut returned: u32 = 0;
+    // SAFETY: `aligned_word` is 8-byte aligned with at least 4 writable bytes (`info_size = 4`),
+    // and `&raw mut returned` is a live aligned writable `u32`.
+    let status = unsafe {
+        dispatch_query_system_information(
+            SYSTEM_KERNEL_VA_SHADOW_INFORMATION_CLASS,
+            (&raw mut aligned_word).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &raw mut returned,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    if returned != 0 && (returned as usize) < size_of::<u32>() {
+        return None;
+    }
+    let bytes = aligned_word.to_le_bytes();
+    KernelVaShadowInfo::decode(&bytes[..size_of::<u32>()])
+}
+
+/// Convenience helper returning `Some(KvaShadowEnabled)` from `NtQuerySystemInformation(196)`,
+/// or `None` if the query is unavailable.
+pub fn query_kva_shadow_enabled() -> Option<bool> {
+    query_kva_shadow_info().map(KernelVaShadowInfo::kva_shadow_enabled)
+}
+
 #[cfg(test)]
 pub(super) use test_seam::{QueryOsMock, with_err_sink, with_mock_os};
 
@@ -1016,9 +1116,11 @@ mod tests {
         has_active_mock_os, with_err_sink, with_mock_os,
     };
     use super::{
-        MAXIMUM_QUERY_BYTES, QueryBuffer, SECURITY_MANDATORY_MEDIUM_RID, STATUS_ACCESS_DENIED,
-        STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, SYSTEM_MODULE_INFORMATION_CLASS,
-        compute_next_retry_size, query_system_information,
+        KernelVaShadowInfo, MAXIMUM_QUERY_BYTES, QueryBuffer, SECURITY_MANDATORY_MEDIUM_RID,
+        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+        SYSTEM_KERNEL_VA_SHADOW_INFORMATION_CLASS, SYSTEM_MODULE_INFORMATION_CLASS,
+        compute_next_retry_size, query_kva_shadow_enabled, query_kva_shadow_info,
+        query_system_information,
     };
 
     const LOW_INTEGRITY_ADVICE: &str = "Low Integrity blocks kernel-module enumeration even with administrator privileges. Launch the deployed debugger from %LOCALAPPDATA%\\hyper-v\\bin.";
@@ -4580,5 +4682,111 @@ mod tests {
 
         assert!(!has_active_mock_os());
         assert!(!has_active_err_sink());
+    }
+
+    #[test]
+    fn kva_shadow_info_decoder_and_query_class_196() {
+        assert_eq!(KernelVaShadowInfo::decode(&[]), None);
+        assert_eq!(KernelVaShadowInfo::decode(&[0x01, 0x00, 0x00]), None);
+
+        let disabled = KernelVaShadowInfo::decode(&0u32.to_le_bytes()).unwrap();
+        assert!(!disabled.kva_shadow_enabled());
+        assert!(!disabled.kva_shadow_user_global());
+        assert!(!disabled.kva_shadow_pcid());
+        assert!(!disabled.kva_shadow_invpcid());
+
+        let enabled_pcid = KernelVaShadowInfo::decode(&(0x0Du32).to_le_bytes()).unwrap();
+        assert!(enabled_pcid.kva_shadow_enabled());
+        assert!(!enabled_pcid.kva_shadow_user_global());
+        assert!(enabled_pcid.kva_shadow_pcid());
+        assert!(enabled_pcid.kva_shadow_invpcid());
+
+        let only_other_bits = KernelVaShadowInfo::decode(&0xFFFF_FFFEu32.to_le_bytes()).unwrap();
+        assert!(!only_other_bits.kva_shadow_enabled());
+
+        struct KvaMock {
+            status: i32,
+            flags: u32,
+            returned: u32,
+        }
+        impl QueryOsMock for KvaMock {
+            unsafe fn nt_query_system_information(
+                &self,
+                info_class: u32,
+                info_out: *mut c_void,
+                info_size: u32,
+                returned_size: *mut u32,
+            ) -> i32 {
+                assert_eq!(info_class, SYSTEM_KERNEL_VA_SHADOW_INFORMATION_CLASS);
+                assert_eq!(info_size, 4);
+                // SAFETY: Caller passes aligned writable 4-byte output and `returned_size`.
+                unsafe {
+                    if self.status >= 0 {
+                        let bytes = self.flags.to_le_bytes();
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), info_out.cast::<u8>(), 4);
+                    }
+                    returned_size.write(self.returned);
+                }
+                self.status
+            }
+        }
+
+        // Enabled with returned == 4.
+        with_mock_os(
+            KvaMock {
+                status: 0,
+                flags: 0x0000_000D,
+                returned: 4,
+            },
+            || {
+                let info = query_kva_shadow_info().expect("valid KVA info");
+                assert_eq!(info.raw_flags, 0x0000_000D);
+                assert!(info.kva_shadow_enabled());
+                assert_eq!(query_kva_shadow_enabled(), Some(true));
+            },
+        );
+
+        // Disabled with returned == 0 (fixed-size success omitting ReturnLength).
+        with_mock_os(
+            KvaMock {
+                status: 0,
+                flags: 0x0000_0020,
+                returned: 0,
+            },
+            || {
+                assert_eq!(query_kva_shadow_enabled(), Some(false));
+            },
+        );
+
+        // Short returned length (1..=3) rejected as malformed.
+        with_mock_os(
+            KvaMock {
+                status: 0,
+                flags: 1,
+                returned: 2,
+            },
+            || {
+                assert_eq!(query_kva_shadow_info(), None);
+            },
+        );
+
+        // Error NTSTATUS returns None without logging.
+        let errs = RefCell::new(Vec::<String>::new());
+        with_err_sink(
+            |msg| errs.borrow_mut().push(msg),
+            || {
+                with_mock_os(
+                    KvaMock {
+                        status: 0xC000_0003u32 as i32, // STATUS_INVALID_INFO_CLASS
+                        flags: 1,
+                        returned: 0,
+                    },
+                    || {
+                        assert_eq!(query_kva_shadow_enabled(), None);
+                    },
+                );
+            },
+        );
+        assert!(errs.borrow().is_empty());
     }
 }

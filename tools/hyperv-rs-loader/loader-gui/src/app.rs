@@ -12,12 +12,14 @@ use gpui::{
 
 use crate::assets;
 use crate::bridge::{
-    DryRunPreview, ExecMode, MutatingAction, ProbeResult, SetupEvent, SetupRunSession, SigResult,
-    SystemStatus, detect_system, discover_port_root, execute_confirmed_embedded,
-    preview_dry_run_embedded, probe_hypervisor_with_embedded, scan_signatures,
+    DryRunPreview, ExecMode, HelperGate, HelperOverlap, MutatingAction, ProbeResult, SetupEvent,
+    SetupRunSession, SigResult, SystemStatus, UsermodeBridgeSession, detect_system,
+    discover_port_root, execute_confirmed_embedded, preview_dry_run_embedded,
+    probe_hypervisor_guarded, scan_signatures,
 };
 use crate::catalogue::{self, CatalogueEntry, CatalogueTier, GameId};
 use crate::embedded::EMBEDDED_ARTIFACTS;
+use crate::session::{PendingRequestKind, SessionState};
 use crate::theme::{
     self, ACCENT, ACCENT_HOVER, ACCENT_SURFACE, BORDER, CANVAS, CAUTION, DANGER, FONT_DISPLAY,
     FONT_MONO, FONT_SANS, MUTED, SURFACE, SURFACE_HOVER, TEXT, TEXT_SECONDARY,
@@ -38,8 +40,8 @@ const PRODUCT_NAME: &str = "palepale-v";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const MAX_SCROLLBACK_LINES: usize = 2000;
-const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const ARMED_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const ARMED_CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
 const SETUP_FAIL_OUTPUT_TAIL_LINES: usize = 20;
 const COMMUNITY_LINK_LABEL: &str = "Discord";
 const COMMUNITY_LINK_URL: &str = "https://discord.gg/Y8gRqaQrrM";
@@ -113,6 +115,8 @@ enum StatePage {
     /// Top-level read-only catalogue selection screen reached automatically on
     /// startup when the machine is already set up.
     Catalogue,
+    /// Lifecycle session workspace backed by the persistent `--bridge` helper.
+    Session,
 }
 
 /// Secondary pages opened from small footer links with a single back control.
@@ -342,7 +346,7 @@ struct FinishSummary {
 
 /// Live attachment state reported by `hyper-v-rs.exe --check`.
 #[derive(Debug, Clone)]
-enum ProbeState {
+pub(crate) enum ProbeState {
     Unknown,
     Probing,
     Live { guest_cr3: Option<String> },
@@ -416,7 +420,7 @@ impl Render for StatusTooltip {
 
 /// Visual tone for each line in the output pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineKind {
+pub(crate) enum LineKind {
     Stdout,
     Stderr,
     System,
@@ -425,12 +429,16 @@ enum LineKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ConsoleLine {
-    kind: LineKind,
-    text: String,
+pub(crate) struct ConsoleLine {
+    pub(crate) kind: LineKind,
+    pub(crate) text: String,
 }
 
-fn append_output_line(lines: &mut Vec<ConsoleLine>, kind: LineKind, text: impl Into<String>) {
+pub(crate) fn append_output_line(
+    lines: &mut Vec<ConsoleLine>,
+    kind: LineKind,
+    text: impl Into<String>,
+) {
     lines.push(ConsoleLine {
         kind,
         text: text.into(),
@@ -803,10 +811,10 @@ pub struct LoaderApp {
     screen: Screen,
     startup_route_pending: bool,
     catalogue: CatalogueState,
-    port_root: PathBuf,
+    pub(crate) port_root: PathBuf,
     status: Option<SystemStatus>,
     signatures: Vec<SigResult>,
-    probe_state: ProbeState,
+    pub(crate) probe_state: ProbeState,
     scanning_host: bool,
     self_check: Result<Vec<loader_core::EmbeddedFileReport>, String>,
     confirm: InlineConfirm,
@@ -814,7 +822,13 @@ pub struct LoaderApp {
     last_outcome: Option<LastActionOutcome>,
     output_lines: Vec<ConsoleLine>,
     support_notice: String,
-    window_notice: String,
+    pub(crate) window_notice: String,
+    pub(crate) helper_gate: HelperGate,
+    pub(crate) bridge_session: Option<UsermodeBridgeSession>,
+    pub(crate) bridge_pump_generation: u64,
+    pub(crate) session: SessionState,
+    pub(crate) closing_bridge: bool,
+    pub(crate) pending_close_window: Option<gpui::AnyWindowHandle>,
 }
 
 impl LoaderApp {
@@ -860,6 +874,12 @@ impl LoaderApp {
             output_lines,
             support_notice: String::new(),
             window_notice: String::new(),
+            helper_gate: HelperGate::new(),
+            bridge_session: None,
+            bridge_pump_generation: 0,
+            session: SessionState::new(),
+            closing_bridge: false,
+            pending_close_window: None,
         };
 
         app.refresh_host(cx);
@@ -867,13 +887,46 @@ impl LoaderApp {
         app
     }
 
-    pub fn allow_close(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn allow_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.confirm.is_running_any() {
             self.window_notice = "Running…".into();
             cx.notify();
             return false;
         }
+        if self.closing_bridge {
+            return false;
+        }
+        if self.session.bridge_connecting {
+            self.closing_bridge = true;
+            self.pending_close_window = Some(window.window_handle());
+            self.window_notice = "Closing…".into();
+            cx.notify();
+            return false;
+        }
+        if let Some(bridge) = self.bridge_session.take() {
+            let teardown = self.session.is_lifecycle_active();
+            self.spawn_async_bridge_shutdown(bridge, teardown, window.window_handle(), cx);
+            return false;
+        }
         true
+    }
+
+    fn is_setup_blocked_by_session(&self) -> bool {
+        self.session.is_lifecycle_active() || self.closing_bridge
+    }
+
+    fn open_session_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm.is_running_any() {
+            return;
+        }
+        self.set_screen(Screen::Page(StatePage::Session), window, cx);
+        self.on_enter_session_page(cx);
+    }
+
+    fn on_quit_app(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.allow_close(window, cx) {
+            window.remove_window();
+        }
     }
 
     fn arch_feature(&self) -> String {
@@ -964,6 +1017,9 @@ impl LoaderApp {
     ) {
         if self.confirm.is_pending() {
             self.cancel_pending_confirm(cx);
+        } else if self.screen == Screen::Page(StatePage::Session)
+            && self.session_cancel_pending(cx)
+        {
         } else if self.screen.is_catalogue() && self.catalogue.back_to_selection() {
             self.root_focus.focus(window);
             cx.notify();
@@ -1044,7 +1100,29 @@ impl LoaderApp {
         if matches!(self.probe_state, ProbeState::Probing) {
             return;
         }
+        // Only one helper process may run at a time: never spawn `--check` while
+        // a persistent `--bridge` helper is connecting or alive (BindSession would
+        // steal the bridge process's bound CR3).
+        if self.helper_gate.is_bridge_active()
+            || self.bridge_session.is_some()
+            || self.session.bridge_connecting
+        {
+            self.push_line(
+                LineKind::System,
+                "[probe] bridge active (skip --check)",
+            );
+            if self.bridge_session.is_some() {
+                self.send_bridge_request(
+                    "lcphase",
+                    PendingRequestKind::QueryPhase { silent: true },
+                );
+            }
+            cx.notify();
+            return;
+        }
+
         let port_root = self.port_root.clone();
+        let gate = self.helper_gate.clone();
         self.probe_state = ProbeState::Probing;
         self.push_line(LineKind::System, "[probe] --check");
         cx.notify();
@@ -1053,11 +1131,29 @@ impl LoaderApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    probe_hypervisor_with_embedded(&port_root, Some(&EMBEDDED_ARTIFACTS))
+                    probe_hypervisor_guarded(&gate, &port_root, Some(&EMBEDDED_ARTIFACTS))
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                let res = match res {
+                    Ok(r) => r,
+                    Err(HelperOverlap::BridgeActive) => {
+                        if matches!(view.probe_state, ProbeState::Probing) {
+                            view.probe_state = ProbeState::Live { guest_cr3: None };
+                        }
+                        view.push_line(
+                            LineKind::System,
+                            "[probe] skipped --check (bridge active)",
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    Err(HelperOverlap::CheckInProgress) => {
+                        cx.notify();
+                        return;
+                    }
+                };
                 append_probe_result_lines(&mut view.output_lines, &res);
                 if !res.raw_lines.is_empty() {
                     view.output_scroll.scroll_to_bottom();
@@ -1083,6 +1179,11 @@ impl LoaderApp {
     /// Handles a click on `Setup` or `Undo`: first click runs dry-run into the
     /// output pane and arms the button as `Run`; second click executes for real.
     fn on_action_clicked(&mut self, action: MutatingAction, cx: &mut Context<Self>) {
+        if self.is_setup_blocked_by_session() {
+            self.window_notice = "Session active".into();
+            cx.notify();
+            return;
+        }
         self.startup_route_pending = false;
         self.window_notice.clear();
         let feature = self.arch_feature();
@@ -1355,7 +1456,7 @@ impl LoaderApp {
     // ── Compact Control Builders (desktop-gpui style) ───────────────────────
 
     #[allow(clippy::too_many_arguments)]
-    fn compact_button(
+    pub(crate) fn compact_button(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
@@ -1469,7 +1570,7 @@ impl LoaderApp {
                         false,
                         true,
                         |view, window, cx| {
-                            if view.allow_close(cx) {
+                            if view.allow_close(window, cx) {
                                 window.remove_window();
                             }
                         },
@@ -1536,21 +1637,141 @@ impl LoaderApp {
             .child(self.render_header_status())
     }
 
-    fn render_status_bar(&self) -> Div {
+    fn render_status_bar(&self, cx: &Context<Self>) -> Div {
+        let on_session = self.screen == Screen::Page(StatePage::Session);
+        let nav_enabled = !self.confirm.is_running_any() && !self.closing_bridge;
+        let session_highlight = matches!(self.probe_state, ProbeState::Live { .. })
+            || self.session.is_lifecycle_active();
+
+        let left_btn = if on_session {
+            self.compact_button(
+                "session-back-setup",
+                "‹ Setup",
+                false,
+                false,
+                nav_enabled,
+                |view, window, cx| view.set_screen(Screen::Page(StatePage::Setup), window, cx),
+                cx,
+            )
+            .h(px(22.0))
+            .px(px(0.0))
+            .border_0()
+            .bg(rgb(CANVAS))
+            .font_family(FONT_MONO)
+            .text_size(px(10.0))
+            .text_color(rgb(MUTED))
+        } else {
+            self.compact_button(
+                "open-session",
+                if self.session.is_lifecycle_active() {
+                    "SESSION ●"
+                } else {
+                    "SESSION"
+                },
+                false,
+                false,
+                nav_enabled,
+                |view, window, cx| view.open_session_page(window, cx),
+                cx,
+            )
+            .h(px(22.0))
+            .px(px(6.0))
+            .font_family(FONT_MONO)
+            .text_size(px(10.0))
+            .text_color(rgb(if session_highlight { ACCENT } else { TEXT }))
+        };
+
         row()
             .flex_none()
-            .justify_end()
+            .justify_between()
+            .gap(px(8.0))
+            .child(left_btn)
             .child(self.render_header_status())
     }
 
     fn render_footer_links(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let enabled = !self.confirm.is_running_any();
-        let mut links = row().justify_center().gap(px(4.0));
+        let enabled = !self.confirm.is_running_any() && !self.closing_bridge;
+        let on_session = self.screen == Screen::Page(StatePage::Session);
+        let session_highlight = matches!(self.probe_state, ProbeState::Live { .. })
+            || self.session.is_lifecycle_active();
 
-        for (idx, &page) in SecondaryPage::FOOTER_LINKS.iter().enumerate() {
-            if idx > 0 {
-                links = links.child(meta("·").px(px(2.0)));
-            }
+        let primary_link = if on_session {
+            div()
+                .id("footer-setup")
+                .h(px(22.0))
+                .px(px(6.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(rgb(MUTED))
+                .when(!enabled, |link| link.opacity(0.45))
+                .child("Setup")
+                .when(enabled, |link| {
+                    link.cursor_pointer()
+                        .focusable()
+                        .tab_index(0)
+                        .focus(|style| style.text_color(rgb(ACCENT)))
+                        .hover(|style| style.text_color(rgb(TEXT)))
+                        .on_key_down(cx.listener(
+                            |view, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                    view.set_screen(Screen::Page(StatePage::Setup), window, cx);
+                                }
+                            },
+                        ))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.set_screen(Screen::Page(StatePage::Setup), window, cx);
+                        }))
+                })
+        } else {
+            div()
+                .id("footer-session")
+                .h(px(22.0))
+                .px(px(6.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(rgb(if session_highlight { ACCENT } else { MUTED }))
+                .when(!enabled, |link| link.opacity(0.45))
+                .child(if self.session.is_lifecycle_active() {
+                    "Session ●"
+                } else {
+                    "Session"
+                })
+                .when(enabled, |link| {
+                    link.cursor_pointer()
+                        .focusable()
+                        .tab_index(0)
+                        .focus(|style| style.text_color(rgb(ACCENT)))
+                        .hover(|style| style.text_color(rgb(TEXT)))
+                        .on_key_down(cx.listener(
+                            |view, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                    view.open_session_page(window, cx);
+                                }
+                            },
+                        ))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_session_page(window, cx);
+                        }))
+                })
+        };
+
+        let mut links = row()
+            .justify_center()
+            .gap(px(4.0))
+            .child(primary_link);
+
+        for &page in SecondaryPage::FOOTER_LINKS {
+            links = links.child(meta("·").px(px(2.0)));
             links = links.child(
                 div()
                     .id(page.footer_id())
@@ -1647,11 +1868,16 @@ impl LoaderApp {
     }
 
     fn render_setup(&self, cx: &Context<Self>) -> Div {
+        let session_blocked = self.is_setup_blocked_by_session();
         let setup_armed = self.confirm.is_armed(MutatingAction::SetupAll);
         let setup_busy = self.confirm.is_previewing(MutatingAction::SetupAll)
             || self.confirm.is_running(MutatingAction::SetupAll);
-        let setup_disabled =
-            action_button_disabled(&self.confirm, MutatingAction::SetupAll, self.scanning_host);
+        let setup_disabled = setup_action_blocked(
+            &self.confirm,
+            MutatingAction::SetupAll,
+            self.scanning_host,
+            session_blocked,
+        );
         let setup_pending = self.confirm.is_pending_for(MutatingAction::SetupAll);
         let setup_label = if setup_busy {
             if self.confirm.is_previewing(MutatingAction::SetupAll) {
@@ -1668,8 +1894,12 @@ impl LoaderApp {
         let undo_armed = self.confirm.is_armed(MutatingAction::Revert);
         let undo_busy = self.confirm.is_previewing(MutatingAction::Revert)
             || self.confirm.is_running(MutatingAction::Revert);
-        let undo_disabled =
-            action_button_disabled(&self.confirm, MutatingAction::Revert, self.scanning_host);
+        let undo_disabled = setup_action_blocked(
+            &self.confirm,
+            MutatingAction::Revert,
+            self.scanning_host,
+            session_blocked,
+        );
         let undo_pending = self.confirm.is_pending_for(MutatingAction::Revert);
         let undo_label = if undo_busy {
             "WORKING…".to_string()
@@ -1679,7 +1909,10 @@ impl LoaderApp {
                 .to_ascii_uppercase()
         };
 
-        let notices = home_notices(self.status.as_ref(), self.confirm.armed_action());
+        let mut notices = home_notices(self.status.as_ref(), self.confirm.armed_action());
+        if session_blocked {
+            notices.push(("Session active".into(), CAUTION));
+        }
         let has_notices = !notices.is_empty();
 
         let setup_btn = self
@@ -1853,7 +2086,7 @@ impl LoaderApp {
                             false,
                             nav_enabled,
                             |view, window, cx| {
-                                if view.allow_close(cx) {
+                                if view.allow_close(window, cx) {
                                     window.remove_window();
                                 }
                             },
@@ -2447,13 +2680,14 @@ impl Render for LoaderApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_status_bar = matches!(
             self.screen,
-            Screen::Page(StatePage::Setup | StatePage::Result)
+            Screen::Page(StatePage::Setup | StatePage::Result | StatePage::Session)
         );
         let is_catalogue_root = self.screen == Screen::Page(StatePage::Catalogue);
         let show_footer_links = matches!(self.screen, Screen::Page(_));
         let screen_body = match self.screen {
             Screen::Page(StatePage::Setup) => self.render_setup(cx),
             Screen::Page(StatePage::Result) => self.render_result(cx),
+            Screen::Page(StatePage::Session) => self.render_session(cx),
             Screen::Page(StatePage::Catalogue)
             | Screen::Secondary {
                 page: SecondaryPage::Catalogue,
@@ -2492,6 +2726,7 @@ impl Render for LoaderApp {
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
             .on_action(cx.listener(Self::on_refresh_host))
+            .on_action(cx.listener(Self::on_quit_app))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if view.screen.is_catalogue()
                     && view.catalogue.view == CatalogueView::Selection
@@ -2507,7 +2742,7 @@ impl Render for LoaderApp {
             }))
             .child(self.render_brand_bar(cx))
             .when(show_status_bar, |shell| {
-                shell.child(self.render_status_bar())
+                shell.child(self.render_status_bar(cx))
             })
             .when(is_catalogue_root, |shell| {
                 shell.child(self.render_catalogue_root_header())
@@ -2522,11 +2757,11 @@ impl Render for LoaderApp {
     }
 }
 
-fn column() -> Div {
+pub(crate) fn column() -> Div {
     div().flex().flex_col().min_w_0()
 }
 
-fn row() -> Div {
+pub(crate) fn row() -> Div {
     div().flex().items_center().min_w_0()
 }
 
@@ -2534,14 +2769,14 @@ fn muted(text: impl Into<SharedString>) -> Div {
     message(text, MUTED)
 }
 
-fn message(text: impl Into<SharedString>, color: u32) -> Div {
+pub(crate) fn message(text: impl Into<SharedString>, color: u32) -> Div {
     div()
         .text_size(px(12.0))
         .text_color(rgb(color))
         .child(text.into())
 }
 
-fn meta(text: impl Into<SharedString>) -> Div {
+pub(crate) fn meta(text: impl Into<SharedString>) -> Div {
     div()
         .font_family(FONT_MONO)
         .text_size(px(10.0))
@@ -2553,7 +2788,7 @@ fn block(label: &'static str) -> Div {
     column().gap(px(6.0)).child(meta(label))
 }
 
-fn badge(text: impl Into<SharedString>, color: u32) -> Div {
+pub(crate) fn badge(text: impl Into<SharedString>, color: u32) -> Div {
     div()
         .flex_none()
         .px(px(5.0))
@@ -2739,6 +2974,15 @@ fn action_button_disabled(
     scanning_host: bool,
 ) -> bool {
     scanning_host || confirm.is_previewing(action) || confirm.is_running_any()
+}
+
+fn setup_action_blocked(
+    confirm: &InlineConfirm,
+    action: MutatingAction,
+    scanning_host: bool,
+    lifecycle_active: bool,
+) -> bool {
+    lifecycle_active || action_button_disabled(confirm, action, scanning_host)
 }
 
 fn home_notices(
@@ -4963,6 +5207,34 @@ mod tests {
                 !cat_prod.contains(removed_prose),
                 "catalogue.rs production code must not retain removed prose `{removed_prose}`"
             );
+        }
+    }
+
+    #[test]
+    fn session_page_navigation_and_active_lifecycle_setup_guard() {
+        let session_screen = Screen::Page(StatePage::Session);
+        assert_eq!(session_screen.state_page(), StatePage::Session);
+        assert!(!session_screen.is_catalogue());
+        assert_eq!(session_screen.return_to_flow_start(), Screen::Page(StatePage::Setup));
+
+        for &secondary in SecondaryPage::FOOTER_LINKS {
+            let opened = session_screen.open_secondary(secondary);
+            assert_eq!(
+                opened,
+                Screen::Secondary {
+                    page: secondary,
+                    return_to: StatePage::Session,
+                }
+            );
+            assert_eq!(opened.return_to_state_page(), session_screen);
+            assert_eq!(screen_after_escape(opened, false), session_screen);
+        }
+
+        // Active lifecycle blocks both Setup and Undo even when host scan is complete and idle.
+        let confirm = InlineConfirm::new();
+        for action in [MutatingAction::SetupAll, MutatingAction::Revert] {
+            assert!(!setup_action_blocked(&confirm, action, false, false));
+            assert!(setup_action_blocked(&confirm, action, false, true));
         }
     }
 }

@@ -9,8 +9,9 @@ use core::fmt;
 use core::mem::{align_of, size_of};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_INVALID_HANDLE, ERROR_NO_MORE_FILES, FILETIME,
-    HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
@@ -181,6 +182,76 @@ pub struct ProcessEntry {
     pub parent_pid: u32,
     /// Executable file name (`PROCESSENTRY32W::szExeFile`).
     pub name: String,
+}
+
+/// Observed execution architecture for an enumerated or inspected process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessArchitecture {
+    /// Native 64-bit x64 process (`IsWow64Process == FALSE`).
+    X64,
+    /// 32-bit process running under WOW64 (`IsWow64Process == TRUE`).
+    Wow64,
+    /// Architecture could not be queried (for example, query access was denied).
+    Unknown,
+}
+
+impl ProcessArchitecture {
+    /// Stable lowercase token for CLI/bridge output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X64 => "x64",
+            Self::Wow64 => "wow64",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Session-access probe hint for an enumerated or inspected process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessAccessHint {
+    /// `OpenProcess(TARGET_SESSION_ACCESS)` succeeded.
+    Ok,
+    /// `OpenProcess(TARGET_SESSION_ACCESS)` failed with `ERROR_ACCESS_DENIED`.
+    Denied { win32_error: u32 },
+    /// `OpenProcess(TARGET_SESSION_ACCESS)` failed with another Win32 error.
+    Error { win32_error: u32 },
+}
+
+impl ProcessAccessHint {
+    /// Stable lowercase token for CLI/bridge output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Denied { .. } => "denied",
+            Self::Error { .. } => "error",
+        }
+    }
+
+    /// Returns the underlying Win32 error code when access was not `Ok`.
+    #[inline]
+    pub const fn win32_error(self) -> Option<u32> {
+        match self {
+            Self::Ok => None,
+            Self::Denied { win32_error } | Self::Error { win32_error } => Some(win32_error),
+        }
+    }
+}
+
+/// Read-only inspected metadata for a running process suitable for GUI attach pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedProcess {
+    /// Process ID (`PROCESSENTRY32W::th32ProcessID`).
+    pub pid: u32,
+    /// Parent process ID (`PROCESSENTRY32W::th32ParentProcessID`).
+    pub parent_pid: u32,
+    /// Executable file name (`PROCESSENTRY32W::szExeFile`).
+    pub name: String,
+    /// Observed process architecture (`x64`, `wow64`, or `unknown`).
+    pub arch: ProcessArchitecture,
+    /// Session-access probe hint (`ok`, `denied`, or `error`).
+    pub access: ProcessAccessHint,
 }
 
 /// Owned metadata for a single module loaded in a target process.
@@ -847,6 +918,146 @@ pub fn enumerate_processes_with<B: ProcessBackend + ?Sized>(
     Ok(processes)
 }
 
+/// Probes read-only session access and x64/WOW64 architecture for `pid` against `backend`,
+/// closing any temporary handle immediately before returning.
+pub fn inspect_process_access_and_arch_with<B: ProcessBackend + ?Sized>(
+    backend: &B,
+    pid: u32,
+) -> (ProcessArchitecture, ProcessAccessHint) {
+    if pid == 0 {
+        return (
+            ProcessArchitecture::Unknown,
+            ProcessAccessHint::Error {
+                win32_error: ERROR_INVALID_PARAMETER,
+            },
+        );
+    }
+
+    let session_raw = backend.open_process(TARGET_SESSION_ACCESS, false, pid);
+    if is_valid_os_handle(session_raw) {
+        let guard = OwnedSnapshotHandle {
+            handle: session_raw,
+            backend,
+        };
+        let mut is_wow64: BOOL = 0;
+        // SAFETY: `guard.as_raw()` is an open process handle acquired from `backend`.
+        let ok = unsafe { backend.is_wow64_process(guard.as_raw(), &mut is_wow64) };
+        let arch = if ok == 0 {
+            ProcessArchitecture::Unknown
+        } else if is_wow64 == 0 {
+            ProcessArchitecture::X64
+        } else {
+            ProcessArchitecture::Wow64
+        };
+        return (arch, ProcessAccessHint::Ok);
+    }
+
+    let err = backend.get_last_error();
+    let access = if err == ERROR_ACCESS_DENIED {
+        ProcessAccessHint::Denied { win32_error: err }
+    } else {
+        ProcessAccessHint::Error { win32_error: err }
+    };
+    if err == ERROR_INVALID_PARAMETER {
+        return (ProcessArchitecture::Unknown, access);
+    }
+
+    let query_raw = backend.open_process(TARGET_QUERY_ACCESS, false, pid);
+    if is_valid_os_handle(query_raw) {
+        let guard = OwnedSnapshotHandle {
+            handle: query_raw,
+            backend,
+        };
+        let mut is_wow64: BOOL = 0;
+        // SAFETY: `guard.as_raw()` is an open process handle acquired from `backend`.
+        let ok = unsafe { backend.is_wow64_process(guard.as_raw(), &mut is_wow64) };
+        let arch = if ok == 0 {
+            ProcessArchitecture::Unknown
+        } else if is_wow64 == 0 {
+            ProcessArchitecture::X64
+        } else {
+            ProcessArchitecture::Wow64
+        };
+        return (arch, access);
+    }
+
+    (ProcessArchitecture::Unknown, access)
+}
+
+/// Enumerates running processes via Toolhelp (`TH32CS_SNAPPROCESS`), optionally filtering by
+/// case-insensitive name substring or exact decimal PID, and probes architecture (`x64`/`wow64`/
+/// `unknown`) and session-access hints (`ok`/`denied`/`error`) using the active backend.
+///
+/// When `include_wow64` is `false`, confirmed 32-bit WOW64 processes are excluded so the output
+/// focuses on native x64 attach candidates (while still retaining processes whose architecture
+/// could not be queried due to `ERROR_ACCESS_DENIED` so pickers can surface denied hints).
+pub fn enumerate_inspected_processes(
+    filter: Option<&str>,
+    include_wow64: bool,
+) -> Result<Vec<InspectedProcess>, ProcessError> {
+    let backend = acquire_backend();
+    #[cfg(not(test))]
+    {
+        enumerate_inspected_processes_with(&backend, filter, include_wow64)
+    }
+    #[cfg(test)]
+    {
+        enumerate_inspected_processes_with(backend.as_ref(), filter, include_wow64)
+    }
+}
+
+/// Enumerates and inspects running processes against an explicit [`ProcessBackend`].
+pub fn enumerate_inspected_processes_with<B: ProcessBackend + ?Sized>(
+    backend: &B,
+    filter: Option<&str>,
+    include_wow64: bool,
+) -> Result<Vec<InspectedProcess>, ProcessError> {
+    let entries = enumerate_processes_with(backend)?;
+    let filter_lc = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut results = Vec::new();
+    for entry in entries {
+        if entry.pid == 0 {
+            continue;
+        }
+        if let Some(ref pat) = filter_lc {
+            let name_match = entry.name.to_ascii_lowercase().contains(pat);
+            let pid_match = entry.pid.to_string() == *pat;
+            if !name_match && !pid_match {
+                continue;
+            }
+        }
+
+        let (arch, access) = inspect_process_access_and_arch_with(backend, entry.pid);
+        if matches!(
+            access,
+            ProcessAccessHint::Error {
+                win32_error: ERROR_INVALID_PARAMETER,
+            }
+        ) {
+            // Process exited between snapshot capture and handle probe.
+            continue;
+        }
+        if !include_wow64 && arch == ProcessArchitecture::Wow64 {
+            continue;
+        }
+
+        results.push(InspectedProcess {
+            pid: entry.pid,
+            parent_pid: entry.parent_pid,
+            name: entry.name,
+            arch,
+            access,
+        });
+    }
+
+    results.sort_by_key(|p| p.pid);
+    Ok(results)
+}
+
 /// Resolves a unique running process PID by case-insensitive executable name (accepting either
 /// `"foo.exe"` or `"foo"` when no dot is present) using the active backend.
 pub fn find_pid_by_name(name: &str) -> Result<u32, ProcessError> {
@@ -990,9 +1201,11 @@ mod tests {
 
     use super::test_backend::{ABSENT_BACKEND_PANIC, with_backend, with_mock};
     use super::{
-        DEFAULT_MODULE_SNAPSHOT_FLAGS, MAX_SNAPSHOT_ATTEMPTS, OwnedProcessHandle, ProcessBackend,
-        ProcessEntry, ProcessError, ProcessModule, TARGET_QUERY_ACCESS, TARGET_SESSION_ACCESS,
-        current_pid, enumerate_modules, enumerate_processes, find_module, find_pid_by_name,
+        DEFAULT_MODULE_SNAPSHOT_FLAGS, InspectedProcess, MAX_SNAPSHOT_ATTEMPTS, OwnedProcessHandle,
+        ProcessAccessHint, ProcessArchitecture, ProcessBackend, ProcessEntry, ProcessError,
+        ProcessModule, TARGET_QUERY_ACCESS, TARGET_SESSION_ACCESS, current_pid,
+        enumerate_inspected_processes, enumerate_modules, enumerate_processes, find_module,
+        find_pid_by_name,
     };
 
     const FAKE_PROC_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x1004);
@@ -1725,5 +1938,159 @@ mod tests {
             mock.state.borrow().closed_handles,
             vec![FAKE_PROC_HANDLE.addr()]
         );
+    }
+
+    #[test]
+    fn enumerate_inspected_processes_filters_wow64_and_reports_access_hints() {
+        let seed_snapshot = |mock: &MockProcessBackend| {
+            let mut st = mock.state.borrow_mut();
+            st.snapshot_results.push_back((FAKE_SNAP_HANDLE, 0));
+            st.processes.push_back(Ok(MockProcessRow {
+                pid: 0,
+                parent_pid: 0,
+                name: "[System Process]".to_owned(),
+            }));
+            st.processes.push_back(Ok(MockProcessRow {
+                pid: 5000,
+                parent_pid: 4,
+                name: "ProtectedX64.exe".to_owned(),
+            }));
+            st.processes.push_back(Ok(MockProcessRow {
+                pid: 3000,
+                parent_pid: 1000,
+                name: "OldGame32.exe".to_owned(),
+            }));
+            st.processes.push_back(Ok(MockProcessRow {
+                pid: 2000,
+                parent_pid: 1000,
+                name: "TargetApp.exe".to_owned(),
+            }));
+            st.processes.push_back(Ok(MockProcessRow {
+                pid: 6000,
+                parent_pid: 4,
+                name: "OpaquePpl.exe".to_owned(),
+            }));
+            st.processes.push_back(Ok(MockProcessRow {
+                pid: 7000,
+                parent_pid: 1000,
+                name: "Vanished.exe".to_owned(),
+            }));
+        };
+
+        // 1. Default (`include_wow64 = false`) excludes PID 0, confirmed WOW64, and vanished PIDs,
+        //    retains native x64 (ok & denied) and unknown-arch access-denied entries, sorted by PID.
+        let mock = MockProcessBackend::new();
+        seed_snapshot(&mock);
+        {
+            let mut st = mock.state.borrow_mut();
+            // PID 5000: session denied (5), query ok -> IsWow64Process = FALSE (x64)
+            st.open_results
+                .push_back((core::ptr::null_mut(), ERROR_ACCESS_DENIED));
+            st.open_results
+                .push_back((core::ptr::without_provenance_mut(0x5000), 0));
+            st.wow64_results.push_back((1, 0, 0));
+            // PID 3000: session ok -> IsWow64Process = TRUE (wow64, excluded by default)
+            st.open_results
+                .push_back((core::ptr::without_provenance_mut(0x3000), 0));
+            st.wow64_results.push_back((1, 1, 0));
+            // PID 2000: session ok -> IsWow64Process = FALSE (x64)
+            st.open_results
+                .push_back((core::ptr::without_provenance_mut(0x2000), 0));
+            st.wow64_results.push_back((1, 0, 0));
+            // PID 6000: session denied (5), query denied (5) -> arch=Unknown, access=Denied
+            st.open_results
+                .push_back((core::ptr::null_mut(), ERROR_ACCESS_DENIED));
+            st.open_results
+                .push_back((core::ptr::null_mut(), ERROR_ACCESS_DENIED));
+            // PID 7000: session ERROR_INVALID_PARAMETER (87) -> skipped as vanished
+            st.open_results
+                .push_back((core::ptr::null_mut(), ERROR_INVALID_PARAMETER));
+        }
+
+        with_backend(Rc::new(mock.clone()), || {
+            let procs = enumerate_inspected_processes(None, false).expect("inspect procs");
+            assert_eq!(
+                procs,
+                vec![
+                    InspectedProcess {
+                        pid: 2000,
+                        parent_pid: 1000,
+                        name: "TargetApp.exe".to_owned(),
+                        arch: ProcessArchitecture::X64,
+                        access: ProcessAccessHint::Ok,
+                    },
+                    InspectedProcess {
+                        pid: 5000,
+                        parent_pid: 4,
+                        name: "ProtectedX64.exe".to_owned(),
+                        arch: ProcessArchitecture::X64,
+                        access: ProcessAccessHint::Denied {
+                            win32_error: ERROR_ACCESS_DENIED,
+                        },
+                    },
+                    InspectedProcess {
+                        pid: 6000,
+                        parent_pid: 4,
+                        name: "OpaquePpl.exe".to_owned(),
+                        arch: ProcessArchitecture::Unknown,
+                        access: ProcessAccessHint::Denied {
+                            win32_error: ERROR_ACCESS_DENIED,
+                        },
+                    },
+                ]
+            );
+        });
+        // Every opened handle (snapshot + 3 valid process handles) was closed deterministically.
+        assert_eq!(
+            mock.state.borrow().closed_handles,
+            vec![FAKE_SNAP_HANDLE.addr(), 0x5000, 0x3000, 0x2000]
+        );
+
+        // 2. Substring filter runs before probing and `include_wow64 = true` includes WOW64 rows.
+        let mock2 = MockProcessBackend::new();
+        seed_snapshot(&mock2);
+        {
+            let mut st = mock2.state.borrow_mut();
+            st.open_results
+                .push_back((core::ptr::without_provenance_mut(0x3004), 0));
+            st.wow64_results.push_back((1, 1, 0));
+        }
+        with_backend(Rc::new(mock2.clone()), || {
+            let procs = enumerate_inspected_processes(Some("oldgame"), true).expect("filter");
+            assert_eq!(
+                procs,
+                vec![InspectedProcess {
+                    pid: 3000,
+                    parent_pid: 1000,
+                    name: "OldGame32.exe".to_owned(),
+                    arch: ProcessArchitecture::Wow64,
+                    access: ProcessAccessHint::Ok,
+                }]
+            );
+        });
+        assert_eq!(
+            mock2.state.borrow().open_calls,
+            vec![(TARGET_SESSION_ACCESS, false, 3000)]
+        );
+        assert_eq!(
+            mock2.state.borrow().closed_handles,
+            vec![FAKE_SNAP_HANDLE.addr(), 0x3004]
+        );
+
+        // 3. Exact PID filter matches numeric PIDs.
+        let mock3 = MockProcessBackend::new();
+        seed_snapshot(&mock3);
+        {
+            let mut st = mock3.state.borrow_mut();
+            st.open_results
+                .push_back((core::ptr::without_provenance_mut(0x2004), 0));
+            st.wow64_results.push_back((1, 0, 0));
+        }
+        with_backend(Rc::new(mock3.clone()), || {
+            let procs = enumerate_inspected_processes(Some("2000"), false).expect("pid filter");
+            assert_eq!(procs.len(), 1);
+            assert_eq!(procs[0].pid, 2000);
+            assert_eq!(procs[0].name, "TargetApp.exe");
+        });
     }
 }

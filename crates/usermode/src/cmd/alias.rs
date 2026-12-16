@@ -45,6 +45,42 @@ where
     out
 }
 
+/// Compiles an [`AliasMap`] exposing `b"current_cr3" -> kernel_cr3`, `b"user_cr3" -> user_cr3`,
+/// and all borrowed `(module_name, module_base, exports)` entries in supplied order with
+/// first-seen (`emplace`) precedence.
+pub fn compile_with_user_cr3<'m, 'e, M, E>(
+    kernel_cr3: u64,
+    user_cr3: u64,
+    modules: M,
+) -> AliasMap
+where
+    M: IntoIterator<Item = (&'m [u8], u64, E)>,
+    E: IntoIterator<Item = (&'e [u8], u64)>,
+{
+    let mut out = AliasMap::new();
+    out.entry(b"current_cr3".to_vec()).or_insert(kernel_cr3);
+    out.entry(b"user_cr3".to_vec()).or_insert(user_cr3);
+
+    for (module_name, module_base, exports) in modules {
+        out.entry(module_name.to_vec()).or_insert(module_base);
+
+        for (export_name, address) in exports {
+            let mut key = Vec::with_capacity(
+                module_name
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(export_name.len()),
+            );
+            key.extend_from_slice(module_name);
+            key.push(b'!');
+            key.extend_from_slice(export_name);
+            out.entry(key).or_insert(address);
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -541,5 +577,34 @@ mod tests {
             (b"empty_exports.sys".to_vec(), 0xFFFF_F800_0300_0000),
         ]);
         assert_eq!(got_from_hashmaps, expected_from_hashmaps);
+    }
+
+    #[test]
+    fn compile_with_user_cr3_exposes_kernel_as_current_cr3_and_user_cr3_with_first_wins() {
+        let kernel_cr3 = 0x0000_0001_4455_6000u64;
+        let user_cr3 = 0x0000_0001_1111_0001u64;
+        let got = super::compile_with_user_cr3(
+            kernel_cr3,
+            user_cr3,
+            [
+                (b"current_cr3".as_slice(), 0xDEAD, Vec::new()),
+                (b"user_cr3".as_slice(), 0xBEEF, Vec::new()),
+                (
+                    b"ntoskrnl.exe".as_slice(),
+                    0xFFFF_F800_0100_0000,
+                    vec![(b"NtClose".as_slice(), 0xFFFF_F800_0100_1234)],
+                ),
+            ],
+        );
+        assert_eq!(got.get(b"current_cr3".as_slice()), Some(&kernel_cr3));
+        assert_eq!(got.get(b"user_cr3".as_slice()), Some(&user_cr3));
+        assert_eq!(
+            got.get(b"ntoskrnl.exe".as_slice()),
+            Some(&0xFFFF_F800_0100_0000)
+        );
+        assert_eq!(
+            got.get(b"ntoskrnl.exe!NtClose".as_slice()),
+            Some(&0xFFFF_F800_0100_1234)
+        );
     }
 }

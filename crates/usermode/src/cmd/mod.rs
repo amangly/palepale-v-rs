@@ -14,6 +14,8 @@ use std::any::Any;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use shared::log::{LogEntry, RING_CAPACITY};
 
@@ -21,12 +23,13 @@ use crate::arch::PAGE_SIZE;
 use crate::hook::HookManager;
 use crate::hook::arena::HookArena;
 use crate::nt::launch::LaunchSpec;
-use crate::nt::process::ProcessModule;
+use crate::nt::process::{InspectedProcess, ProcessModule};
 use crate::sys::kernel::KernelState;
 use crate::sys::lifecycle::{
-    AttachTarget, LifecycleController, LifecycleEvent, LifecyclePhase, LifecyclePolicy,
-    LifecycleSnapshot, LifecycleTeardownReport, LoadedModuleReady, ModuleLoadSpec,
-    format_sha256_hex,
+    AttachDryRunPlan, AttachTarget, CancelTrigger, LaunchDryRunPlan, LifecycleController,
+    LifecycleErrorMeta, LifecycleEvent, LifecyclePhase, LifecyclePolicy, LifecycleSnapshot,
+    LifecycleTeardownReport, LoadDryRunPlan, LoadedModuleReady, ModuleLoadSpec,
+    SharedLifecycleCancel, format_sha256_hex,
 };
 use crate::sys::session::{
     InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionError, SessionManager, SessionStatus,
@@ -34,8 +37,10 @@ use crate::sys::session::{
 };
 
 use self::lifecycle::{
-    format_lifecycle_event, format_lifecycle_phase, format_wait_outcome, parse_lcattach,
-    parse_lclaunch, parse_lcload,
+    LifecycleCommandError, extract_win32_error, format_attach_dry_run_plan,
+    format_inspected_process, format_launch_dry_run_plan, format_lifecycle_event,
+    format_lifecycle_phase, format_load_dry_run_plan, format_wait_outcome, parse_lcattach,
+    parse_lclaunch, parse_lcload, parse_lcprocs,
 };
 use self::session::{
     MAX_CLI_MEM_OP_SIZE, SessionListKind, SessionOpenTarget, SessionWriteSource,
@@ -121,17 +126,45 @@ pub trait CommandBackend {
         spec: &LaunchSpec,
         policy: LifecyclePolicy,
         attach_timeout_ms: u32,
-    ) -> Result<LifecycleSnapshot, String>;
+    ) -> Result<LifecycleSnapshot, LifecycleCommandError>;
     fn lifecycle_attach(
         &mut self,
         target: &AttachTarget,
         attach_timeout_ms: u32,
-    ) -> Result<LifecycleSnapshot, String>;
-    fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String>;
+    ) -> Result<LifecycleSnapshot, LifecycleCommandError>;
+    fn lifecycle_load(
+        &mut self,
+        spec: &ModuleLoadSpec,
+    ) -> Result<LoadedModuleReady, LifecycleCommandError>;
+    fn lifecycle_dry_run_launch(
+        &self,
+        spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LaunchDryRunPlan, LifecycleCommandError>;
+    fn lifecycle_dry_run_attach(
+        &self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<AttachDryRunPlan, LifecycleCommandError>;
+    fn lifecycle_dry_run_load(
+        &self,
+        spec: &ModuleLoadSpec,
+    ) -> Result<LoadDryRunPlan, LifecycleCommandError>;
+    fn lifecycle_procs(
+        &self,
+        filter: Option<&str>,
+        include_all: bool,
+    ) -> Result<Vec<InspectedProcess>, LifecycleCommandError>;
     fn lifecycle_snapshot(&self) -> LifecycleSnapshot;
     fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent>;
     fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport;
-    fn lifecycle_cancel(&mut self) -> Result<(), String>;
+    fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError>;
+    /// Optional thread-safe cancel coordinator allowing `--bridge`'s stdin reader thread to
+    /// signal `lccancel` immediately while a blocking lifecycle command executes.
+    fn lifecycle_shared_cancel(&self) -> Option<SharedLifecycleCancel> {
+        None
+    }
     fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String>;
     fn write_file_bytes(&mut self, path: &Path, data: &[u8]) -> Result<(), String>;
     fn write_stdout(&mut self, bytes: &[u8]);
@@ -202,9 +235,9 @@ impl CommandBackend for NativeBackend<'_> {
     }
 
     fn phys_copy(&mut self, src_phys: u64, dest_phys: u64, size: u64) -> bool {
-        // SAFETY: Forwarded from `NativeBackend::new` caller contract; local `<= 8`-byte
-        // stack buffers are initialized, 8-byte aligned, and have exposed provenance.
-        unsafe { crate::hypercall::phys_copy(src_phys, dest_phys, size) }
+        // SAFETY: Forwarded from `NativeBackend::new` caller contract; routes strictly
+        // through guarded `HcType::MemRead` + `HcType::MemWrite` (`MEM_OP_FLAG_PHYSICAL`).
+        unsafe { crate::hypercall::mem_copy_phys(src_phys, dest_phys, size) }
     }
 
     fn virt_copy(
@@ -215,9 +248,9 @@ impl CommandBackend for NativeBackend<'_> {
         dest_va: u64,
         size: u64,
     ) -> bool {
-        // SAFETY: Forwarded from `NativeBackend::new` caller contract; local `<= 8`-byte
-        // stack buffers are initialized, 8-byte aligned, and have exposed provenance.
-        unsafe { crate::hypercall::virt_copy(src_cr3, src_va, dest_cr3, dest_va, size) }
+        // SAFETY: Forwarded from `NativeBackend::new` caller contract; routes strictly
+        // through guarded `HcType::MemRead` + `HcType::MemWrite`.
+        unsafe { crate::hypercall::mem_copy_virt(src_cr3, src_va, dest_cr3, dest_va, size) }
     }
 
     fn hide_page(&mut self, target_gpa: u64) -> bool {
@@ -231,11 +264,10 @@ impl CommandBackend for NativeBackend<'_> {
     }
 
     fn flush_logs(&mut self, out: &mut [LogEntry]) -> usize {
-        let count = u16::try_from(out.len()).unwrap_or(u16::MAX);
-        let ptr = out.as_mut_ptr();
-        // SAFETY: `out` is a live, 8-byte-aligned, zero-initialized slice of `LogEntry`
-        // with `usize::from(count) <= out.len()`, and the caller upholds the hypervisor contract.
-        unsafe { crate::hypercall::flush_logs(ptr, count) }
+        // SAFETY: `out` is a live, 8-byte-aligned, zero-initialized normal usermode slice of
+        // `LogEntry`; `flush_logs_slice` pre-touches every 4 KiB page before issuing the
+        // hypercall, and the caller upholds the hypervisor contract.
+        unsafe { crate::hypercall::flush_logs_slice(out) }
     }
 
     fn parse_modules(&mut self) {
@@ -432,28 +464,70 @@ impl CommandBackend for NativeBackend<'_> {
         spec: &LaunchSpec,
         policy: LifecyclePolicy,
         attach_timeout_ms: u32,
-    ) -> Result<LifecycleSnapshot, String> {
+    ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
         let _ = self.lifecycle.reset_if_closed();
         self.lifecycle
             .launch_and_establish(self.kernel, spec, policy, attach_timeout_ms)
-            .map_err(|e| e.to_string())
+            .map_err(LifecycleCommandError::from)
     }
 
     fn lifecycle_attach(
         &mut self,
         target: &AttachTarget,
         attach_timeout_ms: u32,
-    ) -> Result<LifecycleSnapshot, String> {
+    ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
         let _ = self.lifecycle.reset_if_closed();
         self.lifecycle
             .attach_and_establish(self.kernel, target, attach_timeout_ms)
-            .map_err(|e| e.to_string())
+            .map_err(LifecycleCommandError::from)
     }
 
-    fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String> {
+    fn lifecycle_load(
+        &mut self,
+        spec: &ModuleLoadSpec,
+    ) -> Result<LoadedModuleReady, LifecycleCommandError> {
         self.lifecycle
             .load_and_await_ready(spec)
-            .map_err(|e| e.to_string())
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_dry_run_launch(
+        &self,
+        spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+        self.lifecycle
+            .dry_run_launch(spec, policy, attach_timeout_ms)
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_dry_run_attach(
+        &self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+        self.lifecycle
+            .dry_run_attach(target, attach_timeout_ms)
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_dry_run_load(
+        &self,
+        spec: &ModuleLoadSpec,
+    ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+        self.lifecycle
+            .dry_run_load(spec)
+            .map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_procs(
+        &self,
+        filter: Option<&str>,
+        include_all: bool,
+    ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+        crate::nt::process::enumerate_inspected_processes(filter, include_all)
+            .map_err(LifecycleCommandError::from)
     }
 
     fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
@@ -468,11 +542,15 @@ impl CommandBackend for NativeBackend<'_> {
         self.lifecycle.teardown()
     }
 
-    fn lifecycle_cancel(&mut self) -> Result<(), String> {
+    fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
         let Some(handle) = self.lifecycle.cancel_handle() else {
-            return Err("no active lifecycle to cancel".to_string());
+            return Err(LifecycleCommandError::no_active_lifecycle());
         };
-        handle.cancel().map_err(|e| e.to_string())
+        handle.cancel().map_err(LifecycleCommandError::from)
+    }
+
+    fn lifecycle_shared_cancel(&self) -> Option<SharedLifecycleCancel> {
+        Some(self.lifecycle.shared_cancel())
     }
 
     fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
@@ -499,10 +577,12 @@ impl CommandBackend for NativeBackend<'_> {
     }
 }
 
-/// Compiles an [`alias::AliasMap`] from `kernel.curr_cr3` and `kernel.modules_list`.
+/// Compiles an [`alias::AliasMap`] from `kernel.kernel_cr3` (as `current_cr3`),
+/// `kernel.user_cr3` (as `user_cr3`), and `kernel.modules_list`.
 pub fn compile_aliases(kernel: &KernelState) -> alias::AliasMap {
-    alias::compile(
-        kernel.curr_cr3,
+    alias::compile_with_user_cr3(
+        kernel.kernel_cr3,
+        kernel.user_cr3,
         kernel.modules_list.iter().map(|(name, info)| {
             (
                 name.as_slice(),
@@ -704,10 +784,11 @@ enum SubcommandKind {
     LcEvents,
     LcTeardown,
     LcCancel,
+    LcProcs,
 }
 
 impl SubcommandKind {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 39] = [
         Self::Rgpm,
         Self::Wgpm,
         Self::Cgpm,
@@ -746,6 +827,7 @@ impl SubcommandKind {
         Self::LcEvents,
         Self::LcTeardown,
         Self::LcCancel,
+        Self::LcProcs,
     ];
 
     const SESSION_ALL: [Self; 13] = [
@@ -764,7 +846,7 @@ impl SubcommandKind {
         Self::Slist,
     ];
 
-    const LIFECYCLE_ALL: [Self; 7] = [
+    const LIFECYCLE_ALL: [Self; 8] = [
         Self::LcLaunch,
         Self::LcAttach,
         Self::LcLoad,
@@ -772,6 +854,7 @@ impl SubcommandKind {
         Self::LcEvents,
         Self::LcTeardown,
         Self::LcCancel,
+        Self::LcProcs,
     ];
 
     fn from_str_ignore_case(s: &str) -> Option<Self> {
@@ -870,9 +953,26 @@ impl SubcommandKind {
             Some(Self::LcTeardown)
         } else if s.eq_ignore_ascii_case("lccancel") {
             Some(Self::LcCancel)
+        } else if s.eq_ignore_ascii_case("lcprocs") || s.eq_ignore_ascii_case("lcps") {
+            Some(Self::LcProcs)
         } else {
             None
         }
+    }
+
+    const fn is_lifecycle(self) -> bool {
+        matches!(
+            self,
+            Self::Lifecycle
+                | Self::LcLaunch
+                | Self::LcAttach
+                | Self::LcLoad
+                | Self::LcPhase
+                | Self::LcEvents
+                | Self::LcTeardown
+                | Self::LcCancel
+                | Self::LcProcs
+        )
     }
 
     const fn name(self) -> &'static str {
@@ -915,6 +1015,7 @@ impl SubcommandKind {
             Self::LcEvents => "lcevents",
             Self::LcTeardown => "lcteardown",
             Self::LcCancel => "lccancel",
+            Self::LcProcs => "lcprocs",
         }
     }
 
@@ -971,7 +1072,8 @@ impl SubcommandKind {
             Self::LcPhase => "show current lifecycle phase and status snapshot (aliases: lcstatus, lcsnapshot, lcinfo)",
             Self::LcEvents => "drain and display pending lifecycle events (aliases: lcpoll, lcev)",
             Self::LcTeardown => "tear down lifecycle controller and report results idempotently (aliases: teardown, lcclose)",
-            Self::LcCancel => "cancel a pending lifecycle module-readiness wait",
+            Self::LcCancel => "cancel a pending lifecycle launch/attach/ready wait",
+            Self::LcProcs => "enumerate native x64 running processes with access hints (alias: lcps)",
         }
     }
 
@@ -1020,21 +1122,22 @@ impl SubcommandKind {
             Self::Sunload => "sunload <module_name_or_path> [--timeout <ms>] [--hijack <tid>]",
             Self::Slist => "slist [sessions|allocs|regions|modules|loaded|all]",
             Self::Lifecycle => {
-                "lifecycle <launch|attach|load|phase|status|events|teardown|cancel> [args...]"
+                "lifecycle <launch|attach|load|phase|status|events|teardown|cancel|procs> [args...]"
             }
             Self::LcLaunch => {
-                "lclaunch <exe_path> [args...] [--timeout <ms>] [--cwd <dir>] [--stop-timeout <ms>] [--exit-code <code>] [--terminate-on-close | --detach-on-close] [--no-job] [--new-console] [-- <child_args...>]"
+                "lclaunch <exe_path> [args...] [--timeout <ms>] [--cwd <dir>] [--stop-timeout <ms>] [--exit-code <code>] [--terminate-on-close | --detach-on-close] [--no-job] [--new-console] [--dry-run] [-- <child_args...>]"
             }
             Self::LcAttach => {
-                "lcattach <pid|process_name> [--timeout <ms>] | lcattach --name <process_name> [--timeout <ms>] | lcattach --pid <pid> [--timeout <ms>]"
+                "lcattach <pid|process_name> [--timeout <ms>] [--dry-run] | lcattach --name <process_name> [--timeout <ms>] [--dry-run] | lcattach --pid <pid> [--timeout <ms>] [--dry-run]"
             }
             Self::LcLoad => {
-                "lcload <dll_path> [--sha256 <hex64>] [--ready-timeout <ms> | --timeout <ms>] [--load-timeout <ms>] [--ready-event <name>] [--stop-event <name>] [--hijack <tid>]"
+                "lcload <dll_path> [--sha256 <hex64>] [--ready-timeout <ms> | --timeout <ms>] [--load-timeout <ms>] [--ready-event <name>] [--stop-event <name>] [--hijack <tid>] [--no-ready-wait] [--dry-run]"
             }
             Self::LcPhase => "lcphase",
             Self::LcEvents => "lcevents",
             Self::LcTeardown => "lcteardown",
             Self::LcCancel => "lccancel",
+            Self::LcProcs => "lcprocs [filter] [--filter <pattern>] [--all]",
         }
     }
 }
@@ -1159,18 +1262,25 @@ enum ParsedCommand {
         spec: LaunchSpec,
         policy: LifecyclePolicy,
         attach_timeout_ms: u32,
+        dry_run: bool,
     },
     LcAttach {
         target: AttachTarget,
         attach_timeout_ms: u32,
+        dry_run: bool,
     },
     LcLoad {
         spec: ModuleLoadSpec,
+        dry_run: bool,
     },
     LcPhase,
     LcEvents,
     LcTeardown,
     LcCancel,
+    LcProcs {
+        filter: Option<String>,
+        include_all: bool,
+    },
 }
 
 fn extract_positionals<'a>(sub: &str, args: &'a [String]) -> Result<Option<Vec<&'a str>>, String> {
@@ -1704,6 +1814,11 @@ fn parse_subcommand_kind(
                 parse_subcommand_kind(SubcommandKind::LcTeardown, rest, aliases)
             } else if action.eq_ignore_ascii_case("cancel") {
                 parse_subcommand_kind(SubcommandKind::LcCancel, rest, aliases)
+            } else if action.eq_ignore_ascii_case("procs")
+                || action.eq_ignore_ascii_case("ps")
+                || action.eq_ignore_ascii_case("processes")
+            {
+                parse_subcommand_kind(SubcommandKind::LcProcs, rest, aliases)
             } else {
                 Err(format!("lifecycle: unknown action: '{action}'"))
             }
@@ -1713,6 +1828,7 @@ fn parse_subcommand_kind(
                 spec: parsed.spec,
                 policy: parsed.policy,
                 attach_timeout_ms: parsed.attach_timeout_ms,
+                dry_run: parsed.dry_run,
             }),
             None => Ok(ParsedCommand::Help(Some(kind))),
         },
@@ -1720,11 +1836,15 @@ fn parse_subcommand_kind(
             Some(parsed) => Ok(ParsedCommand::LcAttach {
                 target: parsed.target,
                 attach_timeout_ms: parsed.attach_timeout_ms,
+                dry_run: parsed.dry_run,
             }),
             None => Ok(ParsedCommand::Help(Some(kind))),
         },
         SubcommandKind::LcLoad => match parse_lcload(args)? {
-            Some(parsed) => Ok(ParsedCommand::LcLoad { spec: parsed.spec }),
+            Some(parsed) => Ok(ParsedCommand::LcLoad {
+                spec: parsed.spec,
+                dry_run: parsed.dry_run,
+            }),
             None => Ok(ParsedCommand::Help(Some(kind))),
         },
         SubcommandKind::LcPhase => {
@@ -1751,6 +1871,13 @@ fn parse_subcommand_kind(
             }
             Ok(ParsedCommand::LcCancel)
         }
+        SubcommandKind::LcProcs => match parse_lcprocs(args)? {
+            Some(parsed) => Ok(ParsedCommand::LcProcs {
+                filter: parsed.filter,
+                include_all: parsed.include_all,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
     }
 }
 
@@ -2478,12 +2605,47 @@ fn process_slist<B: CommandBackend + ?Sized>(backend: &mut B, kind: SessionListK
     }
 }
 
+fn is_lifecycle_command_prefix(command: &str) -> bool {
+    let first = command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['"', '\'']);
+    SubcommandKind::from_str_ignore_case(first).is_some_and(SubcommandKind::is_lifecycle)
+}
+
+fn emit_lifecycle_error<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    cmd: &str,
+    err: &LifecycleCommandError,
+) {
+    emit_log_line(backend, format_args!("{cmd}: {}", err.message));
+    let tainted = backend.lifecycle_snapshot().tainted;
+    let err_line = err.format_err_code_line(tainted);
+    emit_log_line(backend, format_args!("{err_line}"));
+}
+
 fn process_lclaunch<B: CommandBackend + ?Sized>(
     backend: &mut B,
     spec: &LaunchSpec,
     policy: LifecyclePolicy,
     attach_timeout_ms: u32,
+    dry_run: bool,
 ) -> i32 {
+    if dry_run {
+        return match backend.lifecycle_dry_run_launch(spec, policy, attach_timeout_ms) {
+            Ok(plan) => {
+                let line = format_launch_dry_run_plan(&plan);
+                emit_log_line(backend, format_args!("{line}"));
+                0
+            }
+            Err(err) => {
+                emit_lifecycle_error(backend, "lclaunch", &err);
+                1
+            }
+        };
+    }
+
     match backend.lifecycle_launch(spec, policy, attach_timeout_ms) {
         Ok(snap) => {
             let phase = format_lifecycle_phase(snap.phase);
@@ -2503,7 +2665,7 @@ fn process_lclaunch<B: CommandBackend + ?Sized>(
             0
         }
         Err(err) => {
-            emit_log_line(backend, format_args!("lclaunch: {err}"));
+            emit_lifecycle_error(backend, "lclaunch", &err);
             1
         }
     }
@@ -2513,7 +2675,22 @@ fn process_lcattach<B: CommandBackend + ?Sized>(
     backend: &mut B,
     target: &AttachTarget,
     attach_timeout_ms: u32,
+    dry_run: bool,
 ) -> i32 {
+    if dry_run {
+        return match backend.lifecycle_dry_run_attach(target, attach_timeout_ms) {
+            Ok(plan) => {
+                let line = format_attach_dry_run_plan(&plan);
+                emit_log_line(backend, format_args!("{line}"));
+                0
+            }
+            Err(err) => {
+                emit_lifecycle_error(backend, "lcattach", &err);
+                1
+            }
+        };
+    }
+
     match backend.lifecycle_attach(target, attach_timeout_ms) {
         Ok(snap) => {
             let phase = format_lifecycle_phase(snap.phase);
@@ -2531,27 +2708,88 @@ fn process_lcattach<B: CommandBackend + ?Sized>(
             0
         }
         Err(err) => {
-            emit_log_line(backend, format_args!("lcattach: {err}"));
+            emit_lifecycle_error(backend, "lcattach", &err);
             1
         }
     }
 }
 
-fn process_lcload<B: CommandBackend + ?Sized>(backend: &mut B, spec: &ModuleLoadSpec) -> i32 {
+fn process_lcload<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    spec: &ModuleLoadSpec,
+    dry_run: bool,
+) -> i32 {
+    if dry_run {
+        return match backend.lifecycle_dry_run_load(spec) {
+            Ok(plan) => {
+                let line = format_load_dry_run_plan(&plan);
+                emit_log_line(backend, format_args!("{line}"));
+                0
+            }
+            Err(err) => {
+                emit_lifecycle_error(backend, "lcload", &err);
+                1
+            }
+        };
+    }
+
     match backend.lifecycle_load(spec) {
         Ok(ready) => {
             let sha_hex = format_sha256_hex(&ready.sha256);
-            emit_log_line(
-                backend,
-                format_args!(
-                    "lifecycle module ready: '{}' handle=0x{:016x} ready_event='{}' stop_event='{}' sha256={sha_hex}",
-                    ready.record.name, ready.record.handle, ready.ready_event_name, ready.stop_event_name
-                ),
-            );
+            if spec.wait_for_ready {
+                emit_log_line(
+                    backend,
+                    format_args!(
+                        "lifecycle module ready: '{}' handle=0x{:016x} ready_event='{}' stop_event='{}' sha256={sha_hex}",
+                        ready.record.name,
+                        ready.record.handle,
+                        ready.ready_event_name,
+                        ready.stop_event_name
+                    ),
+                );
+            } else {
+                emit_log_line(
+                    backend,
+                    format_args!(
+                        "lifecycle module ready: '{}' handle=0x{:016x} ready_event='{}' stop_event='{}' sha256={sha_hex} ready_wait=false",
+                        ready.record.name,
+                        ready.record.handle,
+                        ready.ready_event_name,
+                        ready.stop_event_name
+                    ),
+                );
+            }
             0
         }
         Err(err) => {
-            emit_log_line(backend, format_args!("lcload: {err}"));
+            emit_lifecycle_error(backend, "lcload", &err);
+            1
+        }
+    }
+}
+
+fn process_lcprocs<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    filter: Option<&str>,
+    include_all: bool,
+) -> i32 {
+    match backend.lifecycle_procs(filter, include_all) {
+        Ok(procs) => {
+            if procs.is_empty() {
+                emit_log_line(backend, format_args!("processes: none"));
+            } else {
+                emit_log_line(backend, format_args!("processes ({}):", procs.len()));
+                for proc in &procs {
+                    let line = format_inspected_process(proc);
+                    emit_log_line(backend, format_args!("{line}"));
+                }
+            }
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("lcprocs: {}", err.message));
+            let err_line = err.format_err_code_line(false);
+            emit_log_line(backend, format_args!("{err_line}"));
             1
         }
     }
@@ -2666,17 +2904,35 @@ fn process_lcteardown<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
     }
 
     let mut had_error = false;
+    let mut first_win32 = None;
     for err in &report.errors {
+        if first_win32.is_none() {
+            first_win32 = extract_win32_error(err);
+        }
         emit_log_line(backend, format_args!("lcteardown: error: {err}"));
         had_error = true;
     }
     if let Some(ref sess) = report.session_report {
         for err in &sess.errors {
+            if first_win32.is_none() {
+                first_win32 = extract_win32_error(err);
+            }
             emit_log_line(backend, format_args!("lcteardown: session error: {err}"));
             had_error = true;
         }
     }
-    if had_error { 1 } else { 0 }
+    if had_error {
+        let meta = LifecycleErrorMeta {
+            code: "teardown_error",
+            tainted: report.session_report.as_ref().is_some_and(|s| s.tainted),
+            pids: Vec::new(),
+            win32_error: first_win32,
+        };
+        emit_log_line(backend, format_args!("{}", meta.format_line()));
+        1
+    } else {
+        0
+    }
 }
 
 fn process_lccancel<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
@@ -2686,7 +2942,7 @@ fn process_lccancel<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
             0
         }
         Err(err) => {
-            emit_log_line(backend, format_args!("lccancel: {err}"));
+            emit_lifecycle_error(backend, "lccancel", &err);
             1
         }
     }
@@ -2724,6 +2980,9 @@ pub fn process_with<B: CommandBackend + ?Sized>(backend: &mut B, command: &str) 
         Ok(cmd) => cmd,
         Err(msg) => {
             emit_log_line(backend, format_args!("{msg}"));
+            if is_lifecycle_command_prefix(command) {
+                emit_log_line(backend, format_args!("err_code=invalid_arguments"));
+            }
             return 1;
         }
     };
@@ -2915,16 +3174,22 @@ pub fn process_with<B: CommandBackend + ?Sized>(backend: &mut B, command: &str) 
             spec,
             policy,
             attach_timeout_ms,
-        } => process_lclaunch(backend, &spec, policy, attach_timeout_ms),
+            dry_run,
+        } => process_lclaunch(backend, &spec, policy, attach_timeout_ms, dry_run),
         ParsedCommand::LcAttach {
             target,
             attach_timeout_ms,
-        } => process_lcattach(backend, &target, attach_timeout_ms),
-        ParsedCommand::LcLoad { spec } => process_lcload(backend, &spec),
+            dry_run,
+        } => process_lcattach(backend, &target, attach_timeout_ms, dry_run),
+        ParsedCommand::LcLoad { spec, dry_run } => process_lcload(backend, &spec, dry_run),
         ParsedCommand::LcPhase => process_lcphase(backend),
         ParsedCommand::LcEvents => process_lcevents(backend),
         ParsedCommand::LcTeardown => process_lcteardown(backend),
         ParsedCommand::LcCancel => process_lccancel(backend),
+        ParsedCommand::LcProcs {
+            filter,
+            include_all,
+        } => process_lcprocs(backend, filter.as_deref(), include_all),
     }
 }
 
@@ -2972,82 +3237,318 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> Option<&str> {
     }
 }
 
-fn run_bridge_loop<R: Read + ?Sized, B: CommandBackend + ?Sized>(
-    input: &mut R,
-    backend: &mut B,
-) -> i32 {
-    let mut line = bridge_protocol::Line::default();
-    loop {
-        match bridge_protocol::read_line(input, &mut line) {
-            bridge_protocol::ReadStatus::Eof => return 0,
-            bridge_protocol::ReadStatus::Error => {
-                emit_log_line(backend, format_args!("bridge: stdin read failed"));
-                backend.flush_all_streams();
-                return 74;
-            }
-            bridge_protocol::ReadStatus::Line => {}
-        }
+enum BridgePreCancel {
+    None,
+    Signaled,
+    Armed(Arc<AtomicBool>),
+    Error(LifecycleCommandError),
+}
 
-        let request = bridge_protocol::parse_request(&line);
-        if request.id.is_empty() {
-            // Invalid IDs have no safe correlation token; report without request framing.
-            if let Some(err_frame) = bridge_output::format_error(&request) {
-                backend.write_stdout(&err_frame);
-            }
-            backend.flush_all_streams();
-            continue;
-        }
+enum BridgeInput {
+    Request {
+        request: bridge_protocol::Request,
+        cancelable: bool,
+        teardown: bool,
+        pre_cancel: BridgePreCancel,
+    },
+    ReadError,
+    TransportPanic(Option<String>),
+}
 
-        backend.write_stdout(&bridge_output::format_begin(&request.id));
-        backend.flush_stdout();
+/// Classifies a bridge command byte slice for out-of-band cancellation coordination on the stdin
+/// reader thread: `(is_live_cancel, is_cancelable_lifecycle_op, is_teardown)`.
+fn classify_bridge_command(cmd_bytes: &[u8]) -> (bool, bool, bool) {
+    let Ok(cmd_str) = std::str::from_utf8(cmd_bytes) else {
+        return (false, false, false);
+    };
+    let Ok(tokens) = tokenize(cmd_str) else {
+        return (false, false, false);
+    };
+    let Some(first) = tokens.first() else {
+        return (false, false, false);
+    };
+    let Some(kind) = SubcommandKind::from_str_ignore_case(first) else {
+        return (false, false, false);
+    };
 
-        let mut status = 0i32;
-        let mut exit = false;
-
-        if request.error.is_some() {
-            if let Some(err_frame) = bridge_output::format_error(&request) {
-                backend.write_stdout(&err_frame);
-            }
-            status = bridge_protocol::INVALID_REQUEST_STATUS;
-        } else if request.command == b"exit" {
-            exit = true;
-        } else if let Ok(command_str) = std::str::from_utf8(&request.command) {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                process_with(&mut *backend, command_str)
-            })) {
-                Ok(code) => status = code,
-                Err(payload) => {
-                    if let Some(msg) = panic_payload_message(payload.as_ref()) {
-                        emit_log_line(backend, format_args!("bridge: command failed: {msg}"));
-                    } else {
-                        emit_log_line(
-                            backend,
-                            format_args!("bridge: command failed with an unexpected exception"),
-                        );
-                    }
-                    status = 1;
-                }
-            }
+    let (resolved, rest) = if kind == SubcommandKind::Lifecycle {
+        let Some(action) = tokens.get(1) else {
+            return (false, false, false);
+        };
+        let sub = if action.eq_ignore_ascii_case("launch") {
+            SubcommandKind::LcLaunch
+        } else if action.eq_ignore_ascii_case("attach") {
+            SubcommandKind::LcAttach
+        } else if action.eq_ignore_ascii_case("load") {
+            SubcommandKind::LcLoad
+        } else if action.eq_ignore_ascii_case("cancel") {
+            SubcommandKind::LcCancel
+        } else if action.eq_ignore_ascii_case("teardown")
+            || action.eq_ignore_ascii_case("close")
+            || action.eq_ignore_ascii_case("stop")
+        {
+            SubcommandKind::LcTeardown
         } else {
-            emit_log_line(
-                backend,
-                format_args!("bridge: command failed with an unexpected exception"),
-            );
-            status = 1;
-        }
+            return (false, false, false);
+        };
+        (sub, &tokens[2..])
+    } else {
+        (kind, &tokens[1..])
+    };
 
-        backend.flush_all_streams();
-        backend.write_stdout(&bridge_output::format_end(&request.id, status));
-        backend.flush_stdout();
-
-        if exit {
-            return 0;
+    let has_flag_before_dd = |pred: &dyn Fn(&str) -> bool| -> bool {
+        for tok in rest {
+            if tok == "--" {
+                break;
+            }
+            if pred(tok.as_str()) {
+                return true;
+            }
         }
+        false
+    };
+
+    match resolved {
+        SubcommandKind::LcCancel => (rest.is_empty(), false, false),
+        SubcommandKind::LcLaunch | SubcommandKind::LcAttach | SubcommandKind::LcLoad => {
+            let skipped = has_flag_before_dd(&|t| is_help_flag(t) || t.eq_ignore_ascii_case("--dry-run"));
+            (false, !skipped, false)
+        }
+        SubcommandKind::LcTeardown => (false, false, rest.is_empty()),
+        _ => (false, false, false),
     }
 }
 
-/// Runs the framed bridge protocol loop over caller-supplied `input` and `backend`.
-pub fn run_bridge_with<R: Read + ?Sized, B: CommandBackend + ?Sized>(
+fn run_bridge_loop<R: Read + Send + ?Sized, B: CommandBackend + ?Sized>(
+    input: &mut R,
+    backend: &mut B,
+) -> i32 {
+    let shared_cancel = backend.lifecycle_shared_cancel();
+    let in_flight_cancelable = Arc::new(AtomicUsize::new(0));
+    let pending_teardowns = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel::<BridgeInput>();
+
+    let reader_cancel = shared_cancel.clone();
+    let reader_cancelable = Arc::clone(&in_flight_cancelable);
+    let reader_teardowns = Arc::clone(&pending_teardowns);
+
+    std::thread::scope(|scope| {
+        let _reader = scope.spawn(move || {
+            let mut line = bridge_protocol::Line::default();
+            loop {
+                let read_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    bridge_protocol::read_line(input, &mut line)
+                }));
+                let status = match read_res {
+                    Ok(st) => st,
+                    Err(payload) => {
+                        let msg = panic_payload_message(payload.as_ref()).map(str::to_owned);
+                        let _ = tx.send(BridgeInput::TransportPanic(msg));
+                        break;
+                    }
+                };
+
+                match status {
+                    bridge_protocol::ReadStatus::Eof => break,
+                    bridge_protocol::ReadStatus::Error => {
+                        let _ = tx.send(BridgeInput::ReadError);
+                        break;
+                    }
+                    bridge_protocol::ReadStatus::Line => {}
+                }
+
+                let request = bridge_protocol::parse_request(&line);
+                let is_exit = !request.id.is_empty()
+                    && request.error.is_none()
+                    && request.command == b"exit";
+
+                let (is_live_cancel, cancelable, teardown) =
+                    if !request.id.is_empty() && request.error.is_none() && !is_exit {
+                        classify_bridge_command(&request.command)
+                    } else {
+                        (false, false, false)
+                    };
+
+                let mut pre_cancel = BridgePreCancel::None;
+                if is_live_cancel
+                    && reader_cancelable.load(Ordering::Acquire) > 0
+                    && reader_teardowns.load(Ordering::Acquire) == 0
+                    && let Some(ref sc) = reader_cancel
+                {
+                    match sc.cancel_or_arm() {
+                        Ok(CancelTrigger::Signaled) => {
+                            pre_cancel = BridgePreCancel::Signaled;
+                        }
+                        Ok(CancelTrigger::Armed(flag)) => {
+                            pre_cancel = BridgePreCancel::Armed(flag);
+                        }
+                        Err(err) => {
+                            pre_cancel = BridgePreCancel::Error(LifecycleCommandError::from(err));
+                        }
+                    }
+                }
+
+                if cancelable {
+                    reader_cancelable.fetch_add(1, Ordering::AcqRel);
+                }
+                if teardown {
+                    reader_teardowns.fetch_add(1, Ordering::AcqRel);
+                }
+
+                if tx
+                    .send(BridgeInput::Request {
+                        request,
+                        cancelable,
+                        teardown,
+                        pre_cancel,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+
+                if is_exit {
+                    // Stop reading immediately on `exit` so trailing bytes remain unconsumed.
+                    break;
+                }
+            }
+        });
+
+        while let Ok(item) = rx.recv() {
+            match item {
+                BridgeInput::ReadError => {
+                    emit_log_line(backend, format_args!("bridge: stdin read failed"));
+                    backend.flush_all_streams();
+                    return 74;
+                }
+                BridgeInput::TransportPanic(msg) => {
+                    if let Some(msg) = msg {
+                        emit_log_line(backend, format_args!("bridge: transport failed: {msg}"));
+                    } else {
+                        emit_log_line(
+                            backend,
+                            format_args!("bridge: transport failed with an unexpected exception"),
+                        );
+                    }
+                    backend.flush_all_streams();
+                    return 1;
+                }
+                BridgeInput::Request {
+                    request,
+                    cancelable,
+                    teardown,
+                    pre_cancel,
+                } => {
+                    if request.id.is_empty() {
+                        // Invalid IDs have no safe correlation token; report without request framing.
+                        if let Some(err_frame) = bridge_output::format_error(&request) {
+                            backend.write_stdout(&err_frame);
+                        }
+                        backend.flush_all_streams();
+                        continue;
+                    }
+
+                    backend.write_stdout(&bridge_output::format_begin(&request.id));
+                    backend.flush_stdout();
+
+                    let mut status = 0i32;
+                    let mut exit = false;
+
+                    if request.error.is_some() {
+                        if let Some(err_frame) = bridge_output::format_error(&request) {
+                            backend.write_stdout(&err_frame);
+                        }
+                        status = bridge_protocol::INVALID_REQUEST_STATUS;
+                    } else if request.command == b"exit" {
+                        exit = true;
+                    } else {
+                        let pre_handled = match pre_cancel {
+                            BridgePreCancel::Signaled => {
+                                emit_log_line(
+                                    backend,
+                                    format_args!("lifecycle wait cancel signaled"),
+                                );
+                                Some(0)
+                            }
+                            BridgePreCancel::Armed(consumed)
+                                if consumed.load(Ordering::Acquire) =>
+                            {
+                                emit_log_line(
+                                    backend,
+                                    format_args!("lifecycle wait cancel signaled"),
+                                );
+                                Some(0)
+                            }
+                            BridgePreCancel::Error(err) => {
+                                emit_lifecycle_error(backend, "lccancel", &err);
+                                Some(1)
+                            }
+                            BridgePreCancel::None | BridgePreCancel::Armed(_) => None,
+                        };
+
+                        if let Some(code) = pre_handled {
+                            status = code;
+                        } else if let Ok(command_str) = std::str::from_utf8(&request.command) {
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                process_with(&mut *backend, command_str)
+                            })) {
+                                Ok(code) => status = code,
+                                Err(payload) => {
+                                    if let Some(msg) = panic_payload_message(payload.as_ref()) {
+                                        emit_log_line(
+                                            backend,
+                                            format_args!("bridge: command failed: {msg}"),
+                                        );
+                                    } else {
+                                        emit_log_line(
+                                            backend,
+                                            format_args!(
+                                                "bridge: command failed with an unexpected exception"
+                                            ),
+                                        );
+                                    }
+                                    status = 1;
+                                }
+                            }
+                        } else {
+                            emit_log_line(
+                                backend,
+                                format_args!("bridge: command failed with an unexpected exception"),
+                            );
+                            status = 1;
+                        }
+                    }
+
+                    if cancelable {
+                        let prev = in_flight_cancelable.fetch_sub(1, Ordering::AcqRel);
+                        if prev == 1
+                            && let Some(ref sc) = shared_cancel
+                        {
+                            sc.clear_pending();
+                        }
+                    }
+                    if teardown {
+                        pending_teardowns.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    backend.flush_all_streams();
+                    backend.write_stdout(&bridge_output::format_end(&request.id, status));
+                    backend.flush_stdout();
+
+                    if exit {
+                        return 0;
+                    }
+                }
+            }
+        }
+        0
+    })
+}
+
+/// Runs the framed bridge protocol loop over caller-supplied `input` and `backend`,
+/// reading lines on a dedicated thread so `lccancel` can signal an in-flight lifecycle wait
+/// immediately while command execution and stdout framing remain strictly sequential.
+pub fn run_bridge_with<R: Read + Send + ?Sized, B: CommandBackend + ?Sized>(
     input: &mut R,
     backend: &mut B,
 ) -> i32 {
@@ -3124,9 +3625,8 @@ pub unsafe fn run_bridge(
 ) -> i32 {
     // SAFETY: Forwarded from caller contract.
     let mut backend = unsafe { NativeBackend::new(hooks, arena, sessions, lifecycle, kernel) };
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    run_bridge_with(&mut input, &mut backend)
+    let mut stdin = io::stdin();
+    run_bridge_with(&mut stdin, &mut backend)
 }
 
 #[cfg(test)]
@@ -3139,20 +3639,24 @@ mod tests {
     use shared::log::{LogEntry, RING_CAPACITY};
 
     use crate::nt::launch::LaunchSpec;
-    use crate::nt::process::ProcessModule;
+    use crate::nt::process::{
+        InspectedProcess, ProcessAccessHint, ProcessArchitecture, ProcessModule,
+    };
     use crate::nt::sync::WaitOutcome;
     use crate::sys::kernel::{KernelModule, KernelState};
     use crate::sys::lifecycle::{
-        AttachTarget, LifecycleEvent, LifecyclePhase, LifecyclePolicy, LifecycleSnapshot,
-        LifecycleTeardownReport, LoadedModuleReady, ModuleLoadSpec,
+        AttachDryRunPlan, AttachTarget, LaunchDryRunPlan, LifecycleEvent, LifecyclePhase,
+        LifecyclePolicy, LifecycleSnapshot, LifecycleTeardownReport, LoadDryRunPlan,
+        LoadedModuleReady, ModuleLoadSpec, SharedLifecycleCancel,
     };
     use crate::sys::session::{
         InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionState, SessionStatus, TeardownReport,
     };
 
+    use super::lifecycle::LifecycleCommandError;
     use super::{
-        CommandBackend, parse_u8_radix, parse_u64_radix, process_with, run_bridge_with, run_with,
-        tokenize,
+        CommandBackend, compile_aliases, parse_u8_radix, parse_u64_radix, process_with,
+        run_bridge_with, run_with, tokenize,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3317,6 +3821,8 @@ mod tests {
         lifecycle_teardown_errors: Vec<String>,
         lifecycle_teardown_session_errors: Vec<String>,
         lifecycle_canceled: bool,
+        lifecycle_procs_list: Vec<InspectedProcess>,
+        lifecycle_procs_err: Option<LifecycleCommandError>,
         mock_fs: Option<HashMap<PathBuf, Vec<u8>>>,
         stdout: Vec<u8>,
         events: Vec<Event>,
@@ -3347,7 +3853,8 @@ mod tests {
 
             Self {
                 kernel: KernelState {
-                    curr_cr3: 0x0000_0001_2345_6000,
+                    user_cr3: 0x0000_0001_2345_6000,
+                    kernel_cr3: 0x0000_0001_2345_6000,
                     modules_list,
                 },
                 curr_cr3_val: 0x0000_0001_2345_6000,
@@ -3407,6 +3914,8 @@ mod tests {
                 lifecycle_teardown_errors: Vec::new(),
                 lifecycle_teardown_session_errors: Vec::new(),
                 lifecycle_canceled: false,
+                lifecycle_procs_list: Vec::new(),
+                lifecycle_procs_err: None,
                 mock_fs: None,
                 stdout: Vec::new(),
                 events: Vec::new(),
@@ -3422,6 +3931,11 @@ mod tests {
 
         fn stdout_str(&self) -> &str {
             std::str::from_utf8(&self.stdout).expect("test stdout must be valid UTF-8")
+        }
+
+        fn take_stdout(&mut self) -> String {
+            String::from_utf8(core::mem::take(&mut self.stdout))
+                .expect("test stdout must be valid UTF-8")
         }
     }
 
@@ -3941,7 +4455,7 @@ mod tests {
             spec: &LaunchSpec,
             policy: LifecyclePolicy,
             attach_timeout_ms: u32,
-        ) -> Result<LifecycleSnapshot, String> {
+        ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
             self.events.push(Event::LifecycleLaunch {
                 spec: spec.clone(),
                 policy,
@@ -3962,9 +4476,12 @@ mod tests {
                 self.lifecycle_canceled = false;
             }
             if self.lifecycle_phase != LifecyclePhase::Idle {
-                return Err(format!(
-                    "invalid lifecycle phase: expected Idle, got {:?}",
-                    self.lifecycle_phase
+                return Err(LifecycleCommandError::from_message(
+                    format!(
+                        "invalid lifecycle phase: expected Idle, got {:?}",
+                        self.lifecycle_phase
+                    ),
+                    self.lifecycle_tainted,
                 ));
             }
             if let Some(err) = self.lifecycle_launch_err.clone() {
@@ -3972,7 +4489,10 @@ mod tests {
                 self.lifecycle_events.push(LifecycleEvent::Faulted {
                     reason: err.clone(),
                 });
-                return Err(err);
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
             }
             let pid = 6060;
             let tid = 6061;
@@ -4025,7 +4545,7 @@ mod tests {
             &mut self,
             target: &AttachTarget,
             attach_timeout_ms: u32,
-        ) -> Result<LifecycleSnapshot, String> {
+        ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
             self.events.push(Event::LifecycleAttach {
                 target: target.clone(),
                 attach_timeout_ms,
@@ -4045,9 +4565,12 @@ mod tests {
                 self.lifecycle_canceled = false;
             }
             if self.lifecycle_phase != LifecyclePhase::Idle {
-                return Err(format!(
-                    "invalid lifecycle phase: expected Idle, got {:?}",
-                    self.lifecycle_phase
+                return Err(LifecycleCommandError::from_message(
+                    format!(
+                        "invalid lifecycle phase: expected Idle, got {:?}",
+                        self.lifecycle_phase
+                    ),
+                    self.lifecycle_tainted,
                 ));
             }
             if let Some(err) = self.lifecycle_attach_err.clone() {
@@ -4055,7 +4578,10 @@ mod tests {
                 self.lifecycle_events.push(LifecycleEvent::Faulted {
                     reason: err.clone(),
                 });
-                return Err(err);
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
             }
             let pid = match target {
                 AttachTarget::Pid(p) => *p,
@@ -4064,11 +4590,17 @@ mod tests {
                         Some(Ok(p)) => *p,
                         Some(Err(e)) => {
                             self.lifecycle_phase = LifecyclePhase::Faulted;
-                            return Err(e.clone());
+                            return Err(LifecycleCommandError::from_message(
+                                e.clone(),
+                                self.lifecycle_tainted,
+                            ));
                         }
                         None => {
                             self.lifecycle_phase = LifecyclePhase::Faulted;
-                            return Err(format!("no running process found matching '{n}'"));
+                            return Err(LifecycleCommandError::from_message(
+                                format!("no running process found matching '{n}'"),
+                                self.lifecycle_tainted,
+                            ));
                         }
                     }
                 }
@@ -4107,28 +4639,40 @@ mod tests {
             Ok(self.lifecycle_snapshot())
         }
 
-        fn lifecycle_load(&mut self, spec: &ModuleLoadSpec) -> Result<LoadedModuleReady, String> {
+        fn lifecycle_load(
+            &mut self,
+            spec: &ModuleLoadSpec,
+        ) -> Result<LoadedModuleReady, LifecycleCommandError> {
             self.events.push(Event::LifecycleLoad { spec: spec.clone() });
             if !matches!(
                 self.lifecycle_phase,
                 LifecyclePhase::SessionReady | LifecyclePhase::Active
             ) {
-                return Err(format!(
-                    "invalid lifecycle phase: expected SessionReady or Active, got {:?}",
-                    self.lifecycle_phase
+                return Err(LifecycleCommandError::from_message(
+                    format!(
+                        "invalid lifecycle phase: expected SessionReady or Active, got {:?}",
+                        self.lifecycle_phase
+                    ),
+                    self.lifecycle_tainted,
                 ));
             }
             if let Some(err) = self.lifecycle_load_err.clone() {
-                return Err(err);
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
             }
-            if self.lifecycle_canceled {
+            if spec.wait_for_ready && self.lifecycle_canceled {
                 self.lifecycle_tainted = true;
                 self.lifecycle_taint_reason = Some("module ready wait canceled".to_string());
                 self.lifecycle_phase = LifecyclePhase::Faulted;
                 self.lifecycle_events.push(LifecycleEvent::Tainted {
                     reason: "module ready wait canceled".to_string(),
                 });
-                return Err("module ready wait canceled (session tainted)".to_string());
+                return Err(LifecycleCommandError::from_message(
+                    "module ready wait canceled (session tainted)",
+                    true,
+                ));
             }
             let name = spec
                 .path
@@ -4140,22 +4684,31 @@ mod tests {
             self.next_loaded_handle += 0x10000;
             let pid = self.lifecycle_pid.unwrap_or(0);
             let idx = self.lifecycle_ready_events.len() + 1;
-            let ready_ev = spec
-                .ready_event_name
-                .clone()
-                .unwrap_or_else(|| format!("Local\\palepale_ready_{pid}_{idx}"));
-            let stop_ev = spec
-                .stop_event_name
-                .clone()
-                .unwrap_or_else(|| format!("Local\\palepale_stop_{pid}_{idx}"));
+            let (ready_ev, stop_ev) = if spec.wait_for_ready {
+                let r = spec
+                    .ready_event_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Local\\palepale_ready_{pid}_{idx}"));
+                let s = spec
+                    .stop_event_name
+                    .clone()
+                    .unwrap_or_else(|| format!("Local\\palepale_stop_{pid}_{idx}"));
+                self.lifecycle_ready_events.push(r.clone());
+                self.lifecycle_stop_events.push(s.clone());
+                (r, s)
+            } else {
+                let s = spec.stop_event_name.clone().unwrap_or_default();
+                if !s.is_empty() {
+                    self.lifecycle_stop_events.push(s.clone());
+                }
+                (String::new(), s)
+            };
             let sha = spec.expected_sha256.unwrap_or([0x42; 32]);
             let record = LoadedModuleRecord {
                 path: spec.path.clone(),
                 name: name.clone(),
                 handle,
             };
-            self.lifecycle_ready_events.push(ready_ev.clone());
-            self.lifecycle_stop_events.push(stop_ev.clone());
             self.lifecycle_phase = LifecyclePhase::Active;
             if let Some(sess) = self.lifecycle_session.as_mut() {
                 sess.loaded_module_count += 1;
@@ -4172,6 +4725,132 @@ mod tests {
                 stop_event_name: stop_ev,
                 sha256: sha,
             })
+        }
+
+        fn lifecycle_dry_run_launch(
+            &self,
+            spec: &LaunchSpec,
+            policy: LifecyclePolicy,
+            attach_timeout_ms: u32,
+        ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+            if let Some(err) = self.lifecycle_launch_err.clone() {
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
+            }
+            Ok(LaunchDryRunPlan {
+                executable: spec.executable.clone(),
+                file_size: 0x3000,
+                arch: ProcessArchitecture::X64,
+                policy,
+                kill_on_close_job: spec.kill_on_close_job,
+                attach_timeout_ms,
+                current_phase: self.lifecycle_phase,
+            })
+        }
+
+        fn lifecycle_dry_run_attach(
+            &self,
+            target: &AttachTarget,
+            attach_timeout_ms: u32,
+        ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+            if let Some(err) = self.lifecycle_attach_err.clone() {
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
+            }
+            let (pid, name) = match target {
+                AttachTarget::Pid(p) => (*p, Some("target.exe".to_string())),
+                AttachTarget::Name(n) => {
+                    match self.process_names.get(&n.to_ascii_lowercase()) {
+                        Some(Ok(p)) => (*p, Some(n.clone())),
+                        Some(Err(e)) => {
+                            return Err(LifecycleCommandError::from_message(
+                                e.clone(),
+                                self.lifecycle_tainted,
+                            ));
+                        }
+                        None => {
+                            return Err(LifecycleCommandError::from_message(
+                                format!("no running process found matching '{n}'"),
+                                self.lifecycle_tainted,
+                            ));
+                        }
+                    }
+                }
+            };
+            Ok(AttachDryRunPlan {
+                pid,
+                name,
+                arch: ProcessArchitecture::X64,
+                access: ProcessAccessHint::Ok,
+                attach_timeout_ms,
+                current_phase: self.lifecycle_phase,
+            })
+        }
+
+        fn lifecycle_dry_run_load(
+            &self,
+            spec: &ModuleLoadSpec,
+        ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+            if let Some(err) = self.lifecycle_load_err.clone() {
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
+            }
+            let name = spec
+                .path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&spec.path)
+                .to_string();
+            Ok(LoadDryRunPlan {
+                path: spec.path.clone(),
+                name,
+                file_size: 0x3000,
+                arch: ProcessArchitecture::X64,
+                sha256: spec.expected_sha256.unwrap_or([0x42; 32]),
+                sha256_verified: spec.expected_sha256.is_some(),
+                wait_for_ready: spec.wait_for_ready,
+                invoke_mode: spec.invoke_mode,
+                load_timeout_ms: spec.load_timeout_ms,
+                ready_timeout_ms: spec.ready_timeout_ms,
+                ready_event_name: spec.ready_event_name.clone(),
+                stop_event_name: spec.stop_event_name.clone(),
+                current_phase: self.lifecycle_phase,
+                pid: self.lifecycle_pid,
+            })
+        }
+
+        fn lifecycle_procs(
+            &self,
+            filter: Option<&str>,
+            include_all: bool,
+        ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+            if let Some(err) = self.lifecycle_procs_err.clone() {
+                return Err(err);
+            }
+            let filter_lc = filter
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let mut out: Vec<InspectedProcess> = self
+                .lifecycle_procs_list
+                .iter()
+                .filter(|p| include_all || p.arch != ProcessArchitecture::Wow64)
+                .filter(|p| match &filter_lc {
+                    Some(pat) => {
+                        p.name.to_ascii_lowercase().contains(pat) || p.pid.to_string() == *pat
+                    }
+                    None => true,
+                })
+                .cloned()
+                .collect();
+            out.sort_by_key(|p| p.pid);
+            Ok(out)
         }
 
         fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
@@ -4247,16 +4926,19 @@ mod tests {
             report
         }
 
-        fn lifecycle_cancel(&mut self) -> Result<(), String> {
+        fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
             self.events.push(Event::LifecycleCancel);
             if let Some(err) = self.lifecycle_cancel_err.clone() {
-                return Err(err);
+                return Err(LifecycleCommandError::from_message(
+                    err,
+                    self.lifecycle_tainted,
+                ));
             }
             if matches!(
                 self.lifecycle_phase,
                 LifecyclePhase::Idle | LifecyclePhase::Closed
             ) {
-                return Err("no active lifecycle to cancel".to_string());
+                return Err(LifecycleCommandError::no_active_lifecycle());
             }
             self.lifecycle_canceled = true;
             Ok(())
@@ -6465,7 +7147,8 @@ mod tests {
         impl RealSessionCliBackend {
             fn new() -> Self {
                 let mut kernel = KernelState::new();
-                kernel.curr_cr3 = WRITER_CR3;
+                kernel.user_cr3 = WRITER_CR3;
+                kernel.kernel_cr3 = WRITER_CR3;
                 Self {
                     sessions: SessionManager::new(),
                     kernel,
@@ -6633,21 +7316,67 @@ mod tests {
                 _spec: &LaunchSpec,
                 _policy: LifecyclePolicy,
                 _attach_timeout_ms: u32,
-            ) -> Result<LifecycleSnapshot, String> {
-                Err("lifecycle controller not configured in session-only harness".to_string())
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::from_message(
+                    "lifecycle controller not configured in session-only harness",
+                    false,
+                ))
             }
             fn lifecycle_attach(
                 &mut self,
                 _target: &AttachTarget,
                 _attach_timeout_ms: u32,
-            ) -> Result<LifecycleSnapshot, String> {
-                Err("lifecycle controller not configured in session-only harness".to_string())
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::from_message(
+                    "lifecycle controller not configured in session-only harness",
+                    false,
+                ))
             }
             fn lifecycle_load(
                 &mut self,
                 _spec: &ModuleLoadSpec,
-            ) -> Result<LoadedModuleReady, String> {
-                Err("lifecycle controller not configured in session-only harness".to_string())
+            ) -> Result<LoadedModuleReady, LifecycleCommandError> {
+                Err(LifecycleCommandError::from_message(
+                    "lifecycle controller not configured in session-only harness",
+                    false,
+                ))
+            }
+            fn lifecycle_dry_run_launch(
+                &self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::from_message(
+                    "lifecycle controller not configured in session-only harness",
+                    false,
+                ))
+            }
+            fn lifecycle_dry_run_attach(
+                &self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::from_message(
+                    "lifecycle controller not configured in session-only harness",
+                    false,
+                ))
+            }
+            fn lifecycle_dry_run_load(
+                &self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::from_message(
+                    "lifecycle controller not configured in session-only harness",
+                    false,
+                ))
+            }
+            fn lifecycle_procs(
+                &self,
+                _filter: Option<&str>,
+                _include_all: bool,
+            ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+                Ok(Vec::new())
             }
             fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
                 LifecycleSnapshot {
@@ -6673,8 +7402,8 @@ mod tests {
                     ..LifecycleTeardownReport::default()
                 }
             }
-            fn lifecycle_cancel(&mut self) -> Result<(), String> {
-                Err("no active lifecycle to cancel".to_string())
+            fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
             }
             fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
                 self.mock_fs
@@ -7322,7 +8051,7 @@ mod tests {
             "@hyperrev:begin:l6\nlifecycle teardown: monitor_joined=true target_alive=true stop_signaled=true",
             "@hyperrev:end:l6:0\n",
             "@hyperrev:begin:l7\nlifecycle already closed\n@hyperrev:end:l7:0\n",
-            "@hyperrev:begin:l8\nlcload: invalid lifecycle phase: expected SessionReady or Active, got Closed\n@hyperrev:end:l8:1\n",
+            "@hyperrev:begin:l8\nlcload: invalid lifecycle phase: expected SessionReady or Active, got Closed\nerr_code=invalid_phase\n@hyperrev:end:l8:1\n",
             "@hyperrev:begin:l9\n@hyperrev:end:l9:0\n",
         ] {
             assert!(
@@ -7470,6 +8199,8 @@ mod tests {
             last_error: u32,
             alive: bool,
             signal_ready_on_load: bool,
+            block_main_module: bool,
+            proc_snap_calls: usize,
             modules: Vec<ProcessModule>,
             mod_cursor: usize,
             processes: Vec<(u32, String)>,
@@ -7495,6 +8226,8 @@ mod tests {
                     last_error: 0,
                     alive: true,
                     signal_ready_on_load: true,
+                    block_main_module: false,
+                    proc_snap_calls: 0,
                     modules: vec![
                         ProcessModule {
                             base: MAIN_BASE,
@@ -7537,6 +8270,19 @@ mod tests {
                 let agent_pe = build_pe64(0x8664, &[]);
                 st.map_image(MAIN_BASE, &main_pe);
                 st.map_image(KERNEL32_BASE, &k32_pe);
+                let mut pe32_wow = vec![0u8; 0x1000];
+                pe32_wow[0x00..0x02].copy_from_slice(&0x5A4Du16.to_le_bytes());
+                pe32_wow[0x3C..0x40].copy_from_slice(&0x80i32.to_le_bytes());
+                pe32_wow[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+                pe32_wow[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+                pe32_wow[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+                pe32_wow[0x94..0x96].copy_from_slice(&0x00E0u16.to_le_bytes());
+                pe32_wow[0x98..0x9A].copy_from_slice(&0x010Bu16.to_le_bytes());
+                pe32_wow[0xD0..0xD4].copy_from_slice(&0x1000u32.to_le_bytes());
+                st.local_files
+                    .insert(r"C:\Apps\TargetApp.exe".to_string(), main_pe);
+                st.local_files
+                    .insert(r"C:\Apps\WowApp.exe".to_string(), pe32_wow);
                 st.local_files.insert(r"C:\mods\agent.dll".to_string(), agent_pe);
                 st.local_files
                     .insert(r"C:\mods\bad.dll".to_string(), b"not-pe".to_vec());
@@ -7864,6 +8610,7 @@ mod tests {
                 let mut st = self.inner.lock().expect("lock");
                 if flags == TH32CS_SNAPPROCESS {
                     st.proc_cursor = 0;
+                    st.proc_snap_calls += 1;
                     PROC_SNAP
                 } else {
                     st.mod_cursor = 0;
@@ -7893,7 +8640,7 @@ mod tests {
                     return 0;
                 }
                 let mut st = self.inner.lock().expect("lock");
-                if st.mod_cursor >= st.modules.len() {
+                if st.block_main_module || st.mod_cursor >= st.modules.len() {
                     st.last_error = ERROR_NO_MORE_FILES;
                     return 0;
                 }
@@ -8290,7 +9037,8 @@ mod tests {
         impl RealLifecycleCliBackend {
             fn new() -> Self {
                 let mut kernel = KernelState::new();
-                kernel.curr_cr3 = WRITER_CR3;
+                kernel.user_cr3 = WRITER_CR3;
+                kernel.kernel_cr3 = WRITER_CR3;
                 Self {
                     sessions: SessionManager::new(),
                     lifecycle: LifecycleController::new(),
@@ -8499,29 +9247,64 @@ mod tests {
                 spec: &LaunchSpec,
                 policy: LifecyclePolicy,
                 attach_timeout_ms: u32,
-            ) -> Result<LifecycleSnapshot, String> {
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
                 let _ = self.lifecycle.reset_if_closed();
                 self.lifecycle
                     .launch_and_establish(&self.kernel, spec, policy, attach_timeout_ms)
-                    .map_err(|e| e.to_string())
+                    .map_err(LifecycleCommandError::from)
             }
             fn lifecycle_attach(
                 &mut self,
                 target: &AttachTarget,
                 attach_timeout_ms: u32,
-            ) -> Result<LifecycleSnapshot, String> {
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
                 let _ = self.lifecycle.reset_if_closed();
                 self.lifecycle
                     .attach_and_establish(&self.kernel, target, attach_timeout_ms)
-                    .map_err(|e| e.to_string())
+                    .map_err(LifecycleCommandError::from)
             }
             fn lifecycle_load(
                 &mut self,
                 spec: &ModuleLoadSpec,
-            ) -> Result<LoadedModuleReady, String> {
+            ) -> Result<LoadedModuleReady, LifecycleCommandError> {
                 self.lifecycle
                     .load_and_await_ready(spec)
-                    .map_err(|e| e.to_string())
+                    .map_err(LifecycleCommandError::from)
+            }
+            fn lifecycle_dry_run_launch(
+                &self,
+                spec: &LaunchSpec,
+                policy: LifecyclePolicy,
+                attach_timeout_ms: u32,
+            ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+                self.lifecycle
+                    .dry_run_launch(spec, policy, attach_timeout_ms)
+                    .map_err(LifecycleCommandError::from)
+            }
+            fn lifecycle_dry_run_attach(
+                &self,
+                target: &AttachTarget,
+                attach_timeout_ms: u32,
+            ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+                self.lifecycle
+                    .dry_run_attach(target, attach_timeout_ms)
+                    .map_err(LifecycleCommandError::from)
+            }
+            fn lifecycle_dry_run_load(
+                &self,
+                spec: &ModuleLoadSpec,
+            ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+                self.lifecycle
+                    .dry_run_load(spec)
+                    .map_err(LifecycleCommandError::from)
+            }
+            fn lifecycle_procs(
+                &self,
+                filter: Option<&str>,
+                include_all: bool,
+            ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+                crate::nt::process::enumerate_inspected_processes(filter, include_all)
+                    .map_err(LifecycleCommandError::from)
             }
             fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
                 self.lifecycle.snapshot()
@@ -8532,11 +9315,14 @@ mod tests {
             fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
                 self.lifecycle.teardown()
             }
-            fn lifecycle_cancel(&mut self) -> Result<(), String> {
+            fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
                 let Some(handle) = self.lifecycle.cancel_handle() else {
-                    return Err("no active lifecycle to cancel".to_string());
+                    return Err(LifecycleCommandError::no_active_lifecycle());
                 };
-                handle.cancel().map_err(|e| e.to_string())
+                handle.cancel().map_err(LifecycleCommandError::from)
+            }
+            fn lifecycle_shared_cancel(&self) -> Option<SharedLifecycleCancel> {
+                Some(self.lifecycle.shared_cancel())
             }
             fn read_file_bytes(&mut self, _path: &Path) -> Result<Vec<u8>, String> {
                 Err("unused".to_string())
@@ -8778,6 +9564,610 @@ mod tests {
                 );
             }
             assert_eq!(active_session_pid(), None);
+
+            // 10. `--dry-run` on lclaunch, lcattach, lcload + `lcprocs` execute read-only with zero
+            //     process spawn / session mutation / DLL load, emitting `err_code=` on errors.
+            let _ = host.take_ops();
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    r"lclaunch C:\Apps\TargetApp.exe --dry-run --timeout 1500"
+                ),
+                0
+            );
+            let dry_launch = cli.take_stdout();
+            assert!(
+                dry_launch.contains(
+                    "dry-run lclaunch: ok exe='C:\\Apps\\TargetApp.exe' arch=x64"
+                ),
+                "unexpected dry-run launch output: {dry_launch}"
+            );
+            assert!(host.take_ops().is_empty());
+
+            assert_eq!(
+                process_with(&mut cli, r"lclaunch C:\Apps\WowApp.exe --dry-run"),
+                1
+            );
+            let wow_err = cli.take_stdout();
+            assert!(wow_err.contains("err_code=unsupported_architecture\n"), "got: {wow_err}");
+            assert!(host.take_ops().is_empty());
+
+            assert_eq!(
+                process_with(&mut cli, "lcattach TargetApp --dry-run --timeout 800"),
+                0
+            );
+            let dry_attach = cli.take_stdout();
+            assert!(
+                dry_attach.contains(
+                    "dry-run lcattach: ok pid=6060 name='TargetApp.exe' arch=x64 access=ok timeout_ms=800"
+                ),
+                "unexpected dry-run attach output: {dry_attach}"
+            );
+            assert_eq!(active_session_pid(), None);
+
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    &format!(
+                        r"lcload C:\mods\agent.dll --sha256 {agent_sha} --no-ready-wait --dry-run"
+                    )
+                ),
+                0
+            );
+            let dry_load = cli.take_stdout();
+            assert!(
+                dry_load.contains("dry-run lcload: ok module='agent.dll' arch=x64")
+                    && dry_load.contains(&format!("sha256={agent_sha}"))
+                    && dry_load.contains("sha256_verified=true")
+                    && dry_load.contains("ready_wait=false"),
+                "unexpected dry-run load output: {dry_load}"
+            );
+
+            assert_eq!(process_with(&mut cli, "lcprocs target"), 0);
+            let procs_out = cli.take_stdout();
+            assert!(procs_out.contains("processes (1):\n"), "got: {procs_out}");
+            assert!(
+                procs_out.contains("pid=6060 ppid=4 arch=x64 access=ok name='TargetApp.exe'\n"),
+                "got: {procs_out}"
+            );
+
+            // 11. `lcload --no-ready-wait` transitions LoadingModule -> Active without waiting on
+            //     any ready event (even when `signal_ready_on_load == false`) and unloads cleanly.
+            host.inner.lock().expect("lock").signal_ready_on_load = false;
+            assert_eq!(process_with(&mut cli, "lcattach TargetApp --timeout 500"), 0);
+            let _ = cli.take_stdout();
+            let _ = host.take_ops();
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    &format!(r"lcload C:\mods\agent.dll --sha256 {agent_sha} --no-ready-wait")
+                ),
+                0
+            );
+            let nrw_out = cli.take_stdout();
+            assert!(nrw_out.contains("lifecycle module ready: 'agent.dll'"), "got: {nrw_out}");
+            assert!(nrw_out.contains("ready_wait=false"), "got: {nrw_out}");
+            assert_eq!(process_with(&mut cli, "lcphase"), 0);
+            assert!(cli.take_stdout().contains("phase=Active"));
+            assert_eq!(process_with(&mut cli, "lcteardown"), 0);
+            let nrw_td = cli.take_stdout();
+            assert!(nrw_td.contains("unloaded_modules=1"), "got: {nrw_td}");
+            assert!(host.take_ops().iter().any(|op| matches!(op, HostOp::FreeLibrary(_))));
+
+            // Helper: channel-backed streaming `Read + Send` for concurrent `--bridge` cancellation tests.
+            struct ChannelReader {
+                rx: std::sync::mpsc::Receiver<Vec<u8>>,
+                buf: Vec<u8>,
+                pos: usize,
+            }
+            impl Read for ChannelReader {
+                fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                    while self.pos >= self.buf.len() {
+                        match self.rx.recv() {
+                            Ok(chunk) => {
+                                self.buf = chunk;
+                                self.pos = 0;
+                            }
+                            Err(_) => return Ok(0),
+                        }
+                    }
+                    let n = (self.buf.len() - self.pos).min(out.len());
+                    out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                    self.pos += n;
+                    Ok(n)
+                }
+            }
+
+            // Helper: verifies strictly non-interleaved `@hyperrev:begin:<id>` / `@hyperrev:end:<id>:<st>`
+            // frames in exact expected ID order.
+            let assert_non_interleaved_frames = |output: &str, expected_ids: &[&str]| {
+                let mut active: Option<String> = None;
+                let mut completed: Vec<String> = Vec::new();
+                for line in output.lines() {
+                    if let Some(id) = line.strip_prefix("@hyperrev:begin:") {
+                        assert!(
+                            active.is_none(),
+                            "interleaved begin:{id} while {:?} still open\nfull:\n{output}",
+                            active
+                        );
+                        active = Some(id.to_string());
+                    } else if let Some(rest) = line.strip_prefix("@hyperrev:end:") {
+                        let (id, _status) = rest.rsplit_once(':').expect("end status");
+                        assert_eq!(
+                            active.as_deref(),
+                            Some(id),
+                            "mismatched end:{id} while {:?} open\nfull:\n{output}",
+                            active
+                        );
+                        active = None;
+                        completed.push(id.to_string());
+                    }
+                }
+                assert!(active.is_none(), "unclosed frame {:?}\nfull:\n{output}", active);
+                let expected_vec: Vec<String> =
+                    expected_ids.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(completed, expected_vec, "frame order mismatch\nfull:\n{output}");
+            };
+
+            // 12. Bridge concurrent `lccancel` interrupts blocked `lcload --ready-timeout 30000`
+            //     immediately without blocking stdin or interleaving frames.
+            host.inner.lock().expect("lock").signal_ready_on_load = false;
+            let _ = host.take_ops();
+            let (tx12, rx12) = std::sync::mpsc::channel::<Vec<u8>>();
+            let host12 = host.clone();
+            let writer12 = std::thread::spawn(move || {
+                tx12.send(b"c1\tlcattach TargetApp --timeout 500\n".to_vec())
+                    .expect("send c1");
+                tx12.send(b"c2\tlcload C:\\mods\\agent.dll --ready-timeout 30000\n".to_vec())
+                    .expect("send c2");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let loaded = host12
+                        .inner
+                        .lock()
+                        .expect("lock")
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, HostOp::LoadLibrary(_)));
+                    if loaded {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tx12.send(b"c3\tlccancel\n".to_vec()).expect("send c3");
+                tx12.send(b"c4\tlcteardown\n".to_vec()).expect("send c4");
+                tx12.send(b"c5\texit\n".to_vec()).expect("send c5");
+            });
+
+            let mut reader12 = ChannelReader {
+                rx: rx12,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let start12 = Instant::now();
+            assert_eq!(run_bridge_with(&mut reader12, &mut cli), 0);
+            let elapsed12 = start12.elapsed();
+            writer12.join().expect("join writer12");
+            let out12 = cli.take_stdout();
+            assert!(
+                elapsed12 < Duration::from_secs(3),
+                "bridge lcload must wake promptly on concurrent lccancel (took {elapsed12:?})"
+            );
+            assert_non_interleaved_frames(&out12, &["c1", "c2", "c3", "c4", "c5"]);
+            assert!(out12.contains("@hyperrev:end:c1:0\n"), "got:\n{out12}");
+            assert!(
+                out12.contains("err_code=canceled tainted=true\n@hyperrev:end:c2:1\n"),
+                "got:\n{out12}"
+            );
+            assert!(
+                out12.contains("@hyperrev:begin:c3\nlifecycle wait cancel signaled\n@hyperrev:end:c3:0\n"),
+                "got:\n{out12}"
+            );
+            assert!(out12.contains("skipped_tainted=true"), "got:\n{out12}");
+            assert!(out12.contains("@hyperrev:end:c4:0\n"), "got:\n{out12}");
+
+            // 13a. Bridge concurrent `lccancel` interrupts blocked `lcattach NeverAppears.exe`
+            //      even when another command (`lcphase`) is queued ahead of `lccancel`!
+            host.inner.lock().expect("lock").proc_snap_calls = 0;
+            let (tx13a, rx13a) = std::sync::mpsc::channel::<Vec<u8>>();
+            let host13a = host.clone();
+            let writer13a = std::thread::spawn(move || {
+                tx13a
+                    .send(b"a1\tlcattach NeverAppears.exe --timeout 30000\n".to_vec())
+                    .expect("send a1");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if host13a.inner.lock().expect("lock").proc_snap_calls >= 2 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tx13a.send(b"a2\tlcphase\n".to_vec()).expect("send a2");
+                tx13a.send(b"a3\tlccancel\n".to_vec()).expect("send a3");
+                tx13a.send(b"a4\tlcteardown\n".to_vec()).expect("send a4");
+                tx13a.send(b"a5\texit\n".to_vec()).expect("send a5");
+            });
+
+            let mut reader13a = ChannelReader {
+                rx: rx13a,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let start13a = Instant::now();
+            assert_eq!(run_bridge_with(&mut reader13a, &mut cli), 0);
+            let elapsed13a = start13a.elapsed();
+            writer13a.join().expect("join writer13a");
+            let out13a = cli.take_stdout();
+            assert!(
+                elapsed13a < Duration::from_secs(3),
+                "bridge lcattach must wake promptly on concurrent lccancel (took {elapsed13a:?})"
+            );
+            assert_non_interleaved_frames(&out13a, &["a1", "a2", "a3", "a4", "a5"]);
+            assert!(
+                out13a.contains("err_code=canceled\n@hyperrev:end:a1:1\n"),
+                "establish cancel must NOT be tainted; got:\n{out13a}"
+            );
+            assert!(
+                out13a.contains("@hyperrev:begin:a2\nlifecycle: phase=Faulted")
+                    && out13a.contains("tainted=false"),
+                "got:\n{out13a}"
+            );
+            assert!(
+                out13a.contains("@hyperrev:begin:a3\nlifecycle wait cancel signaled\n@hyperrev:end:a3:0\n"),
+                "got:\n{out13a}"
+            );
+
+            // 13b. Bridge concurrent `lccancel` interrupts blocked `lclaunch` main-image wait,
+            //      terminating/closing the job cleanly without tainting the controller.
+            host.inner.lock().expect("lock").block_main_module = true;
+            let _ = host.take_ops();
+            let (tx13b, rx13b) = std::sync::mpsc::channel::<Vec<u8>>();
+            let host13b = host.clone();
+            let writer13b = std::thread::spawn(move || {
+                tx13b
+                    .send(b"m1\tlclaunch C:\\Apps\\TargetApp.exe --timeout 30000\n".to_vec())
+                    .expect("send m1");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let spawned = host13b
+                        .inner
+                        .lock()
+                        .expect("lock")
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, HostOp::CreateProcess { .. }));
+                    if spawned {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tx13b.send(b"m2\tlccancel\n".to_vec()).expect("send m2");
+                tx13b.send(b"m3\tlcteardown\n".to_vec()).expect("send m3");
+                tx13b.send(b"m4\texit\n".to_vec()).expect("send m4");
+            });
+
+            let mut reader13b = ChannelReader {
+                rx: rx13b,
+                buf: Vec::new(),
+                pos: 0,
+            };
+            let start13b = Instant::now();
+            assert_eq!(run_bridge_with(&mut reader13b, &mut cli), 0);
+            let elapsed13b = start13b.elapsed();
+            writer13b.join().expect("join writer13b");
+            host.inner.lock().expect("lock").block_main_module = false;
+            host.inner.lock().expect("lock").signal_ready_on_load = true;
+            let out13b = cli.take_stdout();
+            assert!(
+                elapsed13b < Duration::from_secs(3),
+                "bridge lclaunch must wake promptly on concurrent lccancel (took {elapsed13b:?})"
+            );
+            assert_non_interleaved_frames(&out13b, &["m1", "m2", "m3", "m4"]);
+            assert!(
+                out13b.contains("err_code=canceled\n@hyperrev:end:m1:1\n"),
+                "launch establish cancel must NOT be tainted; got:\n{out13b}"
+            );
+            assert!(
+                out13b.contains("@hyperrev:begin:m2\nlifecycle wait cancel signaled\n@hyperrev:end:m2:0\n"),
+                "got:\n{out13b}"
+            );
+            let ops13b = host.take_ops();
+            assert!(ops13b.iter().any(|op| matches!(op, HostOp::TerminateJob(_))));
+            assert!(ops13b.contains(&HostOp::CloseJob));
         });
+    }
+
+    #[test]
+    fn lifecycle_new_options_parsing_lcprocs_and_err_code_lines() {
+        let mut backend = MockBackend::new();
+
+        // 1. Help text includes new flags and `lcprocs` command.
+        assert_eq!(process_with(&mut backend, "--help"), 0);
+        let help_out = backend.take_stdout();
+        assert!(help_out.contains("lcprocs"), "root help missing lcprocs");
+
+        assert_eq!(process_with(&mut backend, "lifecycle --help"), 0);
+        assert!(backend.take_stdout().contains("lcprocs"));
+
+        assert_eq!(process_with(&mut backend, "lcprocs --help"), 0);
+        let lcprocs_help = backend.take_stdout();
+        assert!(lcprocs_help.contains("--filter") && lcprocs_help.contains("--all"));
+
+        assert_eq!(process_with(&mut backend, "lcload --help"), 0);
+        let lcload_help = backend.take_stdout();
+        assert!(lcload_help.contains("--no-ready-wait") && lcload_help.contains("--dry-run"));
+
+        assert_eq!(process_with(&mut backend, "lclaunch --help"), 0);
+        assert!(backend.take_stdout().contains("--dry-run"));
+
+        assert_eq!(process_with(&mut backend, "lcattach --help"), 0);
+        assert!(backend.take_stdout().contains("--dry-run"));
+
+        // 2. Parse validation errors for new options emit `err_code=invalid_arguments`.
+        for bad_cmd in [
+            r"lclaunch C:\Apps\TargetApp.exe --dry-run=1",
+            "lcattach TargetApp --dry-run=true",
+            r"lcload C:\mods\agent.dll --dry-run=yes",
+            r"lcload C:\mods\agent.dll --no-ready-wait=1",
+            r"lcload C:\mods\agent.dll --no-ready-wait --ready-event Local\r",
+            "lcprocs a b",
+            "lcprocs --all=1",
+            "lcprocs --filter",
+            "lcprocs --unknown",
+            "lccancel extra",
+        ] {
+            assert_eq!(process_with(&mut backend, bad_cmd), 1, "expected error for {bad_cmd}");
+            let out = backend.take_stdout();
+            assert!(
+                out.contains("err_code=invalid_arguments\n"),
+                "missing err_code=invalid_arguments for {bad_cmd:?}; got:\n{out}"
+            );
+        }
+
+        // 3. `lcprocs` empty and populated formatting, filtering, `--all`, and aliases.
+        assert_eq!(process_with(&mut backend, "lcprocs"), 0);
+        assert_eq!(backend.take_stdout(), "processes: none\n");
+
+        backend.lifecycle_procs_list = vec![
+            InspectedProcess {
+                pid: 100,
+                parent_pid: 4,
+                name: "TargetApp.exe".to_string(),
+                arch: ProcessArchitecture::X64,
+                access: ProcessAccessHint::Ok,
+            },
+            InspectedProcess {
+                pid: 200,
+                parent_pid: 100,
+                name: "Protected.exe".to_string(),
+                arch: ProcessArchitecture::X64,
+                access: ProcessAccessHint::Denied { win32_error: 5 },
+            },
+            InspectedProcess {
+                pid: 300,
+                parent_pid: 100,
+                name: "Legacy32.exe".to_string(),
+                arch: ProcessArchitecture::Wow64,
+                access: ProcessAccessHint::Ok,
+            },
+            InspectedProcess {
+                pid: 400,
+                parent_pid: 4,
+                name: "PplService.exe".to_string(),
+                arch: ProcessArchitecture::Unknown,
+                access: ProcessAccessHint::Denied { win32_error: 5 },
+            },
+        ];
+
+        assert_eq!(process_with(&mut backend, "lcprocs"), 0);
+        assert_eq!(
+            backend.take_stdout(),
+            concat!(
+                "processes (3):\n",
+                "  pid=100 ppid=4 arch=x64 access=ok name='TargetApp.exe'\n",
+                "  pid=200 ppid=100 arch=x64 access=denied win32=5 name='Protected.exe'\n",
+                "  pid=400 ppid=4 arch=unknown access=denied win32=5 name='PplService.exe'\n",
+            )
+        );
+
+        assert_eq!(process_with(&mut backend, "lcps --all"), 0);
+        let all_out = backend.take_stdout();
+        assert!(all_out.contains("processes (4):\n"));
+        assert!(all_out.contains("pid=300 ppid=100 arch=wow64 access=ok name='Legacy32.exe'\n"));
+
+        assert_eq!(process_with(&mut backend, "lifecycle procs target"), 0);
+        assert_eq!(
+            backend.take_stdout(),
+            "processes (1):\n  pid=100 ppid=4 arch=x64 access=ok name='TargetApp.exe'\n"
+        );
+
+        assert_eq!(process_with(&mut backend, "lc ps --filter=200"), 0);
+        assert_eq!(
+            backend.take_stdout(),
+            "processes (1):\n  pid=200 ppid=100 arch=x64 access=denied win32=5 name='Protected.exe'\n"
+        );
+
+        // `lcprocs` backend error emits `err_code=`.
+        backend.lifecycle_procs_err = Some(LifecycleCommandError::from(
+            crate::nt::process::ProcessError::SnapshotFailed {
+                pid: 0,
+                win32_error: 5,
+            },
+        ));
+        assert_eq!(process_with(&mut backend, "lcprocs"), 1);
+        assert!(
+            backend
+                .take_stdout()
+                .contains("err_code=access_denied win32=5\n")
+        );
+        backend.lifecycle_procs_err = None;
+
+        // 4. Dry-run compact plan line formats via `MockBackend`.
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"lclaunch C:\Apps\TargetApp.exe --dry-run --detach-on-close --timeout 2000"
+            ),
+            0
+        );
+        let dry_l = backend.take_stdout();
+        assert!(
+            dry_l.contains("dry-run lclaunch: ok exe='C:\\Apps\\TargetApp.exe' arch=x64")
+                && dry_l.contains("terminate_on_close=false")
+                && dry_l.contains("timeout_ms=2000")
+                && dry_l.contains("phase=Idle"),
+            "got: {dry_l}"
+        );
+
+        assert_eq!(process_with(&mut backend, "lcattach 4242 --dry-run"), 0);
+        let dry_a = backend.take_stdout();
+        assert!(
+            dry_a.contains("dry-run lcattach: ok pid=4242 name='target.exe' arch=x64 access=ok"),
+            "got: {dry_a}"
+        );
+
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"lcload C:\mods\agent.dll --no-ready-wait --dry-run"
+            ),
+            0
+        );
+        let dry_m = backend.take_stdout();
+        assert!(
+            dry_m.contains("dry-run lcload: ok module='agent.dll' arch=x64")
+                && dry_m.contains("ready_wait=false"),
+            "got: {dry_m}"
+        );
+
+        // 5. Machine-readable `err_code=` lines for lifecycle errors (including pids, win32, tainted,
+        //    no_active_lifecycle, and teardown_error).
+        assert_eq!(process_with(&mut backend, "lccancel"), 1);
+        let cancel_err = backend.take_stdout();
+        assert!(cancel_err.contains("lccancel: no active lifecycle to cancel\n"));
+        assert!(cancel_err.contains("err_code=no_active_lifecycle\n"));
+
+        backend.lifecycle_attach_err = Some(
+            "process error: process name 'dup.exe' is ambiguous (matched pids: [100, 200])"
+                .to_string(),
+        );
+        assert_eq!(process_with(&mut backend, "lcattach dup.exe"), 1);
+        let ambig_err = backend.take_stdout();
+        assert!(
+            ambig_err.contains("err_code=ambiguous_process_name pids=100,200\n"),
+            "got:\n{ambig_err}"
+        );
+
+        backend.lifecycle_phase = LifecyclePhase::Idle;
+        backend.lifecycle_attach_err = Some(
+            "process error: OpenProcess failed for pid=900 (access=0x1f0fff, win32_error=5)"
+                .to_string(),
+        );
+        assert_eq!(process_with(&mut backend, "lcattach 900"), 1);
+        let denied_err = backend.take_stdout();
+        assert!(
+            denied_err.contains("err_code=access_denied win32=5\n"),
+            "got:\n{denied_err}"
+        );
+        backend.lifecycle_attach_err = None;
+        backend.lifecycle_phase = LifecyclePhase::Idle;
+
+        // Teardown errors emit `err_code=teardown_error` with extracted `win32=` when present.
+        assert_eq!(process_with(&mut backend, "lcattach 4242"), 0);
+        let _ = backend.take_stdout();
+        backend.lifecycle_teardown_errors =
+            vec!["terminate process: TerminateProcess failed: win32_error=5".to_string()];
+        assert_eq!(process_with(&mut backend, "lcteardown"), 1);
+        let td_err = backend.take_stdout();
+        assert!(
+            td_err.contains("err_code=teardown_error win32=5\n"),
+            "got:\n{td_err}"
+        );
+    }
+
+    #[test]
+    fn split_cr3_aliases_expose_kernel_and_user_cr3_while_stack_slots_stay_on_user_cr3() {
+        const USER_CR3: u64 = 0x0000_0001_1111_0001;
+        const KERNEL_CR3: u64 = 0x0000_0001_4455_6000;
+
+        let mut backend = MockBackend::new();
+        backend.kernel.user_cr3 = USER_CR3;
+        backend.kernel.kernel_cr3 = KERNEL_CR3;
+        backend.curr_cr3_val = USER_CR3;
+        backend.local_mem_io = true;
+        backend.virt_read_payload = 0x1122_3344_5566_7788u64.to_le_bytes().to_vec();
+        backend.phys_read_payload = 0xAABB_CCDDu32.to_le_bytes().to_vec();
+
+        // 1. `compile_aliases` maps `current_cr3` -> `kernel_cr3` and `user_cr3` -> `user_cr3`.
+        let aliases = compile_aliases(&backend.kernel);
+        assert_eq!(aliases.get(b"current_cr3".as_slice()), Some(&KERNEL_CR3));
+        assert_eq!(aliases.get(b"user_cr3".as_slice()), Some(&USER_CR3));
+
+        // 2. `gva` resolves both `current_cr3` and `user_cr3` case-insensitively.
+        assert_eq!(process_with(&mut backend, "gva current_cr3"), 0);
+        assert_eq!(backend.take_stdout(), "alias value: 0x144556000\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "gva USER_CR3"), 0);
+        assert_eq!(backend.take_stdout(), "alias value: 0x111110001\n");
+
+        // 3. `rgvm ntoskrnl.exe current_cr3 8` reads from `KERNEL_CR3` into the local stack
+        //    slot under `USER_CR3` (`backend.curr_cr3()`).
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "rgvm ntoskrnl.exe current_cr3 8"),
+            0
+        );
+        assert_eq!(backend.take_stdout(), "value: 0x1122334455667788\n");
+        assert!(backend.events.iter().any(|ev| matches!(
+            *ev,
+            Event::VirtCopy {
+                src_cr3,
+                src_va,
+                dst_cr3,
+                size: 8,
+                ..
+            } if src_cr3 == KERNEL_CR3
+                && src_va == 0xFFFF_F800_0100_0000
+                && dst_cr3 == USER_CR3
+        )));
+
+        // 4. `wgvm ntoskrnl.exe current_cr3 0x42 1` writes from the local stack slot under
+        //    `USER_CR3` (`backend.curr_cr3()`) to `KERNEL_CR3`.
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "wgvm ntoskrnl.exe current_cr3 0x42 1"),
+            0
+        );
+        assert_eq!(backend.captured_write_bytes, vec![0x42]);
+        assert!(backend.events.iter().any(|ev| matches!(
+            *ev,
+            Event::VirtCopy {
+                src_cr3,
+                dst_cr3,
+                dst_va,
+                size: 1,
+                ..
+            } if src_cr3 == USER_CR3
+                && dst_cr3 == KERNEL_CR3
+                && dst_va == 0xFFFF_F800_0100_0000
+        )));
+
+        // 5. `rgpm` and `wgpm` translate local stack slots using `USER_CR3` (`backend.curr_cr3()`).
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "rgpm 0x2000 4"), 0);
+        assert_eq!(backend.take_stdout(), "value: 0xaabbccdd\n");
+        assert!(backend.events.iter().any(|ev| matches!(
+            *ev,
+            Event::TranslateVa { cr3, .. } if cr3 == USER_CR3
+        )));
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "wgpm 0x2000 0x99 1"), 0);
+        assert_eq!(backend.captured_write_bytes, vec![0x99]);
+        assert!(backend.events.iter().any(|ev| matches!(
+            *ev,
+            Event::TranslateVa { cr3, .. } if cr3 == USER_CR3
+        )));
     }
 }

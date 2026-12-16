@@ -10,8 +10,15 @@
 //!   `KPROCESS.DirectoryTableBase`.
 //!
 //! Every offset derivation runs a mandatory self-check against the current process
-//! (`current_pid` vs `KernelState::curr_cr3`) and enforces a strict process-list walk bound
-//! against corrupted or cyclic links.
+//! (`current_pid`) and enforces a strict process-list walk bound against corrupted or cyclic
+//! links:
+//! - On non-KVA systems (`user_cr3 == kernel_cr3`), the derived `KPROCESS.DirectoryTableBase`
+//!   must equal `normalize_cr3(kernel.user_cr3)`.
+//! - Under Windows KVA Shadow / KPTI (`user_cr3 != kernel_cr3`), kernel structures are read
+//!   under `kernel.kernel_cr3` and the derived `KPROCESS.DirectoryTableBase` (`self_proc.cr3`)
+//!   is validated by confirming that it maps both a resident controller stack sentinel VA
+//!   identically to `user_cr3` (non-zero) and `ntoskrnl.exe` base identically to `kernel_cr3`
+//!   (non-zero).
 
 use core::fmt;
 use core::mem::size_of;
@@ -21,15 +28,12 @@ use iced_x86::{
     Decoder, DecoderError, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
     Mnemonic, OpAccess, OpKind, Register,
 };
+pub use shared::hypercall::{CR3_PAGE_TABLE_MASK, normalize_cr3};
 
 use crate::sys::kernel::KernelState;
 
 /// Default maximum number of `ActiveProcessLinks` nodes visited before aborting a walk.
 pub const DEFAULT_MAX_PROCESS_WALK: usize = 16_384;
-
-/// Physical PML4 base address mask for x86-64 CR3 (bits `[51:12]`), stripping PCID/PWT/PCD
-/// flags in `[11:0]` and upper control/reserved bits in `[63:52]`.
-pub const CR3_PAGE_TABLE_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 const EXPORT_PS_INITIAL_SYSTEM_PROCESS: &[u8] = b"PsInitialSystemProcess";
 const EXPORT_PS_GET_PROCESS_ID: &[u8] = b"PsGetProcessId";
@@ -53,13 +57,8 @@ const MAX_DTB_OFFSET: u64 = 0x1000;
 const _: () = {
     assert!(size_of::<usize>() == 8);
     assert!(cfg!(target_endian = "little"));
+    assert!(CR3_PAGE_TABLE_MASK == 0x0000_FFFF_FFFF_F000);
 };
-
-/// Masks an x86-64 CR3 / `DirectoryTableBase` value down to its page-aligned physical PML4 root.
-#[inline]
-pub const fn normalize_cr3(raw: u64) -> u64 {
-    raw & CR3_PAGE_TABLE_MASK
-}
 
 /// Dynamically derived kernel `EPROCESS` / `KPROCESS` offsets validated against the live
 /// current process.
@@ -93,7 +92,8 @@ pub struct ResolvedProcess {
 pub enum ProcessResolveError {
     /// Target or current PID was `0`.
     InvalidPid(u32),
-    /// `KernelState::curr_cr3` is zero or masks to a zero physical PML4 root.
+    /// `KernelState::user_cr3` or `KernelState::kernel_cr3` is zero or masks to a zero physical
+    /// PML4 root.
     InvalidCurrentCr3,
     /// `KernelState` does not have `ntoskrnl.exe` metadata cached.
     MissingNtoskrnl,
@@ -123,12 +123,26 @@ pub enum ProcessResolveError {
     },
     /// Self-check could not locate the current process in the kernel process list.
     SelfCheckProcessNotFound { current_pid: u32, visited: usize },
-    /// Self-check located the current process, but its derived `DirectoryTableBase` did not
-    /// match `KernelState::curr_cr3`.
+    /// Unified-CR3 self-check located the current process, but its derived `DirectoryTableBase`
+    /// did not match `KernelState::user_cr3` / `KernelState::kernel_cr3`.
     SelfCheckCr3Mismatch {
         current_pid: u32,
         expected_cr3: u64,
         observed_cr3: u64,
+    },
+    /// Split-CR3 (KVA Shadow) self-check located the current process, but its derived
+    /// `DirectoryTableBase` failed to translate either the controller's stack sentinel VA
+    /// identically to `user_cr3` (non-zero) or `ntoskrnl.exe` identically to `kernel_cr3`
+    /// (non-zero).
+    SelfCheckSplitTranslationMismatch {
+        current_pid: u32,
+        user_cr3: u64,
+        kernel_cr3: u64,
+        observed_cr3: u64,
+        user_sentinel_gpa: u64,
+        observed_sentinel_gpa: u64,
+        kernel_nt_gpa: u64,
+        observed_nt_gpa: u64,
     },
 }
 
@@ -136,7 +150,9 @@ impl fmt::Display for ProcessResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPid(pid) => write!(f, "invalid process id: {pid}"),
-            Self::InvalidCurrentCr3 => write!(f, "KernelState::curr_cr3 is zero or invalid"),
+            Self::InvalidCurrentCr3 => {
+                write!(f, "KernelState user_cr3 or kernel_cr3 is zero or invalid")
+            }
             Self::MissingNtoskrnl => write!(f, "ntoskrnl.exe metadata is not cached in KernelState"),
             Self::MissingExport(name) => write!(f, "ntoskrnl.exe export missing: {name}"),
             Self::KernelReadFailed { va, len } => {
@@ -181,6 +197,19 @@ impl fmt::Display for ProcessResolveError {
             } => write!(
                 f,
                 "self-check failed for pid={current_pid}: expected cr3=0x{expected_cr3:016x}, observed=0x{observed_cr3:016x}"
+            ),
+            Self::SelfCheckSplitTranslationMismatch {
+                current_pid,
+                user_cr3,
+                kernel_cr3,
+                observed_cr3,
+                user_sentinel_gpa,
+                observed_sentinel_gpa,
+                kernel_nt_gpa,
+                observed_nt_gpa,
+            } => write!(
+                f,
+                "split self-check failed for pid={current_pid}: user_cr3=0x{user_cr3:016x} kernel_cr3=0x{kernel_cr3:016x} observed_cr3=0x{observed_cr3:016x} sentinel_gpa(user=0x{user_sentinel_gpa:016x}, self=0x{observed_sentinel_gpa:016x}) nt_gpa(kernel=0x{kernel_nt_gpa:016x}, self=0x{observed_nt_gpa:016x})"
             ),
         }
     }
@@ -846,23 +875,36 @@ where
 }
 
 /// Derives `EPROCESS` / `KPROCESS` offsets from cached `ntoskrnl.exe` exports via an
-/// injectable kernel virtual-memory reader, then verifies them by walking the process list
-/// for `current_pid` and checking its `DirectoryTableBase` against `kernel.curr_cr3`.
-pub fn derive_offsets_with<FRead>(
+/// injectable kernel virtual-memory reader and VA translator, validates them against
+/// `current_pid`, and returns both the derived [`EprocessOffsets`] and the controller's own
+/// [`ResolvedProcess`] (so [`KernelState::init`] can pin `kernel_cr3` to
+/// `KPROCESS.DirectoryTableBase` under KVA Shadow).
+///
+/// Self-check policy:
+/// - Unified (`normalize_cr3(kernel.user_cr3) == normalize_cr3(kernel.kernel_cr3)`):
+///   enforces exact equality `self_proc.cr3 == user_cr3` without calling `translate_va`.
+/// - Split (`normalize_cr3(kernel.user_cr3) != normalize_cr3(kernel.kernel_cr3)`):
+///   verifies `translate_va(self_proc.cr3, sentinel_va) == translate_va(user_cr3, sentinel_va) != 0`
+///   for a live resident stack sentinel VA and
+///   `translate_va(self_proc.cr3, nt.base) == translate_va(kernel_cr3, nt.base) != 0`.
+pub fn derive_offsets_and_self_with_translate<FRead, FTranslate>(
     kernel: &KernelState,
     current_pid: u32,
     max_steps: usize,
     mut read_virt: FRead,
-) -> Result<EprocessOffsets, ProcessResolveError>
+    mut translate_va: FTranslate,
+) -> Result<(EprocessOffsets, ResolvedProcess), ProcessResolveError>
 where
     FRead: FnMut(u64, &mut [u8]) -> bool,
+    FTranslate: FnMut(u64, u64) -> u64,
 {
     if current_pid == 0 {
         return Err(ProcessResolveError::InvalidPid(current_pid));
     }
 
-    let expected_cr3 = normalize_cr3(kernel.curr_cr3);
-    if expected_cr3 == 0 {
+    let user_cr3 = normalize_cr3(kernel.user_cr3);
+    let kernel_cr3 = normalize_cr3(kernel.kernel_cr3);
+    if user_cr3 == 0 || kernel_cr3 == 0 {
         return Err(ProcessResolveError::InvalidCurrentCr3);
     }
 
@@ -943,8 +985,7 @@ where
         });
     }
 
-    // Mandatory self-check: resolve the current process and match its page-table root against
-    // `kernel.curr_cr3`.
+    // Mandatory self-check: locate the current process and validate its `DirectoryTableBase`.
     let nt_range = nt_image_range(kernel);
     let self_proc = match walk_process_list(&offsets, nt_range, current_pid, max_steps, &mut read_virt)
     {
@@ -958,15 +999,93 @@ where
         Err(err) => return Err(err),
     };
 
-    if self_proc.cr3 != expected_cr3 {
-        return Err(ProcessResolveError::SelfCheckCr3Mismatch {
-            current_pid,
-            expected_cr3,
-            observed_cr3: self_proc.cr3,
-        });
+    if user_cr3 == kernel_cr3 {
+        if self_proc.cr3 != user_cr3 {
+            return Err(ProcessResolveError::SelfCheckCr3Mismatch {
+                current_pid,
+                expected_cr3: user_cr3,
+                observed_cr3: self_proc.cr3,
+            });
+        }
+    } else {
+        // Under KVA Shadow (`user_cr3 != kernel_cr3`), verify that `self_proc.cr3` shares our
+        // controller's lower-half usermode page tables (stack sentinel GPA equals `user_cr3`'s
+        // translation and is non-zero) AND maps `ntoskrnl.exe` identically to `kernel_cr3`
+        // (non-zero).
+        let mut sentinel: u64 = 0x5A5A_A5A5_1337_C0DE;
+        // SAFETY: Volatile store materializes our live stack page and prevents the compiler from
+        // eliding `sentinel` before `translate_va` observes its VA.
+        unsafe {
+            core::ptr::write_volatile(&raw mut sentinel, 0x5A5A_A5A5_1337_C0DE);
+        }
+        let sentinel_va = (&raw const sentinel).expose_provenance() as u64;
+
+        let user_sentinel_gpa = translate_va(user_cr3, sentinel_va);
+        let observed_sentinel_gpa = translate_va(self_proc.cr3, sentinel_va);
+        let _ = core::hint::black_box(&raw const sentinel);
+
+        let nt_base = nt.base;
+        let (kernel_nt_gpa, observed_nt_gpa) = if nt_base != 0 {
+            (
+                translate_va(kernel_cr3, nt_base),
+                translate_va(self_proc.cr3, nt_base),
+            )
+        } else {
+            (0, 0)
+        };
+
+        let sentinel_ok = user_sentinel_gpa != 0 && observed_sentinel_gpa == user_sentinel_gpa;
+        let nt_ok = kernel_nt_gpa != 0 && observed_nt_gpa != 0 && observed_nt_gpa == kernel_nt_gpa;
+
+        if !sentinel_ok || !nt_ok {
+            return Err(ProcessResolveError::SelfCheckSplitTranslationMismatch {
+                current_pid,
+                user_cr3,
+                kernel_cr3,
+                observed_cr3: self_proc.cr3,
+                user_sentinel_gpa,
+                observed_sentinel_gpa,
+                kernel_nt_gpa,
+                observed_nt_gpa,
+            });
+        }
     }
 
-    Ok(offsets)
+    Ok((offsets, self_proc))
+}
+
+/// Derives and self-checks [`EprocessOffsets`] using injectable virtual-memory read and VA
+/// translation callbacks (supporting both unified and split KVA Shadow CR3 configurations).
+pub fn derive_offsets_with_translate<FRead, FTranslate>(
+    kernel: &KernelState,
+    current_pid: u32,
+    max_steps: usize,
+    read_virt: FRead,
+    translate_va: FTranslate,
+) -> Result<EprocessOffsets, ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FTranslate: FnMut(u64, u64) -> u64,
+{
+    derive_offsets_and_self_with_translate(kernel, current_pid, max_steps, read_virt, translate_va)
+        .map(|(offsets, _)| offsets)
+}
+
+/// Derives `EPROCESS` / `KPROCESS` offsets from cached `ntoskrnl.exe` exports via an
+/// injectable kernel virtual-memory reader for unified-CR3 (`user_cr3 == kernel_cr3`) states.
+///
+/// Fails closed if `user_cr3 != kernel_cr3` (use [`derive_offsets_with_translate`] or
+/// [`derive_offsets_and_self_with_translate`] to supply a VA translator under KVA Shadow).
+pub fn derive_offsets_with<FRead>(
+    kernel: &KernelState,
+    current_pid: u32,
+    max_steps: usize,
+    read_virt: FRead,
+) -> Result<EprocessOffsets, ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> bool,
+{
+    derive_offsets_with_translate(kernel, current_pid, max_steps, read_virt, |_, _| 0)
 }
 
 /// Resolves `target_pid` using previously derived and self-checked [`EprocessOffsets`] and
@@ -986,41 +1105,88 @@ where
 }
 
 /// Derives `EPROCESS` offsets from `kernel`'s cached `ntoskrnl.exe` exports, performs the
-/// current-process self-check against `(current_pid, kernel.curr_cr3)`, and resolves
+/// current-process self-check (unified equality or split translation verification), and resolves
 /// `target_pid`'s page-table root using `read_virt` bounded by `max_steps`.
-pub fn resolve_process_cr3_with<FRead>(
+pub fn resolve_process_cr3_with_translate<FRead, FTranslate>(
     kernel: &KernelState,
     current_pid: u32,
     target_pid: u32,
     max_steps: usize,
     mut read_virt: FRead,
+    translate_va: FTranslate,
 ) -> Result<ResolvedProcess, ProcessResolveError>
 where
     FRead: FnMut(u64, &mut [u8]) -> bool,
+    FTranslate: FnMut(u64, u64) -> u64,
 {
     if target_pid == 0 {
         return Err(ProcessResolveError::InvalidPid(target_pid));
     }
-    let offsets = derive_offsets_with(kernel, current_pid, max_steps, &mut read_virt)?;
+    let offsets = derive_offsets_with_translate(
+        kernel,
+        current_pid,
+        max_steps,
+        &mut read_virt,
+        translate_va,
+    )?;
     resolve_process_with_offsets(kernel, &offsets, target_pid, max_steps, &mut read_virt)
 }
 
-/// Derives and self-checks [`EprocessOffsets`] against the live kernel via
-/// [`KernelState::read_bytes_curr`] and [`crate::nt::process::current_pid`].
+/// Unified-CR3 convenience wrapper around [`resolve_process_cr3_with_translate`] (fails closed
+/// under split CR3 where a VA translator is required).
+pub fn resolve_process_cr3_with<FRead>(
+    kernel: &KernelState,
+    current_pid: u32,
+    target_pid: u32,
+    max_steps: usize,
+    read_virt: FRead,
+) -> Result<ResolvedProcess, ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> bool,
+{
+    resolve_process_cr3_with_translate(kernel, current_pid, target_pid, max_steps, read_virt, |_, _| 0)
+}
+
+/// Derives and self-checks [`EprocessOffsets`] alongside the controller's own
+/// [`ResolvedProcess`] against the live kernel via [`KernelState::read_bytes_curr`] (reading
+/// under `kernel.kernel_cr3`), [`crate::hypercall::translate_va`], and
+/// [`crate::nt::process::current_pid`].
 ///
 /// # Safety
-/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`] (valid live
-/// `kernel.curr_cr3` and Ring -1 hypercall attachment).
-pub unsafe fn derive_offsets(kernel: &KernelState) -> Result<EprocessOffsets, ProcessResolveError> {
+/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`] and
+/// [`crate::hypercall::translate_va`] (valid live `kernel.user_cr3`, `kernel.kernel_cr3`, and
+/// Ring -1 hypercall attachment).
+pub unsafe fn derive_offsets_and_self(
+    kernel: &KernelState,
+) -> Result<(EprocessOffsets, ResolvedProcess), ProcessResolveError> {
     let pid = crate::nt::process::current_pid();
-    derive_offsets_with(kernel, pid, DEFAULT_MAX_PROCESS_WALK, |va, buf| {
-        // SAFETY: Forwarded to caller's `derive_offsets` contract.
-        unsafe { kernel.read_bytes_curr(va, buf) }
-    })
+    derive_offsets_and_self_with_translate(
+        kernel,
+        pid,
+        DEFAULT_MAX_PROCESS_WALK,
+        |va, buf| {
+            // SAFETY: Forwarded to caller's `derive_offsets_and_self` contract.
+            unsafe { kernel.read_bytes_curr(va, buf) }
+        },
+        |cr3, va| {
+            // SAFETY: Forwarded to caller's `derive_offsets_and_self` contract.
+            unsafe { crate::hypercall::translate_va(cr3, va) }
+        },
+    )
+}
+
+/// Derives and self-checks [`EprocessOffsets`] against the live kernel via
+/// [`derive_offsets_and_self`].
+///
+/// # Safety
+/// Same preconditions as [`derive_offsets_and_self`].
+pub unsafe fn derive_offsets(kernel: &KernelState) -> Result<EprocessOffsets, ProcessResolveError> {
+    // SAFETY: Forwarded to caller's `derive_offsets` contract.
+    unsafe { derive_offsets_and_self(kernel) }.map(|(offsets, _)| offsets)
 }
 
 /// Resolves `target_pid`'s page-table root against the live kernel using pre-validated
-/// [`EprocessOffsets`].
+/// [`EprocessOffsets`] under `kernel.kernel_cr3`.
 ///
 /// # Safety
 /// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`].
@@ -1036,16 +1202,18 @@ pub unsafe fn resolve_process_cr3_cached(
 }
 
 /// One-shot live-kernel helper that derives offsets from `ntoskrnl.exe` exports, runs the
-/// current-process self-check, and resolves `target_pid`'s page-table root (CR3).
+/// current-process self-check (unified or split KVA Shadow), and resolves `target_pid`'s
+/// page-table root (CR3) under `kernel.kernel_cr3`.
 ///
 /// # Safety
-/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`].
+/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`] and
+/// [`crate::hypercall::translate_va`].
 pub unsafe fn resolve_process_cr3(
     kernel: &KernelState,
     target_pid: u32,
 ) -> Result<ResolvedProcess, ProcessResolveError> {
     let pid = crate::nt::process::current_pid();
-    resolve_process_cr3_with(
+    resolve_process_cr3_with_translate(
         kernel,
         pid,
         target_pid,
@@ -1053,6 +1221,10 @@ pub unsafe fn resolve_process_cr3(
         |va, buf| {
             // SAFETY: Forwarded to caller's `resolve_process_cr3` contract.
             unsafe { kernel.read_bytes_curr(va, buf) }
+        },
+        |cr3, va| {
+            // SAFETY: Forwarded to caller's `resolve_process_cr3` contract.
+            unsafe { crate::hypercall::translate_va(cr3, va) }
         },
     )
 }
@@ -1065,8 +1237,9 @@ mod tests {
 
     use super::{
         CR3_PAGE_TABLE_MASK, DEFAULT_MAX_PROCESS_WALK, EprocessOffsets, ProcessResolveError,
-        ResolvedProcess, derive_offsets_with, normalize_cr3, resolve_process_cr3_with,
-        resolve_process_with_offsets,
+        ResolvedProcess, derive_offsets_and_self_with_translate, derive_offsets_with,
+        derive_offsets_with_translate, normalize_cr3, resolve_process_cr3_with,
+        resolve_process_cr3_with_translate, resolve_process_with_offsets,
     };
 
     const NT_BASE: u64 = 0xFFFF_F800_1000_0000;
@@ -1251,7 +1424,8 @@ mod tests {
         exports.insert(b"KeStackAttachProcess".to_vec(), KE_STACK_ATTACH_VA);
 
         let mut kernel = KernelState::new();
-        kernel.curr_cr3 = curr_cr3;
+        kernel.user_cr3 = curr_cr3;
+        kernel.kernel_cr3 = curr_cr3;
         kernel.modules_list.insert(
             b"ntoskrnl.exe".to_vec(),
             KernelModule {
@@ -1401,8 +1575,9 @@ mod tests {
             .expect("fallback KeAttachProcess derivation should resolve");
         assert_eq!(resolved.pid, 777);
         assert_eq!(resolved.cr3, 0x0000_0004_9876_5000);
-        assert_eq!(normalize_cr3(0x8000_0004_9876_500F), 0x0000_0004_9876_5000);
-        assert_eq!(CR3_PAGE_TABLE_MASK, 0x000F_FFFF_FFFF_F000);
+        assert_eq!(normalize_cr3(0x800F_0004_9876_500F), 0x0000_0004_9876_5000);
+        assert_eq!(normalize_cr3(0x000F_0000_0000_0018), 0);
+        assert_eq!(CR3_PAGE_TABLE_MASK, 0x0000_FFFF_FFFF_F000);
     }
 
     #[test]
@@ -1522,7 +1697,13 @@ mod tests {
                 .unwrap_err(),
             ProcessResolveError::InvalidCurrentCr3
         );
-        empty_kernel.curr_cr3 = 0x1000;
+        empty_kernel.user_cr3 = 0x1000;
+        assert_eq!(
+            derive_offsets_with(&empty_kernel, 800, 32, |va, out| mem_ok.read(va, out))
+                .unwrap_err(),
+            ProcessResolveError::InvalidCurrentCr3
+        );
+        empty_kernel.kernel_cr3 = 0x1000;
         assert_eq!(
             derive_offsets_with(&empty_kernel, 800, 32, |va, out| mem_ok.read(va, out))
                 .unwrap_err(),
@@ -1557,5 +1738,243 @@ mod tests {
                 link_va: p2_links,
             }
         );
+    }
+
+    #[test]
+    fn split_cr3_self_check_validates_sentinel_and_nt_base_and_returns_self_proc() {
+        const USER_CR3: u64 = 0x0000_0001_1111_0001; // CPL-3 UserDirectoryTableBase (with PCID)
+        const NORM_USER: u64 = 0x0000_0001_1111_0000;
+        const BOOTSTRAP_KCR3: u64 = 0x0000_0000_001A_D000; // Bootstrap kernel CR3 (e.g., System)
+        const SELF_DTB: u64 = 0x0000_0001_4455_6000; // Controller KPROCESS.DirectoryTableBase
+        const TARGET_DTB: u64 = 0x0000_0002_CAFE_B000;
+        const SENTINEL_GPA: u64 = 0x0000_0000_8888_1238;
+        const NT_GPA: u64 = 0x0000_0000_0200_0000;
+
+        let procs = [
+            SynthProc {
+                eprocess: 0xFFFF_C000_0010_0000,
+                pid: 4,
+                raw_dtb: BOOTSTRAP_KCR3,
+            },
+            SynthProc {
+                eprocess: 0xFFFF_C000_0020_0000,
+                pid: 1200,
+                raw_dtb: SELF_DTB | 0x0002,
+            },
+            SynthProc {
+                eprocess: 0xFFFF_C000_0030_0000,
+                pid: 4444,
+                raw_dtb: TARGET_DTB,
+            },
+        ];
+
+        let (mut kernel, mem) = build_synthetic_fixture(0x1D0, 0x28, &procs, true, USER_CR3);
+        kernel.user_cr3 = USER_CR3;
+        kernel.kernel_cr3 = BOOTSTRAP_KCR3;
+
+        // 1. Happy path under split CR3: sentinel translates identically under `user_cr3` and
+        //    `self_proc.cr3`, and `nt_base` translates identically under `kernel_cr3` and
+        //    `self_proc.cr3`. Returns both `EprocessOffsets` and `self_proc` for pinning.
+        let mut seen_translations = Vec::<(u64, u64)>::new();
+        let (offsets, self_proc) = derive_offsets_and_self_with_translate(
+            &kernel,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| mem.read(va, out),
+            |cr3, va| {
+                seen_translations.push((cr3, va));
+                if va == NT_BASE {
+                    match cr3 {
+                        BOOTSTRAP_KCR3 | SELF_DTB => NT_GPA,
+                        _ => 0,
+                    }
+                } else {
+                    match cr3 {
+                        NORM_USER | SELF_DTB => SENTINEL_GPA,
+                        _ => 0,
+                    }
+                }
+            },
+        )
+        .expect("split self-check should pass when sentinel and nt_base translations match");
+        assert_eq!(offsets.unique_process_id, 0x1D0);
+        assert_eq!(offsets.directory_table_base, 0x28);
+        assert_eq!(
+            self_proc,
+            ResolvedProcess {
+                pid: 1200,
+                eprocess: 0xFFFF_C000_0020_0000,
+                cr3: SELF_DTB,
+                raw_directory_table_base: SELF_DTB | 0x0002,
+            }
+        );
+        assert_eq!(seen_translations.len(), 4);
+        assert_eq!(seen_translations[0].0, NORM_USER);
+        assert_eq!(seen_translations[1].0, SELF_DTB);
+        assert_eq!(seen_translations[0].1, seen_translations[1].1);
+        assert_ne!(seen_translations[0].1, 0);
+        assert_ne!(seen_translations[0].1, NT_BASE);
+        assert_eq!(seen_translations[2], (BOOTSTRAP_KCR3, NT_BASE));
+        assert_eq!(seen_translations[3], (SELF_DTB, NT_BASE));
+
+        // Target process resolution under split CR3 succeeds with pinned `kernel_cr3 = SELF_DTB`.
+        kernel.kernel_cr3 = self_proc.cr3;
+        let resolved_target = resolve_process_cr3_with_translate(
+            &kernel,
+            1200,
+            4444,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| mem.read(va, out),
+            |cr3, va| {
+                if va == NT_BASE {
+                    if cr3 == SELF_DTB { NT_GPA } else { 0 }
+                } else if cr3 == NORM_USER || cr3 == SELF_DTB {
+                    SENTINEL_GPA
+                } else {
+                    0
+                }
+            },
+        )
+        .expect("target CR3 resolution should succeed under pinned split kernel_cr3");
+        assert_eq!(resolved_target.pid, 4444);
+        assert_eq!(resolved_target.cr3, TARGET_DTB);
+
+        // Reset to bootstrap split state for negative self-check tests.
+        kernel.kernel_cr3 = BOOTSTRAP_KCR3;
+
+        // 2. Sentinel mismatch (different physical page under self_proc.cr3) fails closed.
+        let err_sentinel_mismatch = derive_offsets_with_translate(
+            &kernel,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| mem.read(va, out),
+            |cr3, va| {
+                if va == NT_BASE {
+                    if cr3 == BOOTSTRAP_KCR3 || cr3 == SELF_DTB {
+                        NT_GPA
+                    } else {
+                        0
+                    }
+                } else if cr3 == NORM_USER {
+                    SENTINEL_GPA
+                } else if cr3 == SELF_DTB {
+                    SENTINEL_GPA + 0x1000
+                } else {
+                    0
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_sentinel_mismatch,
+            ProcessResolveError::SelfCheckSplitTranslationMismatch {
+                current_pid: 1200,
+                user_cr3: NORM_USER,
+                kernel_cr3: BOOTSTRAP_KCR3,
+                observed_cr3: SELF_DTB,
+                user_sentinel_gpa: SENTINEL_GPA,
+                observed_sentinel_gpa: SENTINEL_GPA + 0x1000,
+                kernel_nt_gpa: NT_GPA,
+                observed_nt_gpa: NT_GPA,
+            }
+        );
+        assert!(err_sentinel_mismatch.to_string().contains("split self-check failed"));
+
+        // 3. Sentinel unmapped (0 == 0) must still fail closed.
+        let err_sentinel_zero = derive_offsets_with_translate(
+            &kernel,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| mem.read(va, out),
+            |cr3, va| {
+                if va == NT_BASE && (cr3 == BOOTSTRAP_KCR3 || cr3 == SELF_DTB) {
+                    NT_GPA
+                } else {
+                    0
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_sentinel_zero,
+            ProcessResolveError::SelfCheckSplitTranslationMismatch {
+                user_sentinel_gpa: 0,
+                observed_sentinel_gpa: 0,
+                ..
+            }
+        ));
+
+        // 4. `nt_base` unmapped under `self_proc.cr3` (e.g., accidentally read
+        //    `UserDirectoryTableBase`) fails closed.
+        let err_nt_unmapped = derive_offsets_with_translate(
+            &kernel,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| mem.read(va, out),
+            |cr3, va| {
+                if va == NT_BASE {
+                    if cr3 == BOOTSTRAP_KCR3 { NT_GPA } else { 0 }
+                } else if cr3 == NORM_USER || cr3 == SELF_DTB {
+                    SENTINEL_GPA
+                } else {
+                    0
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_nt_unmapped,
+            ProcessResolveError::SelfCheckSplitTranslationMismatch {
+                current_pid: 1200,
+                user_cr3: NORM_USER,
+                kernel_cr3: BOOTSTRAP_KCR3,
+                observed_cr3: SELF_DTB,
+                user_sentinel_gpa: SENTINEL_GPA,
+                observed_sentinel_gpa: SENTINEL_GPA,
+                kernel_nt_gpa: NT_GPA,
+                observed_nt_gpa: 0,
+            }
+        );
+
+        // 5. `nt_base` translates to a different GPA under `self_proc.cr3` than `kernel_cr3`
+        //    fails closed.
+        let err_nt_mismatch = derive_offsets_with_translate(
+            &kernel,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| mem.read(va, out),
+            |cr3, va| {
+                if va == NT_BASE {
+                    if cr3 == BOOTSTRAP_KCR3 {
+                        NT_GPA
+                    } else if cr3 == SELF_DTB {
+                        NT_GPA + 0x2000
+                    } else {
+                        0
+                    }
+                } else if cr3 == NORM_USER || cr3 == SELF_DTB {
+                    SENTINEL_GPA
+                } else {
+                    0
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_nt_mismatch,
+            ProcessResolveError::SelfCheckSplitTranslationMismatch {
+                kernel_nt_gpa: NT_GPA,
+                observed_nt_gpa,
+                ..
+            } if observed_nt_gpa == NT_GPA + 0x2000
+        ));
+
+        // 6. Calling unified `derive_offsets_with` on a split KernelState fails closed.
+        assert!(matches!(
+            derive_offsets_with(&kernel, 1200, DEFAULT_MAX_PROCESS_WALK, |va, out| {
+                mem.read(va, out)
+            }),
+            Err(ProcessResolveError::SelfCheckSplitTranslationMismatch { .. })
+        ));
     }
 }

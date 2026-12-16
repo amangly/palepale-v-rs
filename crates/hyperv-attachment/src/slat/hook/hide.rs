@@ -43,6 +43,16 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ia32::cr::Cr3;
 use shared::boot_info::BootInfo;
 
+/// Result of hiding guest physical page(s) in `HYPERV` and (when published) `SHADOW` SLAT tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HideOutcome {
+    /// `true` iff every requested page was hidden in `HYPERV` and (when published) `SHADOW`.
+    pub ok: bool,
+    /// `true` iff at least one SLAT leaf PTE was modified (requiring a cross-vCPU SLAT TLB
+    /// shootdown via [`crate::slat::hook::cache::flush_all`] even when `ok == false`).
+    pub mutated: bool,
+}
+
 /// Number of physical frame number bits in 4 KiB SLAT leaf PTEs (`bits [47:12]`).
 const PFN_4K_BITS: u32 = 36;
 
@@ -311,14 +321,15 @@ unsafe fn hide_in_root(
     page_count: usize,
     zero_pfn: u64,
     mut track: Option<&mut SlabVec<u64>>,
-) -> bool {
+) -> HideOutcome {
+    let mut mutated = false;
     for i in 0..page_count {
         let page_gpa = page_gpa_at(gpa, i);
         // SAFETY: Caller upholds all `slat::cr3::find_split_leaf` preconditions for `root` and
         // `page_gpa`.
         let pte = unsafe { cr3::find_split_leaf(root, page_gpa) };
         if pte.is_null() {
-            return false;
+            return HideOutcome { ok: false, mutated };
         }
 
         // SAFETY: `pte` is non-null, 8-byte-aligned, live, initialized, and exclusively
@@ -336,6 +347,7 @@ unsafe fn hide_in_root(
         unsafe {
             AtomicU64::from_ptr(pte.cast::<u64>()).store(entry.raw(), Ordering::Release);
         }
+        mutated = true;
 
         if let Some(hidden) = track.as_mut() {
             let masked = page_gpa & PAGE_ALIGN_MASK;
@@ -350,7 +362,7 @@ unsafe fn hide_in_root(
         }
     }
 
-    true
+    HideOutcome { ok: true, mutated }
 }
 
 /// Core hide implementation operating on an already-locked `&mut HookState` and parameterized only
@@ -385,14 +397,17 @@ unsafe fn hide_in_state<FHyperv, FShadow>(
     gpa: PhysAddr,
     page_count: usize,
     track: bool,
-) -> bool
+) -> HideOutcome
 where
     FHyperv: FnOnce() -> Cr3,
     FShadow: FnOnce() -> Cr3,
 {
     let new_needed = if track && page_count > 0 {
         let Some(needed) = count_new_hidden_pages(&state.hidden_pages, gpa, page_count) else {
-            return false;
+            return HideOutcome {
+                ok: false,
+                mutated: false,
+            };
         };
         needed
     } else {
@@ -400,7 +415,10 @@ where
     };
 
     let Some((zero_pfn, new_zero_page)) = prepare_zero_page(state) else {
-        return false;
+        return HideOutcome {
+            ok: false,
+            mutated: false,
+        };
     };
 
     if track && new_needed > 0 && !reserve_hidden_pages(&mut state.hidden_pages, new_needed) {
@@ -410,7 +428,10 @@ where
             // table (`docs/PORTING.md` §5 #39).
             unsafe { page::free(page_ptr.as_ptr(), 1) };
         }
-        return false;
+        return HideOutcome {
+            ok: false,
+            mutated: false,
+        };
     }
 
     if let Some((_, hpa)) = new_zero_page {
@@ -424,8 +445,9 @@ where
         None
     };
     // SAFETY: Caller upholds all `hide_in_root` preconditions for `hyperv_cr3` and `gpa`.
-    if !unsafe { hide_in_root(hyperv_cr3, gpa, page_count, zero_pfn, track_vec) } {
-        return false;
+    let hv = unsafe { hide_in_root(hyperv_cr3, gpa, page_count, zero_pfn, track_vec) };
+    if !hv.ok {
+        return hv;
     }
 
     // Query `SHADOW` strictly after `HYPERV` completes all `page_count` pages (`hide.cpp:63-69`,
@@ -433,12 +455,14 @@ where
     let shadow_cr3 = read_shadow();
     if shadow_cr3.raw() != 0 {
         // SAFETY: Caller upholds all `hide_in_root` preconditions for nonzero `shadow_cr3`.
-        if !unsafe { hide_in_root(shadow_cr3, gpa, page_count, zero_pfn, None) } {
-            return false;
-        }
+        let sh = unsafe { hide_in_root(shadow_cr3, gpa, page_count, zero_pfn, None) };
+        return HideOutcome {
+            ok: sh.ok,
+            mutated: hv.mutated || sh.mutated,
+        };
     }
 
-    true
+    hv
 }
 
 /// Core arbitrary-range hide acquiring `hooks.write()` once (`hide.cpp:53-72`).
@@ -452,7 +476,7 @@ unsafe fn hide_with<FHyperv, FShadow>(
     read_shadow: FShadow,
     gpa: PhysAddr,
     page_count: usize,
-) -> bool
+) -> HideOutcome
 where
     FHyperv: FnOnce() -> Cr3,
     FShadow: FnOnce() -> Cr3,
@@ -467,16 +491,17 @@ where
 /// `HookState.hidden_pages` (`hide.cpp:74-77`, `docs/PORTING.md` §5 #10, #39).
 ///
 /// # Safety
-/// Checked-empty exemption: when `HookState.heap_pages == 0`, returns `false` immediately without
-/// allocating or invoking `read_hyperv`/`read_shadow`. When `heap_pages > 0`, caller must uphold
-/// all [`hide_in_state`] preconditions for `(heap_gpa, heap_pages)` and keep the declared heap
-/// range stable while hidden. In all cases, caller must not already hold `hooks` or any lock at
-/// level `>= 3` and must not execute in NMI context.
+/// Checked-empty exemption: when `HookState.heap_pages == 0`, returns
+/// `HideOutcome { ok: false, mutated: false }` immediately without allocating or invoking
+/// `read_hyperv`/`read_shadow`. When `heap_pages > 0`, caller must uphold all [`hide_in_state`]
+/// preconditions for `(heap_gpa, heap_pages)` and keep the declared heap range stable while
+/// hidden. In all cases, caller must not already hold `hooks` or any lock at level `>= 3` and
+/// must not execute in NMI context.
 unsafe fn hide_heap_with<FHyperv, FShadow>(
     hooks: &HooksLock,
     read_hyperv: FHyperv,
     read_shadow: FShadow,
-) -> bool
+) -> HideOutcome
 where
     FHyperv: FnOnce() -> Cr3,
     FShadow: FnOnce() -> Cr3,
@@ -484,7 +509,10 @@ where
     let mut state = hooks.write();
     let heap_pages = state.heap_pages;
     if heap_pages == 0 {
-        return false;
+        return HideOutcome {
+            ok: false,
+            mutated: false,
+        };
     }
     let heap_gpa = state.heap_gpa;
     // SAFETY: `hooks.write()` is held exclusively (Lock Level 2); caller upholds all
@@ -554,7 +582,7 @@ pub fn init_hide(bi: &BootInfo) {
 ///   `Release` publication, hardware walker/A-D quiescence or architectural tolerances, and
 ///   caller-managed SLAT/TLB cache synchronization) boundaries.
 #[must_use]
-pub unsafe fn hide(gpa: PhysAddr, page_count: usize) -> bool {
+pub unsafe fn hide(gpa: PhysAddr, page_count: usize) -> HideOutcome {
     // SAFETY: Caller upholds all non-NMI, lock-hierarchy, `cr3::init()` happens-before,
     // `init_shadow()` non-concurrency, live SLAT mapping, allocator, exclusive software ownership,
     // and §5 #11 / #36 / #37 / #39 preconditions.
@@ -584,12 +612,12 @@ pub unsafe fn hide(gpa: PhysAddr, page_count: usize) -> bool {
 /// - When `HookState.heap_pages > 0`, caller must uphold all [`hide`] safety preconditions for the
 ///   declared `(heap_gpa, heap_pages)` range and keep that declared heap range stable while hidden.
 #[must_use]
-pub unsafe fn hide_heap() -> bool {
-    // SAFETY: Under the checked-empty exemption (`heap_pages == 0`), returns `false` without
-    // allocating or reading roots/tables. When `heap_pages > 0`, caller upholds all non-NMI,
-    // lock-hierarchy, `cr3::init()` happens-before, `init_shadow()` non-concurrency, stable heap
-    // range, live SLAT mapping, allocator, exclusive software ownership, and §5 #11 / #36 / #37 /
-    // #39 preconditions.
+pub unsafe fn hide_heap() -> HideOutcome {
+    // SAFETY: Under the checked-empty exemption (`heap_pages == 0`), returns
+    // `HideOutcome { ok: false, mutated: false }` without allocating or reading roots/tables.
+    // When `heap_pages > 0`, caller upholds all non-NMI, lock-hierarchy, `cr3::init()`
+    // happens-before, `init_shadow()` non-concurrency, stable heap range, live SLAT mapping,
+    // allocator, exclusive software ownership, and §5 #11 / #36 / #37 / #39 preconditions.
     unsafe { hide_heap_with(&HOOKS, cr3::hyperv, cr3::shadow) }
 }
 
@@ -656,8 +684,10 @@ mod tests {
         assert_eq!(state.hidden_pages.capacity(), 0);
         assert!(state.split_exec_grants.is_empty());
         assert_eq!(state.split_exec_grants.capacity(), 0);
+        assert!(state.retired_pts.is_empty());
         drop(state);
         assert_eq!(HOOKS.active_hook_count(), 0);
+        assert_eq!(HOOKS.retired_pt_count(), 0);
     }
 
     fn assert_hooks_unlocked() {
@@ -1033,10 +1063,16 @@ mod tests {
             assert_eq!(initial_free, 64);
 
             // Real public `hide_heap()` on clean state (`heap_pages == 0`): checked-empty
-            // exemption returns `false` without allocating or reading roots.
+            // exemption returns `ok: false, mutated: false` without allocating or reading roots.
             // SAFETY: `HookState.heap_pages == 0`, invoking the checked-empty exemption outside
             // NMI context with no locks held.
-            assert!(!unsafe { hide_heap() });
+            assert_eq!(
+                unsafe { hide_heap() },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(page::free_count(), initial_free);
             assert_hooks_unlocked();
             assert_hooks_clean();
@@ -1061,7 +1097,13 @@ mod tests {
 
             // Real public `hide_heap()` still hits checked-empty exemption when floored to 0.
             // SAFETY: `HookState.heap_pages == 0` (checked-empty exemption), outside NMI context.
-            assert!(!unsafe { hide_heap() });
+            assert_eq!(
+                unsafe { hide_heap() },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(page::free_count(), initial_free);
             assert_hooks_unlocked();
 
@@ -1069,7 +1111,7 @@ mod tests {
             let mut hv_calls = 0usize;
             let mut sh_calls = 0usize;
             // SAFETY: `heap_pages == 0` checked-empty exemption; no locks held, outside NMI.
-            let ok = unsafe {
+            let out = unsafe {
                 hide_heap_with(
                     &HOOKS,
                     || {
@@ -1082,7 +1124,13 @@ mod tests {
                     },
                 )
             };
-            assert!(!ok);
+            assert_eq!(
+                out,
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(hv_calls, 0);
             assert_eq!(sh_calls, 0);
             assert_eq!(page::free_count(), initial_free);
@@ -1143,7 +1191,7 @@ mod tests {
             let mut hv_calls = 0usize;
             let mut sh_calls = 0usize;
             // SAFETY: `page_count == 0` dereferences no SLAT tables; outside NMI, no locks held.
-            let ok = unsafe {
+            let out = unsafe {
                 hide_with(
                     &HOOKS,
                     || {
@@ -1158,7 +1206,13 @@ mod tests {
                     0,
                 )
             };
-            assert!(!ok);
+            assert_eq!(
+                out,
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(hv_calls, 0);
             assert_eq!(sh_calls, 0);
             assert_eq!(HOOKS.read().zero_page_hpa, 0);
@@ -1188,7 +1242,7 @@ mod tests {
 
             // SAFETY: `page_count == 0` performs zero SLAT table reads/writes; outside NMI, no
             // locks held, allocator initialized with valid identity mapping.
-            let ok = unsafe {
+            let out = unsafe {
                 hide_with(
                     &HOOKS,
                     || {
@@ -1203,7 +1257,13 @@ mod tests {
                     0,
                 )
             };
-            assert!(ok);
+            assert_eq!(
+                out,
+                HideOutcome {
+                    ok: true,
+                    mutated: false
+                }
+            );
             assert_eq!(*events.borrow(), ["hyperv", "shadow"]);
             assert_eq!(page::free_count(), before_free - 1);
 
@@ -1225,7 +1285,7 @@ mod tests {
             // Second zero-count call reuses cached `zero_page_hpa` with zero further allocations.
             events.borrow_mut().clear();
             // SAFETY: `page_count == 0` performs zero SLAT table reads/writes.
-            let ok2 = unsafe {
+            let out2 = unsafe {
                 hide_with(
                     &HOOKS,
                     || {
@@ -1240,7 +1300,13 @@ mod tests {
                     0,
                 )
             };
-            assert!(ok2);
+            assert_eq!(
+                out2,
+                HideOutcome {
+                    ok: true,
+                    mutated: false
+                }
+            );
             assert_eq!(*events.borrow(), ["hyperv", "shadow"]);
             assert_eq!(page::free_count(), before_free - 1);
             assert_eq!(HOOKS.read().zero_page_hpa, cached_hpa);
@@ -1307,7 +1373,7 @@ mod tests {
             // non-present) with `SHADOW == Cr3(0)` -> `SHADOW` skipped, frame-0 poison untouched.
             let order = RefCell::new(Vec::new());
             // SAFETY: `hv_cr3` maps valid synthetic tables in the live arena; outside NMI.
-            let ok = unsafe {
+            let out = unsafe {
                 hide_with(
                     &HOOKS,
                     || {
@@ -1322,7 +1388,13 @@ mod tests {
                     3,
                 )
             };
-            assert!(ok);
+            assert_eq!(
+                out,
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(*order.borrow(), ["hyperv", "shadow"]);
 
             let zero_pfn = {
@@ -1364,21 +1436,27 @@ mod tests {
             // 2. Hide 2 MiB and 1 GiB targets across BOTH `HYPERV` and nonzero `SHADOW`.
             order.borrow_mut().clear();
             // SAFETY: Both `hv_cr3` and `sh_cr3` map valid synthetic tables; allocator initialized.
-            assert!(unsafe {
-                hide_with(
-                    &HOOKS,
-                    || {
-                        order.borrow_mut().push("hyperv");
-                        hv_cr3
-                    },
-                    || {
-                        order.borrow_mut().push("shadow");
-                        sh_cr3
-                    },
-                    gpa_2mb_target,
-                    1,
-                )
-            });
+            assert_eq!(
+                unsafe {
+                    hide_with(
+                        &HOOKS,
+                        || {
+                            order.borrow_mut().push("hyperv");
+                            hv_cr3
+                        },
+                        || {
+                            order.borrow_mut().push("shadow");
+                            sh_cr3
+                        },
+                        gpa_2mb_target,
+                        1,
+                    )
+                },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(*order.borrow(), ["hyperv", "shadow"]);
 
             // SAFETY: Both roots now have split 4 KiB page tables for `gpa_2mb_target`.
@@ -1410,7 +1488,13 @@ mod tests {
 
             // 1 GiB split + hide in both `HYPERV` and `SHADOW`.
             // SAFETY: Both roots have valid 1 GiB leaves; allocator has plenty of free pages.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, gpa_1gb_target, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, gpa_1gb_target, 1) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             // SAFETY: Both roots now have 1 GiB -> 2 MiB -> 4 KiB split paths.
             unsafe {
                 let hv_leaf = TableCarrierPool::read_4kb_leaf(hv_pml4, gpa_1gb_target);
@@ -1451,7 +1535,13 @@ mod tests {
                 pool.map_4kb(sh_pml4, wrap_next, raw_wrap_hi);
             }
             // SAFETY: Raw `Cr3(0)` validly references `frame0_pml4` at frame 0; `sh_cr3` valid.
-            assert!(unsafe { hide_with(&HOOKS, || Cr3::from_raw(0), || sh_cr3, wrap_start, 2) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || Cr3::from_raw(0), || sh_cr3, wrap_start, 2) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             // SAFETY: Tables remain live in the mapped arena.
             unsafe {
                 assert_eq!(
@@ -1486,7 +1576,13 @@ mod tests {
                 pool.map_4kb(frame0_pml4, gpa_sh_frame0, raw_sh_f0);
             }
             // SAFETY: Both `hv_cr3` and `sh_frame0_cr3` validly map synthetic tables.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || sh_frame0_cr3, gpa_sh_frame0, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || sh_frame0_cr3, gpa_sh_frame0, 1) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             // SAFETY: Tables remain live in the mapped arena.
             unsafe {
                 assert_eq!(
@@ -1528,7 +1624,7 @@ mod tests {
             let mut hv_calls = 0usize;
             let mut sh_calls = 0usize;
             // SAFETY: Fails during `prepare_zero_page` before any root query or table access.
-            let ok = unsafe {
+            let out = unsafe {
                 hide_with(
                     &HOOKS,
                     || {
@@ -1543,7 +1639,13 @@ mod tests {
                     0,
                 )
             };
-            assert!(!ok);
+            assert_eq!(
+                out,
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(hv_calls, 0);
             assert_eq!(sh_calls, 0);
             assert_eq!(HOOKS.read().zero_page_hpa, 0);
@@ -1564,7 +1666,7 @@ mod tests {
                 with_identity_map(high_base, || {
                     // SAFETY: Fails during `prepare_zero_page` (>36-bit PFN) before any root
                     // query or table access; outside NMI, no locks held.
-                    let ok_hi = hide_with(
+                    let out_hi = hide_with(
                         &HOOKS,
                         || {
                             hv_calls += 1;
@@ -1577,7 +1679,13 @@ mod tests {
                         0x2000,
                         0,
                     );
-                    assert!(!ok_hi);
+                    assert_eq!(
+                        out_hi,
+                        HideOutcome {
+                            ok: false,
+                            mutated: false
+                        }
+                    );
                 });
             }
             assert_eq!(hv_calls, 0);
@@ -1594,9 +1702,15 @@ mod tests {
             let hold_page0 = page::alloc(1).expect("page 0 must allocate");
             assert_eq!(mem::phys_for_map(hold_page0.as_ptr()), 0);
             // SAFETY: `page_count == 0` performs zero SLAT table accesses.
-            assert!(unsafe {
-                hide_with(&HOOKS, || Cr3::from_raw(0), || Cr3::from_raw(0), 0x2000, 0)
-            });
+            assert_eq!(
+                unsafe {
+                    hide_with(&HOOKS, || Cr3::from_raw(0), || Cr3::from_raw(0), 0x2000, 0)
+                },
+                HideOutcome {
+                    ok: true,
+                    mutated: false
+                }
+            );
             assert_eq!(HOOKS.read().zero_page_hpa, PAGE_SIZE as u64);
             assert_eq!(page::free_count(), HVA_HEAP_PAGE_COUNT - 2);
 
@@ -1604,16 +1718,22 @@ mod tests {
             let cached_hpa = HOOKS.read().zero_page_hpa;
             let free_after_cache = page::free_count();
             // Oversized count fails before table access and must never free cached `zero_page_hpa`.
-            // SAFETY: Oversized count returns `false` before querying roots or tables.
-            assert!(!unsafe {
-                hide_with(
-                    &HOOKS,
-                    || Cr3::from_raw(0),
-                    || Cr3::from_raw(0),
-                    0x2000,
-                    MAX_HIDDEN_PAGES + 1,
-                )
-            });
+            // SAFETY: Oversized count returns `ok: false, mutated: false` before querying roots or tables.
+            assert_eq!(
+                unsafe {
+                    hide_with(
+                        &HOOKS,
+                        || Cr3::from_raw(0),
+                        || Cr3::from_raw(0),
+                        0x2000,
+                        MAX_HIDDEN_PAGES + 1,
+                    )
+                },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(HOOKS.read().zero_page_hpa, cached_hpa);
             assert_eq!(page::free_count(), free_after_cache);
 
@@ -1622,9 +1742,15 @@ mod tests {
             for bad_cached in [PAGE_SIZE as u64 | 0x10, (PFN_4K_MAX + 1) << PAGE_SHIFT] {
                 HOOKS.write().zero_page_hpa = bad_cached;
                 // SAFETY: `prepare_zero_page` rejects before root query or table access.
-                assert!(!unsafe {
-                    hide_with(&HOOKS, || Cr3::from_raw(0), || Cr3::from_raw(0), 0x2000, 0)
-                });
+                assert_eq!(
+                    unsafe {
+                        hide_with(&HOOKS, || Cr3::from_raw(0), || Cr3::from_raw(0), 0x2000, 0)
+                    },
+                    HideOutcome {
+                        ok: false,
+                        mutated: false
+                    }
+                );
                 assert_eq!(HOOKS.read().zero_page_hpa, bad_cached);
                 assert_eq!(page::free_count(), free_after_cache);
             }
@@ -1650,18 +1776,24 @@ mod tests {
 
             let mut sh_calls = 0usize;
             // SAFETY: `hv_cr3` maps a valid zeroed (non-present) PML4 inside the mapped arena.
-            assert!(!unsafe {
-                hide_with(
-                    &HOOKS,
-                    || hv_cr3,
-                    || {
-                        sh_calls += 1;
-                        sh_cr3
-                    },
-                    0x0001_0000,
-                    1,
-                )
-            });
+            assert_eq!(
+                unsafe {
+                    hide_with(
+                        &HOOKS,
+                        || hv_cr3,
+                        || {
+                            sh_calls += 1;
+                            sh_cr3
+                        },
+                        0x0001_0000,
+                        1,
+                    )
+                },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(sh_calls, 0);
             let cached_hpa = {
                 let state = HOOKS.read();
@@ -1675,7 +1807,13 @@ mod tests {
 
             // Subsequent zero-count call reuses the retained cached zero page with zero new allocs.
             // SAFETY: `page_count == 0` dereferences no SLAT tables.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), 0x0001_0000, 0) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), 0x0001_0000, 0) },
+                HideOutcome {
+                    ok: true,
+                    mutated: false
+                }
+            );
             assert_eq!(HOOKS.read().zero_page_hpa, cached_hpa);
             assert_eq!(page::free_count(), free_start - 2);
         };
@@ -1708,21 +1846,27 @@ mod tests {
                 let mut hv_calls = 0usize;
                 let mut sh_calls = 0usize;
                 // SAFETY: Rejects before root query or table access.
-                assert!(!unsafe {
-                    hide_with(
-                        &HOOKS,
-                        || {
-                            hv_calls += 1;
-                            hv_cr3
-                        },
-                        || {
-                            sh_calls += 1;
-                            Cr3::from_raw(0)
-                        },
-                        gpa0,
-                        bad_count,
-                    )
-                });
+                assert_eq!(
+                    unsafe {
+                        hide_with(
+                            &HOOKS,
+                            || {
+                                hv_calls += 1;
+                                hv_cr3
+                            },
+                            || {
+                                sh_calls += 1;
+                                Cr3::from_raw(0)
+                            },
+                            gpa0,
+                            bad_count,
+                        )
+                    },
+                    HideOutcome {
+                        ok: false,
+                        mutated: false
+                    }
+                );
                 assert_eq!(hv_calls, 0);
                 assert_eq!(sh_calls, 0);
                 assert_eq!(page::free_count(), start_free);
@@ -1744,19 +1888,25 @@ mod tests {
             }
             assert_eq!(page::free_count(), 1);
             let mut hv_calls = 0usize;
-            // SAFETY: Preflight OOM returns `false` before querying roots or touching tables.
-            assert!(!unsafe {
-                hide_with(
-                    &HOOKS,
-                    || {
-                        hv_calls += 1;
-                        hv_cr3
-                    },
-                    || Cr3::from_raw(0),
-                    gpa0,
-                    1,
-                )
-            });
+            // SAFETY: Preflight OOM returns `ok: false, mutated: false` before querying roots or touching tables.
+            assert_eq!(
+                unsafe {
+                    hide_with(
+                        &HOOKS,
+                        || {
+                            hv_calls += 1;
+                            hv_cr3
+                        },
+                        || Cr3::from_raw(0),
+                        gpa0,
+                        1,
+                    )
+                },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(hv_calls, 0);
             assert_eq!(page::free_count(), 1);
             assert_eq!(HOOKS.read().zero_page_hpa, 0);
@@ -1774,7 +1924,13 @@ mod tests {
             unsafe { page::free(extra.as_ptr(), 1) };
             assert_eq!(page::free_count(), 2);
             // SAFETY: `hv_cr3` maps valid synthetic tables in the live arena.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0, 1) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(page::free_count(), 0);
             let zero_hpa = HOOKS.read().zero_page_hpa;
             let zero_pfn = zero_hpa >> PAGE_SHIFT;
@@ -1789,13 +1945,25 @@ mod tests {
             // 4. Repeated hide on identical GPA & unaligned offset (`gpa0 | 0x789`) succeeds with
             // ZERO free pages remaining and ZERO `hidden_pages` growth.
             // SAFETY: `hv_cr3` maps valid synthetic tables.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0 | 0x789, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0 | 0x789, 1) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(HOOKS.read().hidden_pages.as_slice(), &[gpa0]);
             assert_eq!(HOOKS.read().hidden_pages.capacity(), MIN_HIDDEN_CAP);
 
             // Overlapping range `[gpa0, gpa1]` appends only `gpa1` (no duplicate `gpa0`).
             // SAFETY: `hv_cr3` maps valid synthetic tables; `hidden_pages` has room (`cap == 16`).
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0, 2) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0, 2) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(HOOKS.read().hidden_pages.as_slice(), &[gpa0, gpa1]);
             assert_eq!(HOOKS.read().hidden_pages.capacity(), MIN_HIDDEN_CAP);
 
@@ -1819,8 +1987,14 @@ mod tests {
                 assert_eq!(state.hidden_pages.len(), MIN_HIDDEN_CAP);
             }
             assert_eq!(page::free_count(), 0);
-            // SAFETY: Preflight OOM returns `false` before querying roots or touching tables.
-            assert!(!unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_overflow, 1) });
+            // SAFETY: Preflight OOM returns `ok: false, mutated: false` before querying roots or touching tables.
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_overflow, 1) },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(HOOKS.read().zero_page_hpa, zero_hpa);
             assert_eq!(HOOKS.read().hidden_pages.len(), MIN_HIDDEN_CAP);
             assert_eq!(HOOKS.read().hidden_pages.capacity(), MIN_HIDDEN_CAP);
@@ -1832,7 +2006,13 @@ mod tests {
 
             // Already-tracked GPA STILL succeeds even at full capacity with 0 free pages!
             // SAFETY: `hv_cr3` maps valid synthetic tables.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0, 2) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa0, 2) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(HOOKS.read().hidden_pages.len(), MIN_HIDDEN_CAP);
 
             for p in held.drain(..) {
@@ -1858,7 +2038,13 @@ mod tests {
 
             // Seed zero page + `hidden_pages` at exact 1024 entries (2 raw pages = 8 KiB).
             // SAFETY: `page_count == 0` ensures zero page with zero table walks.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), target_gpa, 0) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), target_gpa, 0) },
+                HideOutcome {
+                    ok: true,
+                    mutated: false
+                }
+            );
             let zero_pfn = HOOKS.read().zero_page_hpa >> PAGE_SHIFT;
             {
                 let mut state = HOOKS.write();
@@ -1879,7 +2065,13 @@ mod tests {
             }
             assert_eq!(page::free_count(), 2);
             // SAFETY: Fails during `reserve_hidden_pages` before touching tables.
-            assert!(!unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), target_gpa, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), target_gpa, 1) },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(HOOKS.read().hidden_pages.len(), 1024);
             assert_eq!(HOOKS.read().hidden_pages.capacity(), 1024);
             // SAFETY: Table remains live.
@@ -1895,7 +2087,13 @@ mod tests {
             unsafe { page::free(one.as_ptr(), 1) };
             assert_eq!(page::free_count(), 3);
             // SAFETY: `hv_cr3` maps valid synthetic tables.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), target_gpa, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), target_gpa, 1) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             {
                 let state = HOOKS.read();
                 assert_eq!(state.hidden_pages.len(), 1025);
@@ -1972,7 +2170,7 @@ mod tests {
 
             let mut sh_calls = 0usize;
             // SAFETY: Tables live inside mapped arena.
-            let ok_partial = unsafe {
+            let out_partial = unsafe {
                 hide_with(
                     &HOOKS,
                     || hv_cr3,
@@ -1984,7 +2182,13 @@ mod tests {
                     4,
                 )
             };
-            assert!(!ok_partial);
+            assert_eq!(
+                out_partial,
+                HideOutcome {
+                    ok: false,
+                    mutated: true
+                }
+            );
             assert_eq!(
                 sh_calls, 0,
                 "SHADOW must not be queried after HYPERV failure"
@@ -2014,7 +2218,13 @@ mod tests {
             // SAFETY: Restoring valid saved PDE inside live arena.
             unsafe {
                 TableCarrierPool::write_word(b2_pd_frame, b2_pde_idx, b2_saved_pde);
-                assert!(hide_with(&HOOKS, || hv_cr3, || sh_cr3, b0, 4));
+                assert_eq!(
+                    hide_with(&HOOKS, || hv_cr3, || sh_cr3, b0, 4),
+                    HideOutcome {
+                        ok: true,
+                        mutated: true
+                    }
+                );
             }
             assert_eq!(HOOKS.read().hidden_pages.as_slice(), &[b0, b1, b2, b3]);
             // SAFETY: All 4 leaves in both roots now point to `zero_pfn`.
@@ -2058,7 +2268,13 @@ mod tests {
             };
 
             // SAFETY: Valid synthetic tables.
-            assert!(!unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, s0, 3) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, s0, 3) },
+                HideOutcome {
+                    ok: false,
+                    mutated: true
+                }
+            );
             assert_eq!(
                 HOOKS.read().hidden_pages.as_slice(),
                 &[b0, b1, b2, b3, s0, s1, s2]
@@ -2084,7 +2300,13 @@ mod tests {
             // SAFETY: Restoring valid saved PDE inside live arena.
             unsafe {
                 TableCarrierPool::write_word(sh_s1_pd, sh_s1_pde_idx, sh_s1_saved_pde);
-                assert!(hide_with(&HOOKS, || hv_cr3, || sh_cr3, s0, 3));
+                assert_eq!(
+                    hide_with(&HOOKS, || hv_cr3, || sh_cr3, s0, 3),
+                    HideOutcome {
+                        ok: true,
+                        mutated: true
+                    }
+                );
                 for gpa in [s0, s1, s2] {
                     assert_eq!(
                         TableCarrierPool::read_4kb_leaf(sh_pml4, gpa),
@@ -2116,18 +2338,24 @@ mod tests {
             assert_eq!(page::free_count(), 1);
             let mut sh_calls_oom = 0usize;
             // SAFETY: `hv_cr3` valid; exactly 1 free page lets `oom_hv_p0` split while `oom_hv_p1` OOMs.
-            assert!(!unsafe {
-                hide_with(
-                    &HOOKS,
-                    || hv_cr3,
-                    || {
-                        sh_calls_oom += 1;
-                        sh_cr3
-                    },
-                    oom_hv_p0,
-                    2,
-                )
-            });
+            assert_eq!(
+                unsafe {
+                    hide_with(
+                        &HOOKS,
+                        || hv_cr3,
+                        || {
+                            sh_calls_oom += 1;
+                            sh_cr3
+                        },
+                        oom_hv_p0,
+                        2,
+                    )
+                },
+                HideOutcome {
+                    ok: false,
+                    mutated: true
+                }
+            );
             assert_eq!(sh_calls_oom, 0);
             assert_eq!(page::free_count(), 0);
             assert_eq!(
@@ -2160,7 +2388,13 @@ mod tests {
             }
             assert_eq!(page::free_count(), 0);
             // SAFETY: `hidden_pages` has capacity 16 (`len == 8`), so no tracking allocation occurs.
-            assert!(!unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, p0, 2) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, p0, 2) },
+                HideOutcome {
+                    ok: false,
+                    mutated: true
+                }
+            );
             assert_eq!(
                 HOOKS.read().hidden_pages.as_slice(),
                 &[b0, b1, b2, b3, s0, s1, s2, oom_hv_p0, p0, p1]
@@ -2188,7 +2422,13 @@ mod tests {
             assert_eq!(page::free_count(), 0);
             // Initial-allocation OOM: exact parent word unchanged, 0 allocations, untracked.
             // SAFETY: `hidden_pages` has capacity 16 (`len == 10`), no tracking allocation occurs.
-            assert!(!unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_1gb_oom, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_1gb_oom, 1) },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(page::free_count(), 0);
             // SAFETY: Table remains live.
             assert_eq!(
@@ -2205,7 +2445,13 @@ mod tests {
             unsafe { page::free(one_pd.as_ptr(), 1) };
             assert_eq!(page::free_count(), 1);
             // SAFETY: Valid synthetic tables; `hidden_pages` capacity already sufficient.
-            assert!(!unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_1gb_oom, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_1gb_oom, 1) },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
             assert_eq!(page::free_count(), 0);
             // SAFETY: Parent PDPTE now encodes the published non-large PD table entry.
             assert_eq!(
@@ -2221,7 +2467,13 @@ mod tests {
             unsafe { page::free(one_pt.as_ptr(), 1) };
             assert_eq!(page::free_count(), 1);
             // SAFETY: Valid synthetic tables; 1 page suffices because the PD is already published.
-            assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_1gb_oom, 1) });
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || Cr3::from_raw(0), gpa_1gb_oom, 1) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(page::free_count(), 0);
             // SAFETY: Inspect published PDPTE, hidden leaf, and untouched sibling leaf.
             unsafe {
@@ -2288,19 +2540,25 @@ mod tests {
             // `HYPERV` only, leaves `hidden_pages` completely empty (`len == 0, cap == 0`).
             let order = RefCell::new(Vec::new());
             // SAFETY: Valid synthetic tables; outside NMI.
-            assert!(unsafe {
-                hide_heap_with(
-                    &HOOKS,
-                    || {
-                        order.borrow_mut().push("hyperv");
-                        hv_cr3
-                    },
-                    || {
-                        order.borrow_mut().push("shadow");
-                        Cr3::from_raw(0)
-                    },
-                )
-            });
+            assert_eq!(
+                unsafe {
+                    hide_heap_with(
+                        &HOOKS,
+                        || {
+                            order.borrow_mut().push("hyperv");
+                            hv_cr3
+                        },
+                        || {
+                            order.borrow_mut().push("shadow");
+                            Cr3::from_raw(0)
+                        },
+                    )
+                },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(*order.borrow(), ["hyperv", "shadow"]);
             let zero_hpa = HOOKS.read().zero_page_hpa;
             let zero_pfn = zero_hpa >> PAGE_SHIFT;
@@ -2323,7 +2581,13 @@ mod tests {
             // `zero_page_hpa`, hides heap in both roots, still allocates zero `hidden_pages`.
             let free_before_second = page::free_count();
             // SAFETY: Valid synthetic tables; outside NMI.
-            assert!(unsafe { hide_heap_with(&HOOKS, || hv_cr3, || sh_cr3) });
+            assert_eq!(
+                unsafe { hide_heap_with(&HOOKS, || hv_cr3, || sh_cr3) },
+                HideOutcome {
+                    ok: true,
+                    mutated: true
+                }
+            );
             assert_eq!(page::free_count(), free_before_second);
             assert_eq!(HOOKS.read().zero_page_hpa, zero_hpa);
             assert!(HOOKS.read().hidden_pages.is_empty());
@@ -2353,16 +2617,22 @@ mod tests {
             init_hide(&bi);
             let mut sh_calls = 0usize;
             // SAFETY: Valid synthetic `hv_cr3`; second page is non-present.
-            assert!(!unsafe {
-                hide_heap_with(
-                    &HOOKS,
-                    || hv_cr3,
-                    || {
-                        sh_calls += 1;
-                        sh_cr3
-                    },
-                )
-            });
+            assert_eq!(
+                unsafe {
+                    hide_heap_with(
+                        &HOOKS,
+                        || hv_cr3,
+                        || {
+                            sh_calls += 1;
+                            sh_cr3
+                        },
+                    )
+                },
+                HideOutcome {
+                    ok: false,
+                    mutated: true
+                }
+            );
             assert_eq!(sh_calls, 0);
             assert_eq!(HOOKS.read().zero_page_hpa, zero_hpa);
             assert!(HOOKS.read().hidden_pages.is_empty());
@@ -2504,35 +2774,41 @@ mod tests {
                 // until the reader observes contention, and confirm the same write guard stays held
                 // across `read_shadow`.
                 // SAFETY: Valid synthetic tables on the mapped producer thread; outside NMI.
-                assert!(unsafe {
-                    hide_with(
-                        &HOOKS,
-                        || {
-                            assert!(HOOKS.try_read().is_none());
-                            assert!(HOOKS.try_write().is_none());
-                            in_hide_write.store(true, Ordering::Relaxed);
-                            wait_until_bounded(
-                                &aborted,
-                                || saw_contention.load(Ordering::Relaxed),
-                                "producer waiting for reader contention observation inside hide_with",
-                            );
-                            hv_cr3
-                        },
-                        || {
-                            assert!(
-                                HOOKS.try_read().is_none(),
-                                "single HOOKS.write() guard must remain held through read_shadow"
-                            );
-                            assert!(
-                                HOOKS.try_write().is_none(),
-                                "single HOOKS.write() guard must remain held through read_shadow"
-                            );
-                            sh_cr3
-                        },
-                        expected_gpas[0],
-                        1,
-                    )
-                });
+                assert_eq!(
+                    unsafe {
+                        hide_with(
+                            &HOOKS,
+                            || {
+                                assert!(HOOKS.try_read().is_none());
+                                assert!(HOOKS.try_write().is_none());
+                                in_hide_write.store(true, Ordering::Relaxed);
+                                wait_until_bounded(
+                                    &aborted,
+                                    || saw_contention.load(Ordering::Relaxed),
+                                    "producer waiting for reader contention observation inside hide_with",
+                                );
+                                hv_cr3
+                            },
+                            || {
+                                assert!(
+                                    HOOKS.try_read().is_none(),
+                                    "single HOOKS.write() guard must remain held through read_shadow"
+                                );
+                                assert!(
+                                    HOOKS.try_write().is_none(),
+                                    "single HOOKS.write() guard must remain held through read_shadow"
+                                );
+                                sh_cr3
+                            },
+                            expected_gpas[0],
+                            1,
+                        )
+                    },
+                    HideOutcome {
+                        ok: true,
+                        mutated: true
+                    }
+                );
                 wait_until_bounded(
                     &aborted,
                     || worker_saw_post_start.load(Ordering::Relaxed),
@@ -2541,7 +2817,13 @@ mod tests {
 
                 for &gpa in &expected_gpas[1..] {
                     // SAFETY: Valid synthetic tables on the mapped producer thread; outside NMI.
-                    assert!(unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, gpa, 1) });
+                    assert_eq!(
+                        unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, gpa, 1) },
+                        HideOutcome {
+                            ok: true,
+                            mutated: true
+                        }
+                    );
                     std::thread::yield_now();
                 }
                 writer_active.store(false, Ordering::Relaxed);
@@ -2562,6 +2844,59 @@ mod tests {
         // SAFETY: Serialized test; worker thread is joined inside `std::thread::scope` before
         // `HooksResetGuard`, `with_identity_map`, and `with_reserved` tear down, and no pointers
         // escape `run`.
+        unsafe { with_hide_arena(64, run) };
+    }
+
+    #[test]
+    fn single_page_shadow_failure_reports_mutated_so_callers_flush_hyperv_tlbs() {
+        let run = |_arena: *mut u8, reserved: usize| {
+            let mut pool = TableCarrierPool::new(reserved);
+            let hv_pml4 = pool.alloc_frame();
+            let empty_sh_pml4 = pool.alloc_frame();
+            let hv_cr3 = make_cr3(hv_pml4, NONZERO_CR3_FLAGS);
+            let sh_cr3 = make_cr3(empty_sh_pml4, NONZERO_CR3_FLAGS);
+
+            let gpa: PhysAddr = 0x0000_0000_0005_0000;
+            // Disjoint 2 MiB PDE (`0x40_0000`, non-present PDE) so `find_split_leaf` returns null.
+            let unmapped_gpa: PhysAddr = 0x0000_0000_0040_0000;
+            let orig_hv = LEAF_DIRTY_ATTRS | (0x0000_0000_0003_4000u64 << PAGE_SHIFT);
+            // SAFETY: Frames lie inside `0..reserved` in the live mapped arena.
+            unsafe {
+                pool.map_4kb(hv_pml4, gpa, orig_hv);
+            }
+
+            // 1. Clean failure on HYPERV leaf miss (zero PTE mutations -> mutated == false).
+            // SAFETY: `hv_cr3` and `sh_cr3` map valid synthetic tables inside the arena.
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, unmapped_gpa, 1) },
+                HideOutcome {
+                    ok: false,
+                    mutated: false
+                }
+            );
+            assert!(HOOKS.read().hidden_pages.is_empty());
+
+            // 2. Partial failure (`HidePage` shape: `page_count == 1`): HYPERV leaf is updated
+            //    and recorded in `hidden_pages`, then SHADOW lookup fails -> MUST report
+            //    `ok: false, mutated: true` so `HcType::HidePage` still runs `flush_all()`.
+            // SAFETY: `hv_cr3` maps `gpa`, `sh_cr3` is an empty valid PML4 inside the arena.
+            assert_eq!(
+                unsafe { hide_with(&HOOKS, || hv_cr3, || sh_cr3, gpa, 1) },
+                HideOutcome {
+                    ok: false,
+                    mutated: true
+                }
+            );
+            let zero_pfn = HOOKS.read().zero_page_hpa >> PAGE_SHIFT;
+            assert_eq!(HOOKS.read().hidden_pages.as_slice(), &[gpa]);
+            // SAFETY: `hv_pml4` lives inside the active arena.
+            assert_eq!(
+                unsafe { TableCarrierPool::read_4kb_leaf(hv_pml4, gpa) },
+                LEAF_DIRTY_ATTRS | (zero_pfn << PAGE_SHIFT)
+            );
+        };
+
+        // SAFETY: Serialized single-threaded test; no pointers or allocations escape.
         unsafe { with_hide_arena(64, run) };
     }
 }

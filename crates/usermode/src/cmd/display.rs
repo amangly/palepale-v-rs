@@ -100,7 +100,8 @@ mod tests {
         exports: HashMap<Vec<u8>, u64>,
     ) -> KernelState {
         KernelState {
-            curr_cr3: 0x0000_0001_2345_6000,
+            user_cr3: 0x0000_0001_2345_6000,
+            kernel_cr3: 0x0000_0001_2345_6000,
             modules_list: HashMap::from([(
                 name.to_vec(),
                 KernelModule {
@@ -133,13 +134,15 @@ mod tests {
         assert_eq!(format_modules(&default_state), b"");
 
         let nonzero_cr3 = KernelState {
-            curr_cr3: 0x0000_0001_ABCD_E000,
+            user_cr3: 0x0000_0001_ABCD_E000,
+            kernel_cr3: 0x0000_0001_ABCD_E000,
             modules_list: HashMap::new(),
         };
         assert_eq!(format_modules(&nonzero_cr3), b"");
 
         let max_cr3 = KernelState {
-            curr_cr3: u64::MAX,
+            user_cr3: u64::MAX,
+            kernel_cr3: u64::MAX,
             modules_list: HashMap::new(),
         };
         assert_eq!(format_modules(&max_cr3), b"");
@@ -213,7 +216,8 @@ mod tests {
         assert_eq!(format_exports(&empty, b""), b"module not found\n");
 
         let state = KernelState {
-            curr_cr3: 0x0000_0001_0000_4000,
+            user_cr3: 0x0000_0001_0000_4000,
+            kernel_cr3: 0x0000_0001_0000_4000,
             modules_list: HashMap::from([
                 (
                     b"ntoskrnl.exe".to_vec(),
@@ -281,7 +285,8 @@ mod tests {
     #[test]
     fn present_empty_exports_produce_no_bytes() {
         let state = KernelState {
-            curr_cr3: 0x0000_0001_5555_0000,
+            user_cr3: 0x0000_0001_5555_0000,
+            kernel_cr3: 0x0000_0001_5555_0000,
             modules_list: HashMap::from([
                 (
                     b"hal.dll".to_vec(),
@@ -516,7 +521,8 @@ mod tests {
         ]);
 
         let state = KernelState {
-            curr_cr3: 0x0000_0001_0000_0000,
+            user_cr3: 0x0000_0001_0000_0000,
+            kernel_cr3: 0x0000_0001_0000_0000,
             modules_list: HashMap::from([
                 (
                     b"zeta.sys".to_vec(),
@@ -613,7 +619,8 @@ mod tests {
     fn outputs_own_bytes_without_mutating_state() {
         let (mut mod_a, mod_b, mut exp_a, exp_b, mut miss_a, miss_b) = {
             let mut state = KernelState {
-                curr_cr3: 0x0000_0002_3456_7000,
+                user_cr3: 0x0000_0002_3456_7000,
+                kernel_cr3: 0x0000_0002_3456_7000,
                 modules_list: HashMap::from([(
                     b"drv_\xff.sys".to_vec(),
                     KernelModule {
@@ -643,7 +650,8 @@ mod tests {
             assert_eq!(present_query, expected_present_query);
             assert_eq!(missing_query, expected_missing_query);
 
-            state.curr_cr3 = 0;
+            state.user_cr3 = 0;
+            state.kernel_cr3 = 0;
             if let Some(entry) = state.modules_list.get_mut(b"drv_\xff.sys".as_slice()) {
                 entry.base = 0;
                 entry.size = 0;

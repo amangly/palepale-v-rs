@@ -17,12 +17,16 @@
 //!   strictly **before** acquiring `STATE`. Partial or total guest stack read failures are
 //!   ignored, preserving the copied prefix and zero-initialized suffix (`LogEntry` zeroing).
 //! - [`flush`] holds `STATE` across the guest copy, performs zero hardware/memory accesses when
-//!   `min(count, len) == 0`, retains the entire ring on copy failure (even if an earlier guest
-//!   page prefix was written), and clears the **entire** ring on copy success even when
-//!   `count < len`.
+//!   `min(count, len) == 0`, validates the entire `[guest_va, guest_va + n * size_of::<LogEntry>())`
+//!   range through [`crate::mem::guest::write_virt_guarded`] (`is_valid_va_range`, `< 512 GiB`
+//!   bounded walks, and `PhysMemGuard` rejecting `heap_range`, `boot_img`, and MMIO/outside RAM)
+//!   strictly before writing any guest bytes (failing closed with `0`, zero partial write/leak,
+//!   and retaining the entire ring on any invalid or unmapped page), and clears the **entire** ring
+//!   on copy success even when `count < len`.
 
 use crate::arch::defs::PAGE_SIZE;
 use crate::mem::alloc::slab::MAX_RAW_PAGES;
+use crate::mem::guest::{MAX_GUARDED_WRITE_CHUNKS, PhysMemGuard};
 use crate::sync::{SlabVec, SpinLock};
 use core::mem::{align_of, offset_of, size_of, size_of_val};
 use ia32::cr::Cr3;
@@ -31,6 +35,7 @@ use shared::log::{LogEntry, RING_CAPACITY};
 
 const RING_BYTES: usize = RING_CAPACITY * size_of::<LogEntry>();
 const RING_PAGES: usize = RING_BYTES.div_ceil(PAGE_SIZE);
+const MAX_FLUSH_PAGES: usize = (RING_BYTES + PAGE_SIZE - 1).div_ceil(PAGE_SIZE);
 
 const _: () = {
     assert!(cfg!(target_endian = "little"));
@@ -54,6 +59,8 @@ const _: () = {
     assert!(RING_BYTES == 147_200);
     assert!(RING_PAGES == 36);
     assert!(RING_PAGES <= MAX_RAW_PAGES);
+    assert!(MAX_FLUSH_PAGES == 37);
+    assert!(MAX_FLUSH_PAGES <= MAX_GUARDED_WRITE_CHUNKS);
 };
 
 struct LogRing {
@@ -189,48 +196,73 @@ where
 }
 
 /// Copy up to `count` queued [`LogEntry`] records to guest virtual address `guest_va` under
-/// `guest_cr3`, clearing the entire ring on success and returning the number of copied entries.
+/// `guest_cr3` using an explicit `slat_cr3` and [`PhysMemGuard`], clearing the entire ring on
+/// success and returning the number of copied entries.
 ///
-/// Mirrors `logs::flush` in `logs.cpp:40-54`:
-/// - Acquires and holds `STATE` across the entire operation.
-/// - If `min(count, len) == 0`, returns `0` immediately without accessing SLAT, guest tables,
-///   or guest memory, and without clearing the ring.
-/// - If [`crate::mem::guest::write_virt`] fails, returns `0` and retains all queued entries
-///   intact (even if an earlier page-bounded prefix was written into guest memory).
-/// - If [`crate::mem::guest::write_virt`] succeeds, clears the **entire** ring (even when
-///   `count < len`) while keeping the pre-reserved backing allocation, and returns `n`.
+/// Validates the entire `[guest_va, guest_va + n * size_of::<LogEntry>())` destination range via
+/// [`crate::mem::guest::copy_to_guest_va_guarded`] strictly before writing any bytes, failing
+/// closed (`0`, zero guest bytes written, ring retained intact) on any invalid, unmapped,
+/// `>= 512 GiB`, protected (`heap_range`, `boot_img`), or non-RAM/MMIO page.
 ///
 /// # Safety
 /// - **Not NMI-safe:** acquires `STATE` (`SpinLock`, Lock Level 3) unconditionally.
-/// - When `count == 0` or the ring is empty (`min(count, len) == 0`), no hardware registers,
-///   page tables, or guest memory are accessed (`guest_cr3` and `guest_va` may be arbitrary).
-/// - When `min(count, len) > 0`:
+/// - When `min(count, len) == 0`, no page tables or guest memory are accessed.
+/// - When `min(count, len) > 0`, `guest_cr3`, `slat_cr3`, and every allowed `< 512 GiB` mapped
+///   guest destination chunk must satisfy [`crate::mem::guest::copy_to_guest_va_guarded`].
+#[inline]
+pub unsafe fn flush_with_slat_and_guard(
+    guest_cr3: Cr3,
+    slat_cr3: Cr3,
+    guest_va: usize,
+    count: u16,
+    guard: PhysMemGuard<'_>,
+) -> usize {
+    flush_with(guest_cr3, guest_va, count, |cr3, va, src, len| {
+        // SAFETY: Caller guarantees `cr3`, `slat_cr3`, and allowed mapped guest destination
+        // chunks satisfy `mem::guest::copy_to_guest_va_guarded`. `src` points to `n` initialized,
+        // padding-free `LogEntry` elements exclusively held under `STATE`.
+        unsafe {
+            crate::mem::guest::copy_to_guest_va_guarded(cr3, slat_cr3, va as u64, src, len, guard)
+        }
+    })
+}
+
+/// Copy up to `count` queued [`LogEntry`] records to guest virtual address `guest_va` under
+/// `guest_cr3`, clearing the entire ring on success and returning the number of copied entries.
+///
+/// Mirrors `logs::flush` in `logs.cpp:40-54`, hardened with `MemRead`/`MemWrite`-equivalent
+/// validation ([`crate::mem::guest::write_virt_guarded`]):
+/// - Acquires and holds `STATE` across the entire operation.
+/// - If `min(count, len) == 0`, returns `0` immediately without accessing SLAT, guest tables,
+///   or guest memory, and without clearing the ring.
+/// - Validates the full `[guest_va, guest_va + n * size_of::<LogEntry>())` range upfront
+///   (`is_valid_va_range`, `< 512 GiB` bounded page-table and SLAT walks, and
+///   [`crate::mem::guest::active_phys_mem_guard`] rejecting `heap_range`, `boot_img`, and
+///   MMIO/outside-RAM ranges) **before writing any guest bytes**.
+/// - If validation or translation fails on any page, returns `0` with **zero bytes written**
+///   (no partial leak) and retains all queued entries intact.
+/// - If [`crate::mem::guest::write_virt_guarded`] succeeds, clears the **entire** ring (even
+///   when `count < len`) while keeping the pre-reserved backing allocation, and returns `n`.
+///
+/// # Safety
+/// - **Not NMI-safe:** acquires `STATE` (`SpinLock`, Lock Level 3) unconditionally.
+/// - When `count == 0` or the ring is empty (`min(count, len) == 0`), or when `guest_va` fails
+///   upfront validation (`0`, non-canonical, wrapping, hole-crossing, or empty configured RAM map),
+///   no hardware registers, page tables, or guest memory are accessed.
+/// - Otherwise:
 ///   - Caller must execute in Ring -1 VMX root / SVM host VMEXIT context after
 ///     [`crate::arch::init`] so [`crate::arch::slat_cr3`] (used by
-///     [`crate::mem::guest::write_virt`]) is valid.
-///   - `guest_cr3`, the active SLAT, and the mapped guest destination bytes for
-///     `guest_va..guest_va + min(count, len) * size_of::<LogEntry>()` must satisfy
-///     [`crate::mem::guest::write_virt`] (live readable aligned tables, writable mapped
-///     destination chunks, valid provenance, stable mappings, no data races, and non-wrapping
-///     `guest_va` cursor except after the final byte).
-///   - **Ring, lock, and host memory integrity:** even though `mem::guest::write_virt` uses
-///     overlap-permitting `core::ptr::copy` per chunk (`docs/PORTING.md` §5 #33), the mapped
-///     guest destination MUST NOT overlap:
-///     - `logs::STATE`, its `SpinLock`/`SlabVec` metadata, or the ring's slab-backed entry buffer;
-///     - the active host call stack or any live owned or borrowed host memory (including active
-///       Rust references and globals);
-///     - hypervisor/attachment executable code;
-///     - page/slab allocator metadata (`PAGE_MTX`, `ARENA_BASE`, `PAGE_TABLE`, `BUCKETS`, or slab
-///       free-list slots); or
-///     - live host/guest/SLAT page tables required during the transfer.
+///     [`crate::mem::guest::write_virt_guarded`]) is valid.
+///   - `guest_cr3`, the active SLAT, and every allowed `< 512 GiB` mapped guest destination chunk
+///     must satisfy [`crate::mem::guest::write_virt_guarded`].
 #[inline(never)]
 pub unsafe fn flush(guest_cr3: Cr3, guest_va: usize, count: u16) -> usize {
     flush_with(guest_cr3, guest_va, count, |cr3, va, src, len| {
         // SAFETY: Caller guarantees Ring -1 VMEXIT context after `arch::init` and that
-        // `cr3`, the active SLAT, and mapped guest destination uphold `mem::guest::write_virt`
-        // without overlapping `logs::STATE` or the ring's backing buffer. `src` points to `n`
-        // initialized, padding-free `LogEntry` elements exclusively held under `STATE`.
-        unsafe { crate::mem::guest::write_virt(cr3, va, src, len) }
+        // `cr3`, the active SLAT, and allowed mapped guest destination chunks uphold
+        // `mem::guest::write_virt_guarded`. `src` points to `n` initialized, padding-free
+        // `LogEntry` elements exclusively held under `STATE`.
+        unsafe { crate::mem::guest::write_virt_guarded(cr3, va as u64, src, len) }
     })
 }
 
@@ -319,7 +351,9 @@ mod tests {
     use super::*;
     use crate::arch::defs::VirtAddr;
     use crate::mem::alloc::page;
-    use crate::mem::guest::{read_virt_with_slat, write_virt_with_slat};
+    use crate::mem::guest::{
+        IDENTITY_MAP_LIMIT, PhysGuardRange, copy_to_guest_va_guarded, read_virt_with_slat,
+    };
     use crate::mem::map::test_override::with_identity_map;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use shared::heap::HVA_HEAP_PAGE_COUNT;
@@ -1156,7 +1190,8 @@ mod tests {
             }
 
             // Flush all 800 entries into an unaligned guest virtual buffer (offset +0x137 across
-            // 37 non-identity-SLAT pages) using real `mem::guest::write_virt_with_slat`.
+            // 37 non-identity-SLAT pages) using guarded `flush_with_slat_and_guard` with a
+            // realistic `PhysMemGuard` covering the normal user RAM region.
             let mut world = TestWorld::new(128);
             let slat_root = world.new_slat_root();
             let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
@@ -1171,19 +1206,31 @@ mod tests {
                 world.map_guest_region(slat_root, guest_root_gpa, dst_base_page, total_pages, 0xa5);
             let guest_va = dst_base_page + start_off;
 
+            let min_dst_page = *dst_pages.iter().min().unwrap();
+            let max_dst_page = *dst_pages.iter().max().unwrap();
+            let ram_allow = [PhysGuardRange::from_start_end(
+                (min_dst_page * PAGE_SIZE) as u64,
+                ((max_dst_page + 1) * PAGE_SIZE) as u64,
+            )];
+            let guard = PhysMemGuard {
+                heap_range: PhysGuardRange::from_start_end(0x1000_0000, 0x1200_0000),
+                boot_img: PhysGuardRange::from_start_end(0x2000_0000, 0x2010_0000),
+                ram_ranges: Some(&ram_allow),
+            };
+
             let flushed = world.with_mapped(|| {
-                flush_with(
-                    guest_cr3,
-                    guest_va,
-                    RING_CAPACITY as u16,
-                    |cr3, va, src, len| {
-                        assert_eq!(len, RING_BYTES);
-                        // SAFETY: `world.with_mapped` exposes valid synthetic RAM disjoint from
-                        // `logs::STATE` and its backing `SlabVec`; `src` holds 800 initialized
-                        // `LogEntry` records under `STATE`.
-                        unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                    },
-                )
+                // SAFETY: `world.with_mapped` exposes valid synthetic RAM disjoint from
+                // `logs::STATE` and its backing `SlabVec`; all 37 destination pages lie inside
+                // `guard.ram_ranges`.
+                unsafe {
+                    flush_with_slat_and_guard(
+                        guest_cr3,
+                        slat_cr3,
+                        guest_va,
+                        RING_CAPACITY as u16,
+                        guard,
+                    )
+                }
             });
             assert_eq!(flushed, RING_CAPACITY);
             assert_eq!(page::free_count(), free_after_init);
@@ -1239,11 +1286,8 @@ mod tests {
             world.ram.fill_page(dst_pages[1], 0x5c);
 
             let reuse_flushed = world.with_mapped(|| {
-                flush_with(guest_cr3, guest_va, 16, |cr3, va, src, len| {
-                    assert_eq!(len, 3 * size_of::<LogEntry>());
-                    // SAFETY: Valid mapped synthetic RAM disjoint from `logs::STATE` and backing.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                })
+                // SAFETY: Valid mapped synthetic RAM inside `guard.ram_ranges`.
+                unsafe { flush_with_slat_and_guard(guest_cr3, slat_cr3, guest_va, 16, guard) }
             });
             assert_eq!(reuse_flushed, 3);
             assert_eq!(
@@ -1321,9 +1365,10 @@ mod tests {
             assert!(!called);
             assert_eq!(STATE.lock().entries.len(), 30);
 
-            // 3. Copy failure after partial guest prefix: map ONLY page 0 at `fail_va`, leaving
-            //    page 1 unmapped so `write_virt_with_slat` writes 4,096 bytes and then returns
-            //    `false`. Flush must return 0 AND retain all 30 entries intact.
+            // 3. Copy failure when page 1 is unmapped: map ONLY page 0 at `fail_va`, leaving
+            //    page 1 unmapped so `copy_to_guest_va_guarded` rejects the range before writing
+            //    any bytes (no partial leak). Flush must return 0, leave page 0 untouched, AND
+            //    retain all 30 entries intact.
             let fail_va = make_va(0x03, 0x01, 0x02, 0x00, 0);
             let fail_page0 = world.map_guest_4k_page(slat_root, guest_root_gpa, fail_va);
             world.ram.fill_page(fail_page0, 0xcc);
@@ -1337,46 +1382,53 @@ mod tests {
                     );
                     assert_eq!(len, 30 * size_of::<LogEntry>());
                     // SAFETY: Mapped page 0 is valid and disjoint from `logs::STATE`/backing;
-                    // unmapped page 1 fails cleanly inside `write_virt_with_slat`.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
+                    // unmapped page 1 fails in Pass 1 before any bytes are written.
+                    unsafe {
+                        copy_to_guest_va_guarded(
+                            cr3,
+                            slat_cr3,
+                            va as u64,
+                            src,
+                            len,
+                            PhysMemGuard::UNRESTRICTED,
+                        )
+                    }
                 })
             });
             assert_eq!(failed_n, 0);
 
-            // Confirm guest page 0 actually received the first 4,096 serialized bytes (non-vacuous
-            // partial-prefix failure witness) while the ring retained all 30 entries unchanged.
+            // Confirm guest page 0 retained its canary untouched (zero partial leak) while the
+            // ring retained all 30 entries unchanged.
             let mut expected_30_bytes = Vec::with_capacity(30 * size_of::<LogEntry>());
             for e in &entries_30 {
                 expected_30_bytes.extend_from_slice(&entry_to_bytes(e));
             }
             assert_eq!(
-                world
-                    .ram
-                    .read_vec(fail_page0 * PAGE_SIZE, PAGE_SIZE)
-                    .as_slice(),
-                &expected_30_bytes[..PAGE_SIZE]
+                world.ram.read_vec(fail_page0 * PAGE_SIZE, PAGE_SIZE),
+                vec![0xcc; PAGE_SIZE]
             );
             assert_eq!(STATE.lock().entries.as_slice(), entries_30.as_slice());
 
             // 3b. Partial-count (`count = 25 < len = 30`, `25 * 184 = 4,600` bytes > 1 page)
-            //     copy failure must also return 0, preserve the copied first-page prefix, and
+            //     copy failure must also return 0 with zero bytes written to page 0 and
             //     retain ALL 30 queued entries intact (neither requested nor excess cleared).
             world.ram.fill_page(fail_page0, 0xb4);
             let partial_fail_n = world.with_mapped(|| {
-                flush_with(guest_cr3, fail_va, 25, |cr3, va, src, len| {
-                    assert_eq!(len, 25 * size_of::<LogEntry>());
-                    // SAFETY: Mapped page 0 is valid and disjoint from `logs::STATE`/backing;
-                    // unmapped page 1 fails cleanly inside `write_virt_with_slat`.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                })
+                // SAFETY: Unmapped page 1 fails in Pass 1 before any guest write.
+                unsafe {
+                    flush_with_slat_and_guard(
+                        guest_cr3,
+                        slat_cr3,
+                        fail_va,
+                        25,
+                        PhysMemGuard::UNRESTRICTED,
+                    )
+                }
             });
             assert_eq!(partial_fail_n, 0);
             assert_eq!(
-                world
-                    .ram
-                    .read_vec(fail_page0 * PAGE_SIZE, PAGE_SIZE)
-                    .as_slice(),
-                &expected_30_bytes[..PAGE_SIZE]
+                world.ram.read_vec(fail_page0 * PAGE_SIZE, PAGE_SIZE),
+                vec![0xb4; PAGE_SIZE]
             );
             assert_eq!(STATE.lock().entries.as_slice(), entries_30.as_slice());
 
@@ -1387,12 +1439,17 @@ mod tests {
                 world.map_guest_4k_page(slat_root, guest_root_gpa, unmapped_va + PAGE_SIZE);
             world.ram.fill_page(mapped_second_page, 0x7a);
             let first_unmapped_n = world.with_mapped(|| {
-                flush_with(guest_cr3, unmapped_va, 30, |cr3, va, src, len| {
-                    assert_eq!(len, 30 * size_of::<LogEntry>());
-                    // SAFETY: First page is unmapped and fails before dereference; second page
-                    // is disjoint from `logs::STATE`/backing and must remain untouched.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                })
+                // SAFETY: First page is unmapped and fails before dereference; second page
+                // is disjoint from `logs::STATE`/backing and must remain untouched.
+                unsafe {
+                    flush_with_slat_and_guard(
+                        guest_cr3,
+                        slat_cr3,
+                        unmapped_va,
+                        30,
+                        PhysMemGuard::UNRESTRICTED,
+                    )
+                }
             });
             assert_eq!(first_unmapped_n, 0);
             assert_eq!(
@@ -1409,10 +1466,16 @@ mod tests {
                 world.map_guest_4k_page(slat_root, guest_root_gpa, fail_va + PAGE_SIZE);
             world.ram.fill_page(fail_page1, 0xcc);
             let retry_n = world.with_mapped(|| {
-                flush_with(guest_cr3, fail_va, 30, |cr3, va, src, len| {
-                    // SAFETY: Both pages are mapped and disjoint from `logs::STATE`/backing.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                })
+                // SAFETY: Both pages are mapped and disjoint from `logs::STATE`/backing.
+                unsafe {
+                    flush_with_slat_and_guard(
+                        guest_cr3,
+                        slat_cr3,
+                        fail_va,
+                        30,
+                        PhysMemGuard::UNRESTRICTED,
+                    )
+                }
             });
             assert_eq!(retry_n, 30);
             assert_eq!(
@@ -1442,11 +1505,16 @@ mod tests {
             world.ram.fill_page(partial_page, 0xdd);
 
             let partial_n = world.with_mapped(|| {
-                flush_with(guest_cr3, partial_va, 3, |cr3, va, src, len| {
-                    assert_eq!(len, 3 * size_of::<LogEntry>());
-                    // SAFETY: Mapped guest page is valid and disjoint from `logs::STATE`/backing.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                })
+                // SAFETY: Mapped guest page is valid and disjoint from `logs::STATE`/backing.
+                unsafe {
+                    flush_with_slat_and_guard(
+                        guest_cr3,
+                        slat_cr3,
+                        partial_va,
+                        3,
+                        PhysMemGuard::UNRESTRICTED,
+                    )
+                }
             });
             assert_eq!(partial_n, 3);
             let copied_len = 3 * size_of::<LogEntry>();
@@ -1494,11 +1562,16 @@ mod tests {
 
             world.ram.fill_page(partial_page, 0xee);
             let clamped_n = world.with_mapped(|| {
-                flush_with(guest_cr3, partial_va, u16::MAX, |cr3, va, src, len| {
-                    assert_eq!(len, 4 * size_of::<LogEntry>());
-                    // SAFETY: Mapped guest page is valid and disjoint from `logs::STATE`/backing.
-                    unsafe { write_virt_with_slat(cr3, slat_cr3, va, src, len) }
-                })
+                // SAFETY: Mapped guest page is valid and disjoint from `logs::STATE`/backing.
+                unsafe {
+                    flush_with_slat_and_guard(
+                        guest_cr3,
+                        slat_cr3,
+                        partial_va,
+                        u16::MAX,
+                        PhysMemGuard::UNRESTRICTED,
+                    )
+                }
             });
             assert_eq!(clamped_n, 4);
             let dump_4 = world
@@ -1955,6 +2028,211 @@ mod tests {
         // (including on unwind) and `with_logs_heap` resets `STATE` before freeing the arena.
         unsafe {
             with_logs_heap(flush_lock_overlap_run);
+        }
+    }
+
+    #[test]
+    fn flush_rejects_invalid_va_heap_boot_img_and_mmio_without_partial_leak() {
+        let run = || {
+            assert!(init());
+
+            let mut expected = Vec::with_capacity(30);
+            for i in 0u64..30u64 {
+                let regs = make_regs(400 + i, 0x9000 + i * 8);
+                let cr3 = Cr3(0xc000 + (i << 12));
+                let rip = 0xffff_f80a_0000_0000 | i;
+                add_with(&regs, cr3, rip, |_, _, _, _| false);
+                expected.push(LogEntry {
+                    regs,
+                    rip,
+                    cr3: cr3.0,
+                    stack_data: [0; 5],
+                });
+            }
+            assert_eq!(STATE.lock().entries.len(), 30);
+
+            let mut world = TestWorld::new(96);
+            let slat_root = world.new_slat_root();
+            let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+            let (guest_root_gpa, _) = world.new_guest_root(slat_root);
+            let guest_cr3 = TestWorld::guest_cr3(guest_root_gpa, 0);
+
+            // Allocate 2 valid user-RAM pages plus dedicated `heap_range`, `boot_img`, and MMIO
+            // physical pages.
+            let ram_page0 = world.alloc_page();
+            let ram_page1 = world.alloc_page();
+            let heap_page = world.alloc_page();
+            let boot_page = world.alloc_page();
+            let mmio_page = world.alloc_page();
+
+            world.ram.fill_page(ram_page0, 0xA1);
+            world.ram.fill_page(ram_page1, 0xA2);
+            world.ram.fill_page(heap_page, 0xCC);
+            world.ram.fill_page(boot_page, 0xB7);
+            world.ram.fill_page(mmio_page, 0xDF);
+
+            let gpa_ram0 = 0x0200_0000usize;
+            let gpa_ram1 = 0x0200_1000usize;
+            let gpa_heap = 0x0200_2000usize;
+            let gpa_boot = 0x0200_3000usize;
+            let gpa_mmio = 0x0200_4000usize;
+            let gpa_high = 0x0200_5000usize;
+
+            world.map_slat_4k(slat_root, gpa_ram0, (ram_page0 * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_ram1, (ram_page1 * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_heap, (heap_page * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_boot, (boot_page * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_mmio, (mmio_page * PAGE_SIZE) as u64, 0x7);
+            world.map_slat_4k(slat_root, gpa_high, IDENTITY_MAP_LIMIT, 0x7);
+
+            // Helper to map `[page0_gpa, page1_gpa]` at a two-page VA slot.
+            let mut map_two_page_slot = |base_va: usize, g0: usize, g1: Option<usize>| {
+                let va0 = VirtAddr(base_va as u64);
+                let pml4_hpa = world.guest_table_hpa_page(guest_root_gpa);
+                let pdpt_hpa = world.ensure_guest_child(slat_root, pml4_hpa, va0.pml4e());
+                let pd_hpa = world.ensure_guest_child(slat_root, pdpt_hpa, va0.pdpte());
+                let pt_hpa = world.ensure_guest_child(slat_root, pd_hpa, va0.pde());
+                world
+                    .ram
+                    .set_entry(pt_hpa, va0.pte(), (g0 as u64) | 0x3);
+                if let Some(g1_gpa) = g1 {
+                    let va1 = VirtAddr((base_va + PAGE_SIZE) as u64);
+                    let pdpt1 = world.ensure_guest_child(slat_root, pml4_hpa, va1.pml4e());
+                    let pd1 = world.ensure_guest_child(slat_root, pdpt1, va1.pdpte());
+                    let pt1 = world.ensure_guest_child(slat_root, pd1, va1.pde());
+                    world
+                        .ram
+                        .set_entry(pt1, va1.pte(), (g1_gpa as u64) | 0x3);
+                }
+            };
+
+            let valid_va = make_va(0x05, 0x01, 0x01, 0x00, 0);
+            let heap_straddle_va = make_va(0x05, 0x01, 0x01, 0x10, 0);
+            let boot_straddle_va = make_va(0x05, 0x01, 0x01, 0x20, 0);
+            let mmio_straddle_va = make_va(0x05, 0x01, 0x01, 0x30, 0);
+            let unmapped_straddle_va = make_va(0x05, 0x01, 0x01, 0x40, 0);
+            let high_hpa_straddle_va = make_va(0x05, 0x01, 0x01, 0x50, 0);
+
+            map_two_page_slot(valid_va, gpa_ram0, Some(gpa_ram1));
+            map_two_page_slot(heap_straddle_va, gpa_ram0, Some(gpa_heap));
+            map_two_page_slot(boot_straddle_va, gpa_ram0, Some(gpa_boot));
+            map_two_page_slot(mmio_straddle_va, gpa_ram0, Some(gpa_mmio));
+            map_two_page_slot(unmapped_straddle_va, gpa_ram0, None);
+            map_two_page_slot(high_hpa_straddle_va, gpa_ram0, Some(gpa_high));
+
+            let ram_allow = [
+                PhysGuardRange::from_start_end(
+                    (ram_page0 * PAGE_SIZE) as u64,
+                    ((ram_page1 + 1) * PAGE_SIZE) as u64,
+                ),
+                // Include `boot_page` in usable RAM to prove `boot_img` still overrides `ram_ranges`.
+                PhysGuardRange::from_start_end(
+                    (boot_page * PAGE_SIZE) as u64,
+                    ((boot_page + 1) * PAGE_SIZE) as u64,
+                ),
+            ];
+            let guard = PhysMemGuard {
+                heap_range: PhysGuardRange::from_start_end(
+                    (heap_page * PAGE_SIZE) as u64,
+                    ((heap_page + 1) * PAGE_SIZE) as u64,
+                ),
+                boot_img: PhysGuardRange::from_start_end(
+                    (boot_page * PAGE_SIZE) as u64,
+                    ((boot_page + 1) * PAGE_SIZE) as u64,
+                ),
+                ram_ranges: Some(&ram_allow),
+            };
+
+            // Every disallowed or invalid range (30 entries = 5,520 bytes > 4 KiB) must return 0,
+            // leave `ram_page0` and all protected/MMIO pages untouched (no partial leak), and
+            // preserve all 30 entries in the ring.
+            for (label, bad_va) in [
+                ("heap_straddle", heap_straddle_va),
+                ("boot_straddle", boot_straddle_va),
+                ("mmio_straddle", mmio_straddle_va),
+                ("unmapped_straddle", unmapped_straddle_va),
+                ("high_hpa_straddle", high_hpa_straddle_va),
+                ("null_va", 0usize),
+                ("non_canonical", 0x0000_8000_0000_0000usize),
+                ("canonical_hole_crossing", 0x0000_7FFF_FFFF_F800usize),
+                ("u64_wrap", usize::MAX - 0x40),
+            ] {
+                let n = world.with_mapped(|| {
+                    // SAFETY: `flush_with_slat_and_guard` rejects invalid/disallowed ranges
+                    // before writing any bytes.
+                    unsafe { flush_with_slat_and_guard(guest_cr3, slat_cr3, bad_va, 30, guard) }
+                });
+                assert_eq!(n, 0, "{label} must fail closed with 0");
+                assert_eq!(
+                    world.ram.read_vec(ram_page0 * PAGE_SIZE, PAGE_SIZE),
+                    vec![0xA1; PAGE_SIZE],
+                    "prefix page must not be partially overwritten on {label}"
+                );
+                assert_eq!(STATE.lock().entries.as_slice(), expected.as_slice());
+            }
+
+            // Empty configured RAM map fails closed even on otherwise valid RAM.
+            let empty_guard = PhysMemGuard {
+                ram_ranges: Some(&[]),
+                ..guard
+            };
+            let empty_n = world.with_mapped(|| {
+                // SAFETY: Empty RAM map fails upfront before writing.
+                unsafe { flush_with_slat_and_guard(guest_cr3, slat_cr3, valid_va, 30, empty_guard) }
+            });
+            assert_eq!(empty_n, 0);
+            assert_eq!(
+                world.ram.read_vec(ram_page0 * PAGE_SIZE, PAGE_SIZE),
+                vec![0xA1; PAGE_SIZE]
+            );
+            assert_eq!(STATE.lock().entries.as_slice(), expected.as_slice());
+
+            // Real public `logs::flush` rejects null/non-canonical/hole-crossing VAs upfront
+            // before reading `arch::slat_cr3` while retaining the ring intact.
+            for bad_public_va in [
+                0usize,
+                0x0000_8000_0000_0000usize,
+                0x0000_7FFF_FFFF_F800usize,
+                usize::MAX - 0x40,
+            ] {
+                // SAFETY: Upfront VA validation fails before calling `arch::slat_cr3`.
+                assert_eq!(unsafe { flush(guest_cr3, bad_public_va, 30) }, 0);
+                assert_eq!(STATE.lock().entries.as_slice(), expected.as_slice());
+            }
+
+            // Protected and MMIO canaries stayed completely untouched across all failed flushes.
+            assert_eq!(
+                world.ram.read_vec(heap_page * PAGE_SIZE, PAGE_SIZE),
+                vec![0xCC; PAGE_SIZE]
+            );
+            assert_eq!(
+                world.ram.read_vec(boot_page * PAGE_SIZE, PAGE_SIZE),
+                vec![0xB7; PAGE_SIZE]
+            );
+            assert_eq!(
+                world.ram.read_vec(mmio_page * PAGE_SIZE, PAGE_SIZE),
+                vec![0xDF; PAGE_SIZE]
+            );
+
+            // Finally, a valid flush to normal user RAM succeeds and drains the ring cleanly.
+            let ok_n = world.with_mapped(|| {
+                // SAFETY: Both pages of `valid_va` lie inside `guard.ram_ranges`.
+                unsafe { flush_with_slat_and_guard(guest_cr3, slat_cr3, valid_va, 30, guard) }
+            });
+            assert_eq!(ok_n, 30);
+            assert_eq!(STATE.lock().entries.len(), 0);
+            let mut expected_bytes = Vec::with_capacity(30 * size_of::<LogEntry>());
+            for e in &expected {
+                expected_bytes.extend_from_slice(&entry_to_bytes(e));
+            }
+            assert_eq!(
+                world.read_region(&[ram_page0, ram_page1], 0, expected_bytes.len()),
+                expected_bytes
+            );
+        };
+        // SAFETY: Serialized single-threaded test; fixture resets `STATE` before arena teardown.
+        unsafe {
+            with_logs_heap(run);
         }
     }
 }

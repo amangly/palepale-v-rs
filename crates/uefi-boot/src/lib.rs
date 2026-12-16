@@ -128,7 +128,8 @@ impl fmt::Display for StatusReason {
 }
 
 /// Injectable startup orchestration core reproducing `UefiMain`
-/// (`reference-hyper-reV/uefi-boot/src/main.cpp:29-76`, `docs/PORTING.md` §5 #75).
+/// (`reference-hyper-reV/uefi-boot/src/main.cpp:29-76`, `docs/PORTING.md` §5 #75)
+/// with a non-fatal per-boot hypercall key initialization stage.
 ///
 /// Stage sequence:
 /// 1. When `standalone` is `true`, emits `"hyper-v: standalone firmware launch"`.
@@ -139,20 +140,34 @@ impl fmt::Display for StatusReason {
 ///    `!stat.is_ok()`, logs
 ///    `"hyper-v: memory initialization failed: <reason> (0x<hex>)"` and returns
 ///    `stat`.
-/// 4. Emits `"hyper-v: reading attachment"` and calls `load_hva`; if
+/// 4. Calls `init_boot_key`; if `!stat.is_ok()`, logs
+///    `"hyper-v: boot key initialization failed: <reason> (0x<hex>); continuing fail-closed"`
+///    and **continues** booting Windows (leaving `BootInfo::hypercall_key == 0` so
+///    Ring -1 rejects all hypercalls fail-closed rather than aborting Windows boot).
+/// 5. Emits `"hyper-v: reading attachment"` and calls `load_hva`; if
 ///    `!stat.is_ok()`, logs
 ///    `"hyper-v: attachment load failed: <reason> (0x<hex>)"` and returns
 ///    `stat`.
-/// 5. Emits `"hyper-v: starting Windows boot manager"` and dispatches to
+/// 6. Emits `"hyper-v: starting Windows boot manager"` and dispatches to
 ///    `start_hooked` when `standalone` is `true` or `restore_and_start_hooked`
 ///    when `standalone` is `false`.
-/// 6. Logs `"hyper-v: Windows boot manager returned: <reason> (0x<hex>)"` and
+/// 7. Logs `"hyper-v: Windows boot manager returned: <reason> (0x<hex>)"` and
 ///    returns `stat`.
-pub fn run_uefi_main_with<FLog, FFindBoot, FInitMem, FLoadHva, FStartStandalone, FStartRestore>(
+#[allow(clippy::too_many_arguments)]
+pub fn run_uefi_main_with_boot_key<
+    FLog,
+    FFindBoot,
+    FInitMem,
+    FInitBootKey,
+    FLoadHva,
+    FStartStandalone,
+    FStartRestore,
+>(
     standalone: bool,
     mut log: FLog,
     find_boot_info: FFindBoot,
     init_mem: FInitMem,
+    init_boot_key: FInitBootKey,
     load_hva: FLoadHva,
     start_hooked: FStartStandalone,
     restore_and_start_hooked: FStartRestore,
@@ -161,6 +176,7 @@ where
     FLog: FnMut(fmt::Arguments<'_>),
     FFindBoot: FnOnce() -> EfiStatus,
     FInitMem: FnOnce() -> EfiStatus,
+    FInitBootKey: FnOnce() -> EfiStatus,
     FLoadHva: FnOnce() -> EfiStatus,
     FStartStandalone: FnOnce() -> EfiStatus,
     FStartRestore: FnOnce() -> EfiStatus,
@@ -191,6 +207,15 @@ where
         return stat;
     }
 
+    let key_stat = init_boot_key();
+    if !key_stat.is_ok() {
+        log(core::format_args!(
+            "hyper-v: boot key initialization failed: {} (0x{:X}); continuing fail-closed",
+            StatusReason(key_stat),
+            key_stat.value()
+        ));
+    }
+
     log(core::format_args!("hyper-v: reading attachment"));
     let stat = load_hva();
     if !stat.is_ok() {
@@ -217,12 +242,130 @@ where
     stat
 }
 
+/// Injectable startup orchestration core reproducing `UefiMain`
+/// (`reference-hyper-reV/uefi-boot/src/main.cpp:29-76`, `docs/PORTING.md` §5 #75).
+///
+/// Delegates to [`run_uefi_main_with_boot_key`] with a no-op boot-key stage returning
+/// [`EfiStatus::SUCCESS`].
+pub fn run_uefi_main_with<FLog, FFindBoot, FInitMem, FLoadHva, FStartStandalone, FStartRestore>(
+    standalone: bool,
+    log: FLog,
+    find_boot_info: FFindBoot,
+    init_mem: FInitMem,
+    load_hva: FLoadHva,
+    start_hooked: FStartStandalone,
+    restore_and_start_hooked: FStartRestore,
+) -> EfiStatus
+where
+    FLog: FnMut(fmt::Arguments<'_>),
+    FFindBoot: FnOnce() -> EfiStatus,
+    FInitMem: FnOnce() -> EfiStatus,
+    FLoadHva: FnOnce() -> EfiStatus,
+    FStartStandalone: FnOnce() -> EfiStatus,
+    FStartRestore: FnOnce() -> EfiStatus,
+{
+    run_uefi_main_with_boot_key(
+        standalone,
+        log,
+        find_boot_info,
+        init_mem,
+        || EfiStatus::SUCCESS,
+        load_hva,
+        start_hooked,
+        restore_and_start_hooked,
+    )
+}
+
+/// Injectable startup orchestration core for the `bs-startimage-hook` payload mode.
+///
+/// If `init_boot_key` fails, logs the error and continues rather than aborting boot;
+/// Ring -1 fails closed when `BootInfo::hypercall_key == 0`.
+#[cfg(any(feature = "bs-startimage-hook", test))]
+#[allow(clippy::too_many_arguments)]
+fn run_bs_hook_main_with<
+    FLog,
+    FFindBoot,
+    FInitMem,
+    FInitRamMap,
+    FInitBootKey,
+    FLoadHva,
+    FInstallHook,
+>(
+    mut log: FLog,
+    find_boot_info: FFindBoot,
+    init_mem: FInitMem,
+    init_ram_map: FInitRamMap,
+    init_boot_key: FInitBootKey,
+    load_hva: FLoadHva,
+    install_hook: FInstallHook,
+) -> EfiStatus
+where
+    FLog: FnMut(fmt::Arguments<'_>),
+    FFindBoot: FnOnce() -> EfiStatus,
+    FInitMem: FnOnce() -> EfiStatus,
+    FInitRamMap: FnOnce() -> EfiStatus,
+    FInitBootKey: FnOnce() -> EfiStatus,
+    FLoadHva: FnOnce() -> EfiStatus,
+    FInstallHook: FnOnce() -> EfiStatus,
+{
+    log(core::format_args!("ib-payload: hook mode entry"));
+    let stat = find_boot_info();
+    log(core::format_args!(
+        "ib-payload: find_boot_info -> 0x{:x}",
+        stat.value()
+    ));
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    let stat = init_mem();
+    log(core::format_args!(
+        "ib-payload: init_mem -> 0x{:x}",
+        stat.value()
+    ));
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    let stat = init_ram_map();
+    log(core::format_args!(
+        "ib-payload: init_ram_map -> 0x{:x}",
+        stat.value()
+    ));
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    let key_stat = init_boot_key();
+    log(core::format_args!(
+        "ib-payload: init_boot_key -> 0x{:x}",
+        key_stat.value()
+    ));
+    if !key_stat.is_ok() {
+        log(core::format_args!(
+            "ib-payload: init_boot_key failed: {} (0x{:X}); continuing fail-closed",
+            StatusReason(key_stat),
+            key_stat.value()
+        ));
+    }
+
+    let stat = load_hva();
+    if !stat.is_ok() {
+        return stat;
+    }
+
+    log(core::format_args!("ib-payload: installing StartImage detour"));
+    install_hook()
+}
+
 /// Executes the live UEFI Boot Services startup sequence (`UefiMain` in
 /// `reference-hyper-reV/uefi-boot/src/main.cpp:29-76`, `docs/PORTING.md` §5 #75).
 ///
-/// Dispatches through [`run_uefi_main_with`] using [`uefi_log!`],
+/// Dispatches through [`run_uefi_main_with_boot_key`] (or [`run_bs_hook_main_with`]
+/// under `bs-startimage-hook`) using [`uefi_log!`],
 /// [`efi::boot::find_boot_info`],
 /// [`mem::init_with`]`(`[`efi::boot::alloc_runtime_pages`]`)`,
+/// [`mem::ram_map::init`], non-fatal [`efi::boot_key::init`],
 /// [`hva::load_from_disk`], and one of:
 /// - [`bootmgfw::start_hooked`] when the `standalone-boot` Cargo feature is active,
 /// - [`bootmgfw::arm_ib_chainload_hook`] when the `ib-payload` Cargo feature is active, or
@@ -248,50 +391,52 @@ pub unsafe fn run_uefi_main() -> EfiStatus {
     // branch, because nothing runs after `install_bs_startimage_hook` returns.
     #[cfg(feature = "debug-markers")]
     crate::efi::record_stage(0x10);
-    crate::uefi_log!("ib-payload: hook mode entry");
-    let stat = unsafe { efi::boot::find_boot_info() };
-    crate::uefi_log!("ib-payload: find_boot_info -> 0x{:x}", stat.value());
-    if !stat.is_ok() {
-        return stat;
-    }
 
-    // SAFETY: `find_boot_info` succeeded; caller upholds the single-core BSP,
-    // pre-`ExitBootServices`, identity-map and CPL 0 `CR0.WP` preconditions
-    // required by `mem::init_with` and `mem::ram_map::init`.
-    let stat = unsafe { mem::init_with(efi::boot::alloc_runtime_pages) };
-    crate::uefi_log!("ib-payload: init_mem -> 0x{:x}", stat.value());
-    if !stat.is_ok() {
-        return stat;
-    }
-
-    // SAFETY: `mem::init_with` succeeded and UEFI Boot Services are active.
-    let stat = unsafe { mem::ram_map::init() };
-    crate::uefi_log!("ib-payload: init_ram_map -> 0x{:x}", stat.value());
-    if !stat.is_ok() {
-        return stat;
-    }
-
-    #[cfg(not(any(feature = "stage1-only", feature = "no-hva")))]
-    {
-        // SAFETY: `find_boot_info` and `mem::init_with` succeeded; caller
-        // upholds the `hva::load_from_disk` preconditions.
-        let stat = unsafe { hva::load_from_disk() };
-        crate::uefi_log!("ib-payload: load_hva -> 0x{:x}", stat.value());
-        if !stat.is_ok() {
-            return stat;
-        }
-        #[cfg(feature = "debug-markers")]
-        crate::efi::record_stage(0x11);
-    }
-
-    crate::uefi_log!("ib-payload: installing StartImage detour");
-    // SAFETY: Boot Services are live and single-threaded.
-    unsafe { bootmgfw::install_bs_startimage_hook() }
+    run_bs_hook_main_with(
+        |args| crate::uefi_log!("{}", args),
+        efi::boot::find_boot_info,
+        || {
+            // SAFETY: `find_boot_info` succeeded; caller upholds the single-core BSP,
+            // pre-`ExitBootServices`, identity-map and CPL 0 `CR0.WP` preconditions
+            // required by `mem::init_with`.
+            unsafe { mem::init_with(efi::boot::alloc_runtime_pages) }
+        },
+        || {
+            // SAFETY: `mem::init_with` succeeded and UEFI Boot Services are active.
+            unsafe { mem::ram_map::init() }
+        },
+        || {
+            // SAFETY: UEFI Boot Services and Runtime Services are live on the single-core BSP.
+            unsafe { efi::boot_key::init() }
+        },
+        || {
+            #[cfg(any(feature = "stage1-only", feature = "no-hva"))]
+            {
+                EfiStatus::SUCCESS
+            }
+            #[cfg(not(any(feature = "stage1-only", feature = "no-hva")))]
+            {
+                // SAFETY: `find_boot_info` and `mem::init_with` succeeded; caller
+                // upholds the `hva::load_from_disk` preconditions.
+                let stat = unsafe { hva::load_from_disk() };
+                crate::uefi_log!("ib-payload: load_hva -> 0x{:x}", stat.value());
+                if stat.is_ok() {
+                    #[cfg(feature = "debug-markers")]
+                    crate::efi::record_stage(0x11);
+                }
+                stat
+            }
+        },
+        || {
+            // SAFETY: Boot Services are live and single-threaded.
+            unsafe { bootmgfw::install_bs_startimage_hook() }
+        },
+    )
 }
 
 #[cfg(not(feature = "bs-startimage-hook"))]
 pub unsafe fn run_uefi_main() -> EfiStatus {
-    run_uefi_main_with(
+    run_uefi_main_with_boot_key(
         ACTIVE_STANDALONE,
         |args| crate::uefi_log!("{}", args),
         efi::boot::find_boot_info,
@@ -305,6 +450,10 @@ pub unsafe fn run_uefi_main() -> EfiStatus {
             }
             // SAFETY: `mem::init_with` succeeded and UEFI Boot Services are active.
             unsafe { mem::ram_map::init() }
+        },
+        || {
+            // SAFETY: UEFI Boot Services and Runtime Services are live on the single-core BSP.
+            unsafe { efi::boot_key::init() }
         },
         || {
             #[cfg(feature = "stage1-only")]
@@ -916,6 +1065,7 @@ mod tests {
         );
 
         // Feature flag constant matches Cargo feature configuration.
+        #[cfg(not(feature = "bs-startimage-hook"))]
         assert_eq!(ACTIVE_STANDALONE, cfg!(feature = "standalone-boot"));
 
         // Retain the public `run_uefi_main` symbol without invoking firmware.
@@ -925,18 +1075,216 @@ mod tests {
     }
 
     #[test]
+    fn boot_key_init_error_logs_and_continues_to_boot_windows() {
+        let _guard = crate::efi::test_sync::EfiTestGuard::acquire();
+        let err = crate::efi::raw::EFI_DEVICE_ERROR;
+        let expected_warn = format!(
+            "log:hyper-v: boot key initialization failed: Device Error (0x{:X}); continuing fail-closed",
+            err.value()
+        );
+
+        // 1. Standard/restore mode: SetVariable failure leaves cached boot key == 0 (fail-closed)
+        //    but does NOT abort — HVA loads and bootmgfw still starts.
+        let std_events = RefCell::new(Vec::<String>::new());
+        let std_stat = run_uefi_main_with_boot_key(
+            false,
+            |args| std_events.borrow_mut().push(format!("log:{}", args)),
+            || {
+                std_events
+                    .borrow_mut()
+                    .push(String::from("stage:find_boot_info"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                std_events.borrow_mut().push(String::from("stage:init_mem"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                std_events
+                    .borrow_mut()
+                    .push(String::from("stage:init_boot_key"));
+                crate::efi::boot_key::init_with(|| 0x0000_CAFE_BABE_1234, |_, _, _, _| err)
+            },
+            || {
+                std_events.borrow_mut().push(String::from("stage:load_hva"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                std_events
+                    .borrow_mut()
+                    .push(String::from("stage:start_hooked"));
+                EfiStatus::ABORTED
+            },
+            || {
+                std_events
+                    .borrow_mut()
+                    .push(String::from("stage:restore_and_start_hooked"));
+                EfiStatus::SUCCESS
+            },
+        );
+
+        assert_eq!(std_stat, EfiStatus::SUCCESS);
+        assert_eq!(
+            crate::efi::boot_key::key(),
+            0,
+            "failed boot_key::init must leave cached key 0 so Ring -1 fails closed"
+        );
+        assert_eq!(
+            *std_events.borrow(),
+            vec![
+                String::from("log:hyper-v: locating boot volume"),
+                String::from("stage:find_boot_info"),
+                String::from("log:hyper-v: initializing memory"),
+                String::from("stage:init_mem"),
+                String::from("stage:init_boot_key"),
+                expected_warn.clone(),
+                String::from("log:hyper-v: reading attachment"),
+                String::from("stage:load_hva"),
+                String::from("log:hyper-v: starting Windows boot manager"),
+                String::from("stage:restore_and_start_hooked"),
+                String::from("log:hyper-v: Windows boot manager returned: Success (0x0)"),
+            ]
+        );
+
+        // 2. Standalone mode: boot_key::init failure logs and still launches `start_hooked`.
+        let standalone_events = RefCell::new(Vec::<String>::new());
+        let standalone_stat = run_uefi_main_with_boot_key(
+            true,
+            |args| standalone_events.borrow_mut().push(format!("log:{}", args)),
+            || {
+                standalone_events
+                    .borrow_mut()
+                    .push(String::from("stage:find_boot_info"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                standalone_events
+                    .borrow_mut()
+                    .push(String::from("stage:init_mem"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                standalone_events
+                    .borrow_mut()
+                    .push(String::from("stage:init_boot_key"));
+                err
+            },
+            || {
+                standalone_events
+                    .borrow_mut()
+                    .push(String::from("stage:load_hva"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                standalone_events
+                    .borrow_mut()
+                    .push(String::from("stage:start_hooked"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                standalone_events
+                    .borrow_mut()
+                    .push(String::from("stage:restore_and_start_hooked"));
+                EfiStatus::ABORTED
+            },
+        );
+
+        assert_eq!(standalone_stat, EfiStatus::SUCCESS);
+        assert_eq!(
+            *standalone_events.borrow(),
+            vec![
+                String::from("log:hyper-v: standalone firmware launch"),
+                String::from("log:hyper-v: locating boot volume"),
+                String::from("stage:find_boot_info"),
+                String::from("log:hyper-v: initializing memory"),
+                String::from("stage:init_mem"),
+                String::from("stage:init_boot_key"),
+                expected_warn,
+                String::from("log:hyper-v: reading attachment"),
+                String::from("stage:load_hva"),
+                String::from("log:hyper-v: starting Windows boot manager"),
+                String::from("stage:start_hooked"),
+                String::from("log:hyper-v: Windows boot manager returned: Success (0x0)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn bs_hook_mode_boot_key_error_logs_and_continues_to_install_hook() {
+        let _guard = crate::efi::test_sync::EfiTestGuard::acquire();
+        let err = crate::efi::raw::EFI_UNSUPPORTED;
+        let events = RefCell::new(Vec::<String>::new());
+
+        let stat = run_bs_hook_main_with(
+            |args| events.borrow_mut().push(format!("log:{}", args)),
+            || {
+                events.borrow_mut().push(String::from("stage:find_boot_info"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                events.borrow_mut().push(String::from("stage:init_mem"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                events.borrow_mut().push(String::from("stage:init_ram_map"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                events.borrow_mut().push(String::from("stage:init_boot_key"));
+                crate::efi::boot_key::init_with(|| 0x0000_1234_5678_9ABC, |_, _, _, _| err)
+            },
+            || {
+                events.borrow_mut().push(String::from("stage:load_hva"));
+                EfiStatus::SUCCESS
+            },
+            || {
+                events.borrow_mut().push(String::from("stage:install_hook"));
+                EfiStatus::SUCCESS
+            },
+        );
+
+        assert_eq!(stat, EfiStatus::SUCCESS);
+        assert_eq!(crate::efi::boot_key::key(), 0);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                String::from("log:ib-payload: hook mode entry"),
+                String::from("stage:find_boot_info"),
+                String::from("log:ib-payload: find_boot_info -> 0x0"),
+                String::from("stage:init_mem"),
+                String::from("log:ib-payload: init_mem -> 0x0"),
+                String::from("stage:init_ram_map"),
+                String::from("log:ib-payload: init_ram_map -> 0x0"),
+                String::from("stage:init_boot_key"),
+                format!("log:ib-payload: init_boot_key -> 0x{:x}", err.value()),
+                format!(
+                    "log:ib-payload: init_boot_key failed: Unsupported (0x{:X}); continuing fail-closed",
+                    err.value()
+                ),
+                String::from("stage:load_hva"),
+                String::from("log:ib-payload: installing StartImage detour"),
+                String::from("stage:install_hook"),
+            ]
+        );
+    }
+
+    #[test]
     fn feature_mode_pins_active_hva_path_and_standalone_flag() {
-        #[cfg(feature = "ib-payload")]
+        #[cfg(all(feature = "ib-payload", not(feature = "bs-startimage-hook")))]
         {
             assert!(!ACTIVE_STANDALONE);
             assert_eq!(crate::hva::HVA_PATH, crate::hva::HVA_PATH_IB_PAYLOAD);
         }
-        #[cfg(feature = "standalone-boot")]
+        #[cfg(all(feature = "standalone-boot", not(feature = "bs-startimage-hook")))]
         {
             assert!(ACTIVE_STANDALONE);
             assert_eq!(crate::hva::HVA_PATH, crate::hva::HVA_PATH_STANDALONE);
         }
-        #[cfg(not(any(feature = "standalone-boot", feature = "ib-payload")))]
+        #[cfg(not(any(
+            feature = "standalone-boot",
+            feature = "ib-payload",
+            feature = "bs-startimage-hook"
+        )))]
         {
             assert!(!ACTIVE_STANDALONE);
             assert_eq!(crate::hva::HVA_PATH, crate::hva::HVA_PATH_STANDARD);

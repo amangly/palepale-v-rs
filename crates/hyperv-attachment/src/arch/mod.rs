@@ -137,6 +137,15 @@ pub trait ArchBackend: Sized {
     /// Caller must execute in Ring -1 VMX root / SVM host VMEXIT context after [`Self::init`].
     unsafe fn guest_cr3() -> Cr3;
 
+    /// Reads the current guest privilege level (`CPL`, `0..=3`).
+    ///
+    /// - **Intel VT-x:** `(VMCS_GUEST_SS_ACCESS_RIGHTS >> 5) & 0x3` (`SS.DPL`, encoding `0x4818`).
+    /// - **AMD-V / SVM:** `VMCB.save_state.cpl & 0x3`.
+    ///
+    /// # Safety
+    /// Caller must execute in Ring -1 VMX root / SVM host VMEXIT context after [`Self::init`].
+    unsafe fn guest_cpl() -> u8;
+
     /// Reads the current guest `RIP`.
     ///
     /// # Safety
@@ -217,13 +226,75 @@ pub trait ArchBackend: Sized {
     /// - `cr3` must encode a valid, live SLAT root pointer for the current architecture.
     unsafe fn set_slat_cr3(cr3: Cr3);
 
-    /// Invalidates cached SLAT translations on the current logical processor.
+    /// Invalidates cached SLAT translations required on a pure SLAT root switch between two
+    /// unmodified roots (e.g., `HYPERV -> SHADOW` entry or `SHADOW -> HYPERV` return).
+    ///
+    /// - **Intel VT-x / EPT:** No-op. EPT translations and paging-structure caches are tagged by
+    ///   `EPTP[51:12]` (`EP4TA`), so switching `VMCS_CTRL_EPT_POINTER` between two unmodified
+    ///   roots with distinct PML4 physical frames requires zero `INVEPT` instructions.
+    /// - **AMD-V / SVM / NPT:** Requests a guest TLB flush (`FLUSH_GUEST_TLB_ENTRIES` `0x03` when
+    ///   `FlushByAsid` is supported, else `FLUSH_ENTIRE_TLB` `0x01`, without downgrading an
+    ///   already-pending `0x01`), because AMD SVM TLB entries are tagged by `ASID` rather than
+    ///   `nested_cr3`.
+    ///
+    /// Lock-free and allocation-free.
+    ///
+    /// # Safety
+    /// - Caller must execute in Ring -1 VMX root / SVM host VMEXIT context strictly after
+    ///   [`Self::init`].
+    /// - Must only be used on a pure switch between distinct, unmodified SLAT roots (never after
+    ///   mutating live SLAT page tables).
+    unsafe fn flush_slat_on_root_switch();
+
+    /// Invalidates cached SLAT translations for a single mutated SLAT root (`root`) on the
+    /// current logical processor (e.g., `SHADOW` after a `stay_in_shadow` page-split execute
+    /// grant).
+    ///
+    /// - **Intel VT-x / EPT:** Issues `INVEPT SingleContext(root)` when
+    ///   `IA32_VMX_EPT_VPID_CAP[25]` is supported and `root.raw() != 0`, falling back to
+    ///   `INVEPT AllContext` (all-zero descriptor) otherwise.
+    /// - **AMD-V / SVM / NPT:** Requests a guest TLB flush (`0x03` with `0x01` fallback, without
+    ///   downgrading an already-pending `0x01`), because AMD SVM invalidates by `ASID` rather than
+    ///   `nested_cr3`.
     ///
     /// Lock-free and allocation-free (NMI-safe when hardware preconditions hold).
     ///
     /// # Safety
-    /// Caller must execute in Ring -1 VMX root / SVM host context after [`Self::init`].
-    unsafe fn flush_slat_cache();
+    /// - Caller must execute in Ring -1 VMX root / SVM host context strictly after [`Self::init`].
+    /// - On Intel, when `root.raw() != 0`, `root` must encode a valid hardware EPTP for
+    ///   single-context `INVEPT`.
+    unsafe fn flush_slat_single(root: Cr3);
+
+    /// Invalidates cached SLAT translations for both `HYPERV` and `SHADOW` roots on the current
+    /// logical processor (used after SLAT table mutations such as hook add/remove/swap/hide and
+    /// on cross-CPU NMI shootdowns).
+    ///
+    /// - **Intel VT-x / EPT:** Issues single-context `INVEPT` for `HYPERV` and (when published and
+    ///   distinct) `SHADOW`, falling back to `INVEPT AllContext` when single-context `INVEPT` is
+    ///   unsupported or `HYPERV` is unpublished.
+    /// - **AMD-V / SVM / NPT:** Requests a guest TLB flush (`0x03` with `0x01` fallback, without
+    ///   downgrading an already-pending `0x01`).
+    ///
+    /// Lock-free and allocation-free (NMI-safe when hardware preconditions hold).
+    ///
+    /// # Safety
+    /// Caller must execute in Ring -1 VMX root / SVM host context strictly after [`Self::init`].
+    unsafe fn flush_slat_both();
+
+    /// Invalidates cached SLAT translations on the current logical processor across both roots.
+    ///
+    /// Zero-argument compatibility entry point delegating to [`Self::flush_slat_both`] (used by
+    /// hook add/remove/swap/hide paths and NMI shootdowns).
+    ///
+    /// Lock-free and allocation-free (NMI-safe when hardware preconditions hold).
+    ///
+    /// # Safety
+    /// Uphold [`Self::flush_slat_both`] preconditions.
+    #[inline]
+    unsafe fn flush_slat_cache() {
+        // SAFETY: Preconditions match `Self::flush_slat_both`.
+        unsafe { Self::flush_slat_both() };
+    }
 
     /// Reads and decodes the current SLAT violation (EPT violation / AMD NPF).
     ///
@@ -308,6 +379,17 @@ pub unsafe fn set_guest_regs(a1: u64, a2: u64, regs: &GuestRegs) {
 pub unsafe fn guest_cr3() -> Cr3 {
     // SAFETY: Preconditions match `ArchBackend::guest_cr3`.
     unsafe { <Arch as ArchBackend>::guest_cr3() }
+}
+
+/// Forwards to [`ArchBackend::guest_cpl`] on the active [`Arch`].
+///
+/// # Safety
+/// Uphold [`ArchBackend::guest_cpl`] preconditions, including executing in Ring -1 VMX root /
+/// SVM host VMEXIT context strictly after [`init`] has completed (never before [`init`]).
+#[inline]
+pub unsafe fn guest_cpl() -> u8 {
+    // SAFETY: Preconditions match `ArchBackend::guest_cpl`.
+    unsafe { <Arch as ArchBackend>::guest_cpl() }
 }
 
 /// Forwards to [`ArchBackend::rip`] on the active [`Arch`].
@@ -433,7 +515,44 @@ pub unsafe fn set_slat_cr3(cr3: Cr3) {
     unsafe { <Arch as ArchBackend>::set_slat_cr3(cr3) };
 }
 
+/// Forwards to [`ArchBackend::flush_slat_on_root_switch`] on the active [`Arch`].
+///
+/// # Safety
+/// Uphold [`ArchBackend::flush_slat_on_root_switch`] preconditions, including executing in Ring -1
+/// VMX root / SVM host VMEXIT context strictly after [`init`] has completed (never before [`init`])
+/// for a pure switch between distinct unmodified SLAT roots.
+#[inline]
+pub unsafe fn flush_slat_on_root_switch() {
+    // SAFETY: Preconditions match `ArchBackend::flush_slat_on_root_switch`.
+    unsafe { <Arch as ArchBackend>::flush_slat_on_root_switch() };
+}
+
+/// Forwards to [`ArchBackend::flush_slat_single`] on the active [`Arch`].
+///
+/// # Safety
+/// Uphold [`ArchBackend::flush_slat_single`] preconditions, including executing in Ring -1 VMX root
+/// / SVM host context strictly after [`init`] has completed (never before [`init`]) with a valid
+/// hardware EPTP `root` when non-zero on Intel.
+#[inline]
+pub unsafe fn flush_slat_single(root: Cr3) {
+    // SAFETY: Preconditions match `ArchBackend::flush_slat_single`.
+    unsafe { <Arch as ArchBackend>::flush_slat_single(root) };
+}
+
+/// Forwards to [`ArchBackend::flush_slat_both`] on the active [`Arch`].
+///
+/// # Safety
+/// Uphold [`ArchBackend::flush_slat_both`] preconditions, including executing in Ring -1 VMX root /
+/// SVM host context strictly after [`init`] has completed (never before [`init`]).
+#[inline]
+pub unsafe fn flush_slat_both() {
+    // SAFETY: Preconditions match `ArchBackend::flush_slat_both`.
+    unsafe { <Arch as ArchBackend>::flush_slat_both() };
+}
+
 /// Forwards to [`ArchBackend::flush_slat_cache`] on the active [`Arch`].
+///
+/// Zero-argument compatibility entry point for both-root mutation flushes and NMI shootdowns.
 ///
 /// # Safety
 /// Uphold [`ArchBackend::flush_slat_cache`] preconditions, including executing in Ring -1 VMX root

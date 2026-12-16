@@ -3,7 +3,7 @@
 //! Reference source: `reference-hyper-reV/usermode/src/hook/encode.hpp`.
 
 use core::mem::size_of;
-use shared::hypercall::{ALLOWED_KEY, HcInfo, HcType};
+use shared::hypercall::{HcInfo, HcType};
 
 /// Size in bytes of the encoded 64-bit absolute jump thunk.
 pub const ABS_JMP_SIZE: usize = 14;
@@ -30,14 +30,14 @@ pub const fn encode_abs_jmp(target: usize) -> [u8; ABS_JMP_SIZE] {
     ]
 }
 
-/// Encodes the 14-byte monitor stub:
+/// Encodes the 14-byte monitor stub carrying the per-boot 48-bit hypercall `key`:
 /// `push rcx; mov rcx, imm64; cpuid; pop rcx`.
 ///
 /// `add_log` only reads the guest registers, so `rcx` is the only register the stub
 /// has to preserve. It stays on top of the stack across `cpuid`, which is where the
 /// log reader recovers the caller's original `rcx`.
-pub const fn encode_monitor_stub() -> [u8; MONITOR_STUB_SIZE] {
-    let v = HcInfo::new(HcType::AddLog, ALLOWED_KEY).raw().to_le_bytes();
+pub const fn encode_monitor_stub(key: u64) -> [u8; MONITOR_STUB_SIZE] {
+    let v = HcInfo::new(HcType::AddLog, key).raw().to_le_bytes();
 
     [
         0x51, // push rcx

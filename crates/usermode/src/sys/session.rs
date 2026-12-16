@@ -1738,7 +1738,7 @@ impl TargetSession {
             .cloned()
             .ok_or(SessionError::MainModuleNotFound { pid })?;
 
-        let writer_cr3 = normalize_cr3(kernel.curr_cr3);
+        let writer_cr3 = normalize_cr3(kernel.user_cr3);
 
         // Construct in `Closed` (not yet `Active`, `slot_held = false`) so we can validate the
         // resolved page-table root through the session's own read path while ensuring any error
@@ -1969,7 +1969,7 @@ impl TargetSession {
                 });
             }
             let new_writer_cr3 = {
-                let w = normalize_cr3(kernel.curr_cr3);
+                let w = normalize_cr3(kernel.user_cr3);
                 if w != 0 { w } else { self.writer_cr3 }
             };
 
@@ -4464,6 +4464,8 @@ mod tests {
         hijack_active_data_va: Option<u64>,
         /// Full ordered event log across all subsystems.
         events: Vec<SessionEvent>,
+        /// Captured `(op, writer_cr3)` pairs observed on `mem_read`/`mem_write`.
+        observed_writer_cr3s: Vec<(&'static str, u64)>,
     }
 
     #[derive(Clone)]
@@ -4547,6 +4549,7 @@ mod tests {
                 hijack_poll_count: 0,
                 hijack_active_data_va: None,
                 events: Vec::new(),
+                observed_writer_cr3s: Vec::new(),
             };
 
             // Map valid PE32+ images for TargetApp.exe, kernel32.dll, and ntdll.dll.
@@ -5208,7 +5211,7 @@ mod tests {
 
         unsafe fn mem_read(
             &self,
-            _writer_cr3: u64,
+            writer_cr3: u64,
             target_cr3: u64,
             target_addr: u64,
             out: &mut [u8],
@@ -5220,6 +5223,7 @@ mod tests {
             );
 
             let mut st = self.state.borrow_mut();
+            st.observed_writer_cr3s.push(("read", writer_cr3));
             st.events.push(SessionEvent::MemRead {
                 cr3: target_cr3,
                 addr: target_addr,
@@ -5328,7 +5332,7 @@ mod tests {
 
         unsafe fn mem_write(
             &self,
-            _writer_cr3: u64,
+            writer_cr3: u64,
             target_cr3: u64,
             target_addr: u64,
             data: &[u8],
@@ -5340,6 +5344,7 @@ mod tests {
             );
 
             let mut st = self.state.borrow_mut();
+            st.observed_writer_cr3s.push(("write", writer_cr3));
             st.events.push(SessionEvent::MemWrite {
                 cr3: target_cr3,
                 addr: target_addr,
@@ -5418,7 +5423,8 @@ mod tests {
 
     fn test_kernel() -> KernelState {
         KernelState {
-            curr_cr3: WRITER_CR3,
+            user_cr3: WRITER_CR3,
+            kernel_cr3: WRITER_CR3,
             modules_list: HashMap::new(),
         }
     }
@@ -7046,10 +7052,13 @@ mod tests {
         let recorded_reqs: RefCell<Vec<(HcType, MemOpRequest)>> = RefCell::new(Vec::new());
         let force_unacked = core::cell::Cell::new(false);
 
+        const SESSION_TEST_KEY: u64 = 0x0000_B4E1_92D3_47A5;
+        crate::hypercall::with_test_key(Some(SESSION_TEST_KEY), || {
         crate::hypercall::test_transport::with_mock_transport(
             |params| {
                 // SAFETY: `hypercall::send` passes a valid, aligned, initialized `HcParams`.
                 let p = unsafe { *params };
+                assert_eq!(p.info.key(), SESSION_TEST_KEY);
                 let hc_type = p.info.hc_type().expect("valid HcType");
                 let req = MemOpRequest::from_args(p.args);
                 assert_eq!(req.flags, 0);
@@ -7290,6 +7299,7 @@ mod tests {
                 });
             },
         );
+        });
         assert_eq!(alloc_model.live_count(), 0);
     }
 
@@ -8297,10 +8307,13 @@ mod tests {
         let force_short_addr = core::cell::Cell::new(0u64);
         let routed = WireRoutedBackend(mock.clone());
 
+        const SESSION_TEST_KEY: u64 = 0x0000_B4E1_92D3_47A5;
+        crate::hypercall::with_test_key(Some(SESSION_TEST_KEY), || {
         crate::hypercall::test_transport::with_mock_transport(
             |params| {
                 // SAFETY: `hypercall::send` passes a live, aligned, initialized `HcParams`.
                 let p = unsafe { *params };
+                assert_eq!(p.info.key(), SESSION_TEST_KEY);
                 let hc_type = p.info.hc_type().expect("valid HcType");
                 let req = MemOpRequest::from_args(p.args);
                 let len = usize::try_from(req.len).unwrap();
@@ -8405,6 +8418,77 @@ mod tests {
                 });
             },
         );
+        });
+        assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    #[test]
+    fn split_cr3_session_uses_kernel_user_cr3_as_writer_cr3_across_open_rw_and_refresh() {
+        const SPLIT_USER_CR3: u64 = 0x0000_0001_1111_0001;
+        const NORM_SPLIT_USER_CR3: u64 = 0x0000_0001_1111_0000;
+        const SPLIT_KERNEL_CR3: u64 = 0x0000_0001_4455_6000;
+        const UPDATED_USER_CR3: u64 = 0x0000_0001_2222_0002;
+        const NORM_UPDATED_USER_CR3: u64 = 0x0000_0001_2222_0000;
+
+        let mut kernel = KernelState {
+            user_cr3: SPLIT_USER_CR3,
+            kernel_cr3: SPLIT_KERNEL_CR3,
+            modules_list: HashMap::new(),
+        };
+        let alloc_model = SyntheticModel::new();
+        let mock = MockSessionBackend::new_default();
+
+        with_backend_and_alloc(Rc::new(mock.clone()), alloc_model.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open split session");
+            assert_eq!(session.writer_cr3, NORM_SPLIT_USER_CR3);
+
+            // Header probe during `open` must pass `normalize_cr3(kernel.user_cr3)`.
+            assert_eq!(
+                mock.state.borrow().observed_writer_cr3s,
+                vec![("read", NORM_SPLIT_USER_CR3)]
+            );
+
+            // Explicit `read_memory` and `write_memory` must also pass `NORM_SPLIT_USER_CR3`
+            // (never `SPLIT_KERNEL_CR3`).
+            let mut read_buf = [0u8; 4];
+            session
+                .read_memory(MAIN_BASE, &mut read_buf)
+                .expect("read_memory");
+            assert_eq!(&read_buf[..2], b"MZ");
+
+            let scratch_va = MAIN_BASE + 0x1000;
+            mock.map_bytes(scratch_va, &[0x11, 0x22, 0x33, 0x44]);
+            session
+                .write_memory(scratch_va, &[0xAA, 0xBB, 0xCC, 0xDD])
+                .expect("write_memory");
+
+            assert!(
+                mock.state
+                    .borrow()
+                    .observed_writer_cr3s
+                    .iter()
+                    .all(|&(_, w)| w == NORM_SPLIT_USER_CR3)
+            );
+            assert!(
+                mock.state
+                    .borrow()
+                    .observed_writer_cr3s
+                    .iter()
+                    .any(|&(op, w)| op == "write" && w == NORM_SPLIT_USER_CR3)
+            );
+
+            // `refresh_cr3` updates `writer_cr3` from `kernel.user_cr3` (never `kernel.kernel_cr3`).
+            mock.state.borrow_mut().observed_writer_cr3s.clear();
+            kernel.user_cr3 = UPDATED_USER_CR3;
+            session.refresh_cr3(&kernel).expect("refresh_cr3");
+            assert_eq!(session.writer_cr3, NORM_UPDATED_USER_CR3);
+            assert_eq!(
+                mock.state.borrow().observed_writer_cr3s,
+                vec![("read", NORM_UPDATED_USER_CR3)]
+            );
+
+            let _ = session.close();
+        });
         assert_eq!(alloc_model.live_count(), 0);
     }
 }

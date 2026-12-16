@@ -14,17 +14,23 @@
 //! - [`detour`] preserves reference `vmexit.cpp:41-55` ordering while gating the 16-GPR snapshot
 //!   on exit reasons that inspect or write back guest registers:
 //!   1. [`first::handle`] (3-state `Acquire`/`Release` spinning barrier, §5 #4)
-//!   2. [`first::handle_non_bsp`] (one-time global `slat::hook::hide_heap` on first non-BSP exit)
-//!   3. Read normalized [`ExitReason`] via [`crate::arch::exit_reason`]
-//!   4. On [`ExitReason::Cpuid`] and [`ExitReason::SlatViolation`], snapshot pre-exit guest
+//!   2. [`crate::vcpu::mark_curr_active`] (sets per-vCPU `active` flag on first VMEXIT)
+//!   3. [`first::handle_non_bsp`] (one-time global `slat::hook::hide_heap` + shootdown on first
+//!      non-BSP exit)
+//!   4. Read normalized [`ExitReason`] via [`crate::arch::exit_reason`]
+//!   5. On [`ExitReason::Cpuid`] and [`ExitReason::SlatViolation`], snapshot pre-exit guest
 //!      registers via [`crate::arch::guest_regs`] **before** calling Hyper-V's original VMEXIT
 //!      handler; skip the snapshot completely on [`ExitReason::Nmi`] and [`ExitReason::Unknown`]
-//!   5. Invoke Hyper-V's original VMEXIT handler (`orig_handler(a1, a2, a3, a4)`)
-//!   6. Dispatch the exit reason (`hypercall::handle` on `Cpuid`, `slat::violation::handle` on
+//!   6. Invoke Hyper-V's original VMEXIT handler (`orig_handler(a1, a2, a3, a4)`)
+//!   7. Dispatch the exit reason (`hypercall::handle` on `Cpuid`, `slat::violation::handle` on
 //!      `SlatViolation`, `intr::nmi::process` on `Nmi`); if handled (`true` on `Cpuid` or
 //!      `SlatViolation`), write back the (possibly modified) pre-exit snapshot via
-//!      [`crate::arch::set_guest_regs`] while preserving Hyper-V's RIP advance
-//!   7. Return `orig_handler`'s `u64` result unchanged.
+//!      [`crate::arch::set_guest_regs`] while preserving Hyper-V's RIP advance. On non-NMI exits
+//!      (`Cpuid` unhandled, `SlatViolation`, and `Unknown` only—never `Nmi`), invoke lock-free
+//!      [`hypercall::observe_cpl0_cr3_if_armed`] (fast-path single `Acquire` load when disarmed)
+//!   8. On a newly activated vCPU's first VMEXIT, call [`crate::slat::hook::cache::catch_up_curr`]
+//!      to flush and acknowledge any shootdown epoch that occurred while the vCPU was inactive
+//!   9. Return `orig_handler`'s `u64` result unchanged.
 //! - **Not host-IDT NMI-safe:** [`detour`] invokes [`first::handle`], [`first::handle_non_bsp`],
 //!   [`hypercall::handle`], and [`crate::slat::violation::handle`], which may acquire Lock Levels
 //!   1–5. Only the [`ExitReason::Nmi`] arm (`intr::nmi::process`) is lock-free and
@@ -60,7 +66,7 @@ const _: () = {
     assert!(align_of::<AtomicUsize>() == 8);
     assert!(size_of::<GuestRegs>() == 128);
     assert!(align_of::<GuestRegs>() == 8);
-    assert!(size_of::<BootInfo>() == 88);
+    assert!(size_of::<BootInfo>() == 96);
     assert!(align_of::<BootInfo>() == 8);
     assert!(size_of::<ExitReason>() == 4);
 };
@@ -74,29 +80,37 @@ pub fn orig_handler_addr() -> usize {
     ORIG_HANDLER.load(Ordering::Acquire)
 }
 
-/// Injectable core of [`init`]: initializes `first::BOOT_IMG` then publishes `orig_vmexit_handler`.
+/// Injectable core of [`init`]: initializes `first::BOOT_IMG`, caches the per-boot hypercall key
+/// and resets CR3 session binding, then publishes `orig_vmexit_handler`.
 #[inline]
-fn init_with<FFirst, FStore>(bi: &BootInfo, init_first: FFirst, store_orig: FStore)
-where
+fn init_with<FFirst, FHypercall, FStore>(
+    bi: &BootInfo,
+    init_first: FFirst,
+    init_hypercall: FHypercall,
+    store_orig: FStore,
+) where
     FFirst: FnOnce(&BootInfo),
+    FHypercall: FnOnce(&BootInfo),
     FStore: FnOnce(usize),
 {
     init_first(bi);
+    init_hypercall(bi);
     store_orig(bi.orig_vmexit_handler.expose_provenance());
 }
 
 /// Initializes the VMEXIT subsystem from `bi` during single-threaded `entry_point`.
 ///
 /// Calls [`first::init`] to record `bi.boot_img` (fixing reference C++'s dead `vmexit::first::init`
-/// omission, `docs/PORTING.md` §5 #65) and publishes `bi.orig_vmexit_handler` into [`ORIG_HANDLER`]
-/// with `Ordering::Release`.
+/// omission, `docs/PORTING.md` §5 #65), calls [`hypercall::init`] to cache `bi.hypercall_key` and
+/// reset CR3 session binding, and publishes `bi.orig_vmexit_handler` into [`ORIG_HANDLER`] with
+/// `Ordering::Release`.
 ///
 /// Mirrors `vmexit::init` in `reference-hyper-reV/hyperv-attachment/src/vmexit/vmexit.cpp`.
 ///
 /// # Safety
 /// - Write-once single-threaded initialization: must execute during `entry_point` strictly before
 ///   any VMEXIT occurs (and before any call to [`detour`] or [`first::handle`]), with no
-///   concurrent readers or writers of `first::BOOT_IMG` or [`ORIG_HANDLER`].
+///   concurrent readers or writers of `first::BOOT_IMG`, `hypercall` auth state, or [`ORIG_HANDLER`].
 /// - For subsequent [`detour`] invocations to be sound, `bi.orig_vmexit_handler` must be a
 ///   non-null, live, executable Win64-ABI function pointer matching [`HandlerFn`], and the boot
 ///   handoff launching VMEXITs must establish happens-before from this call.
@@ -107,6 +121,9 @@ pub unsafe fn init(bi: &BootInfo) {
             // SAFETY: Caller guarantees write-once single-threaded initialization strictly before
             // any VMEXIT or concurrent access to `first::BOOT_IMG`.
             unsafe { first::init(info) };
+        },
+        |info| {
+            hypercall::init(info);
         },
         |orig_addr| {
             ORIG_HANDLER.store(orig_addr, Ordering::Release);
@@ -220,12 +237,26 @@ pub unsafe fn handle_vmexit(regs: &mut GuestRegs) -> bool {
 /// completely.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn detour_with<FFirst, FNonBsp, FReason, FGetRegs, FOrig, FHypercall, FSlat, FNmi, FSetRegs>(
+fn detour_with<
+    FFirst,
+    FMarkActive,
+    FNonBsp,
+    FReason,
+    FGetRegs,
+    FOrig,
+    FHypercall,
+    FSlat,
+    FNmi,
+    FSetRegs,
+    FObserveCr3,
+    FCatchUp,
+>(
     a1: u64,
     a2: u64,
     a3: u64,
     a4: u64,
     first_handle: FFirst,
+    mark_vcpu_active: FMarkActive,
     first_handle_non_bsp: FNonBsp,
     read_exit_reason: FReason,
     get_guest_regs: FGetRegs,
@@ -234,9 +265,12 @@ fn detour_with<FFirst, FNonBsp, FReason, FGetRegs, FOrig, FHypercall, FSlat, FNm
     handle_slat_violation: FSlat,
     process_nmi: FNmi,
     set_guest_regs: FSetRegs,
+    observe_cpl0_cr3: FObserveCr3,
+    catch_up_flush: FCatchUp,
 ) -> u64
 where
     FFirst: FnOnce(),
+    FMarkActive: FnOnce() -> bool,
     FNonBsp: FnOnce(),
     FReason: FnOnce() -> ExitReason,
     FGetRegs: FnOnce(u64, u64) -> GuestRegs,
@@ -245,16 +279,21 @@ where
     FSlat: FnOnce() -> bool,
     FNmi: FnOnce(),
     FSetRegs: FnOnce(u64, u64, &GuestRegs),
+    FObserveCr3: FnOnce(),
+    FCatchUp: FnOnce(),
 {
     first_handle();
+    let newly_active = mark_vcpu_active();
     first_handle_non_bsp();
 
-    match read_exit_reason() {
+    let ret = match read_exit_reason() {
         ExitReason::Cpuid => {
             let mut regs = get_guest_regs(a1, a2);
             let ret = orig_handler(a1, a2, a3, a4);
             if handle_hypercall(&mut regs) {
                 set_guest_regs(a1, a2, &regs);
+            } else {
+                observe_cpl0_cr3();
             }
             ret
         }
@@ -264,6 +303,7 @@ where
             if handle_slat_violation() {
                 set_guest_regs(a1, a2, &regs);
             }
+            observe_cpl0_cr3();
             ret
         }
         ExitReason::Nmi => {
@@ -271,8 +311,18 @@ where
             process_nmi();
             ret
         }
-        ExitReason::Unknown => orig_handler(a1, a2, a3, a4),
+        ExitReason::Unknown => {
+            let ret = orig_handler(a1, a2, a3, a4);
+            observe_cpl0_cr3();
+            ret
+        }
+    };
+
+    if newly_active {
+        catch_up_flush();
     }
+
+    ret
 }
 
 /// Primary Ring -1 VMEXIT detour installed by `uefi-boot` in place of Hyper-V's VMEXIT handler.
@@ -288,7 +338,8 @@ where
 /// 5. Dispatches the exit reason (`hypercall::handle` / `slat::violation::handle` /
 ///    `intr::nmi::process`); when handled (`true` on `Cpuid` or `SlatViolation`), writes the
 ///    pre-exit snapshot back via `arch::set_guest_regs(a1, a2, &regs)` (preserving Hyper-V's RIP
-///    advance).
+///    advance). On non-NMI exits (`Cpuid` unhandled, `SlatViolation`, `Unknown`—never `Nmi`),
+///    runs lock-free [`hypercall::observe_cpl0_cr3_if_armed`].
 /// 6. Returns Hyper-V's original handler return value unchanged.
 ///
 /// # Safety
@@ -313,8 +364,14 @@ pub unsafe extern "win64" fn detour(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             unsafe { first::handle() };
         },
         || {
+            // SAFETY: Caller guarantees `vcpu::init` completed and upholds `vcpu::mark_curr_active`
+            // `GS` hardware preconditions.
+            unsafe { crate::vcpu::mark_curr_active() }
+        },
+        || {
             // SAFETY: `first::handle()` just completed on this logical processor; caller upholds
-            // non-NMI, lock-order, `vcpu::is_bsp`, and `slat::hook::hide_heap` preconditions.
+            // non-NMI, lock-order, `vcpu::is_bsp`, `slat::hook::hide_heap`, and
+            // `slat::hook::cache::flush_all` preconditions.
             unsafe { first::handle_non_bsp() };
         },
         || {
@@ -350,6 +407,18 @@ pub unsafe extern "win64" fn detour(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             // and AMD's `Vmcb`; caller upholds all `arch::set_guest_regs` preconditions.
             unsafe { arch::set_guest_regs(arg1, arg2, regs) };
         },
+        || {
+            // SAFETY: Runs strictly after `orig_handler` on non-NMI VMEXITs (`Cpuid` non-hypercall,
+            // `SlatViolation`, `Unknown`) after `first::handle` initialized `slat::cr3::HYPERV`;
+            // fast path is a single lock-free Acquire load of `CAPTURE_PROBE_VA`.
+            unsafe { hypercall::observe_cpl0_cr3_if_armed() };
+        },
+        || {
+            // SAFETY: Runs strictly after `orig_handler` on a newly activated vCPU's first VMEXIT;
+            // caller guarantees Ring -1 context after `vcpu::init` and `arch::init` with valid `GS`
+            // and SLAT flush preconditions.
+            unsafe { crate::slat::hook::cache::catch_up_curr() };
+        },
     )
 }
 
@@ -372,13 +441,34 @@ pub(crate) mod test_support {
                 0,
                 "ORIG_HANDLER must be 0 on fixture entry"
             );
+            assert_eq!(
+                hypercall::boot_key(),
+                0,
+                "hypercall::BOOT_KEY must be 0 on fixture entry"
+            );
+            assert_eq!(
+                hypercall::bound_cr3(),
+                0,
+                "hypercall::BOUND_CR3 must be 0 on fixture entry"
+            );
+            assert_eq!(
+                hypercall::captured_kernel_cr3(),
+                0,
+                "hypercall::CAPTURED_KERNEL_CR3 must be 0 on fixture entry"
+            );
+            assert_eq!(
+                hypercall::capture_probe_va(),
+                0,
+                "hypercall::CAPTURE_PROBE_VA must be 0 on fixture entry"
+            );
             Self { _lock: lock }
         }
     }
 
     impl Drop for VmexitGlobalsResetGuard {
         fn drop(&mut self) {
-            // Reset `ORIG_HANDLER` strictly before releasing `_lock` (unwind-safe).
+            // Reset `ORIG_HANDLER` and hypercall auth globals strictly before releasing `_lock` (unwind-safe).
+            hypercall::reset_for_test();
             ORIG_HANDLER.store(0, Ordering::Release);
         }
     }
@@ -410,7 +500,7 @@ mod tests {
     use ia32::cr::Cr3;
     use shared::boot_info::PhysRange;
     use shared::hypercall::{
-        ALLOWED_KEY, HcInfo, HcMemStatus, HcType, MemOpRequest, MemOpResponse,
+        HcInfo, HcMemStatus, HcType, MemOpRequest, MemOpResponse, normalize_cr3,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::vec::Vec;
@@ -449,6 +539,7 @@ mod tests {
         //    and forwarded fields.
         let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
         let observed_boot_img = Cell::new(PhysRange::default());
+        let observed_key = Cell::new(0u64);
         let observed_orig = Cell::new(0usize);
 
         let synthetic_bi = BootInfo {
@@ -457,6 +548,7 @@ mod tests {
                 base: 0x0012_3000,
                 size: 0x5600,
             },
+            hypercall_key: 0x0000_CAFE_BABE_1234,
             ..BootInfo::default()
         };
 
@@ -466,13 +558,21 @@ mod tests {
                 events.borrow_mut().push("first::init");
                 observed_boot_img.set(info.boot_img);
             },
+            |info| {
+                events.borrow_mut().push("hypercall::init");
+                observed_key.set(info.hypercall_key);
+            },
             |addr| {
                 events.borrow_mut().push("store_orig");
                 observed_orig.set(addr);
             },
         );
-        assert_eq!(events.borrow().as_slice(), &["first::init", "store_orig"]);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["first::init", "hypercall::init", "store_orig"]
+        );
         assert_eq!(observed_boot_img.get(), synthetic_bi.boot_img);
+        assert_eq!(observed_key.get(), synthetic_bi.hypercall_key);
         assert_eq!(observed_orig.get(), 0xFFFF_F800_1234_5678);
 
         // 2. Real `vmexit::init` + `call_orig_handler` null guard and live Win64 fn invocation
@@ -498,12 +598,15 @@ mod tests {
                         base: 0x0040_0000,
                         size: 0x2000,
                     },
+                    hypercall_key: 0x0000_5A5A_1234_ABCD,
                     ..BootInfo::default()
                 };
 
                 // SAFETY: Serialized single-threaded test; `handler_ptr` is a live `HandlerFn`.
                 init(&live_bi);
                 assert_eq!(orig_handler_addr(), handler_ptr.addr());
+                assert_eq!(hypercall::boot_key(), live_bi.hypercall_key);
+                assert_eq!(hypercall::bound_cr3(), 0);
 
                 // SAFETY: `init(&live_bi)` published `mock_orig_handler` matching `HandlerFn`.
                 let ret = call_orig_handler(10, 20, 30, 40);
@@ -694,6 +797,10 @@ mod tests {
                 events.borrow_mut().push("first::handle");
             },
             || {
+                events.borrow_mut().push("vcpu::mark_curr_active");
+                false
+            },
+            || {
                 events.borrow_mut().push("first::handle_non_bsp");
             },
             || {
@@ -726,6 +833,8 @@ mod tests {
                 observed_set_args.set((a1, a2));
                 *hv_context.borrow_mut() = *regs;
             },
+            || panic!("observe_cpl0_cr3 must not run on handled hypercall Cpuid"),
+            || panic!("catch_up_flush must not run when already active"),
         );
 
         assert_eq!(ret, 0xCAFE_BABE_1234_5678);
@@ -733,6 +842,7 @@ mod tests {
             events.borrow().as_slice(),
             &[
                 "first::handle",
+                "vcpu::mark_curr_active",
                 "first::handle_non_bsp",
                 "arch::exit_reason",
                 "arch::guest_regs",
@@ -777,6 +887,10 @@ mod tests {
                         events.borrow_mut().push("first::handle");
                     },
                     || {
+                        events.borrow_mut().push("vcpu::mark_curr_active");
+                        false
+                    },
+                    || {
                         events.borrow_mut().push("first::handle_non_bsp");
                     },
                     || {
@@ -802,6 +916,10 @@ mod tests {
                     |_, _, _| {
                         events.borrow_mut().push("arch::set_guest_regs");
                     },
+                    || {
+                        events.borrow_mut().push("observe_cpl0_cr3");
+                    },
+                    || panic!("catch_up_flush must not run when already active"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -809,11 +927,13 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
+                        "vcpu::mark_curr_active",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "arch::guest_regs",
                         "orig_handler",
                         "hypercall::handle",
+                        "observe_cpl0_cr3",
                     ]
                 );
                 // Hyper-V's genuine CPUID output must remain intact.
@@ -837,6 +957,10 @@ mod tests {
                     0xB4,
                     || {
                         events.borrow_mut().push("first::handle");
+                    },
+                    || {
+                        events.borrow_mut().push("vcpu::mark_curr_active");
+                        false
                     },
                     || {
                         events.borrow_mut().push("first::handle_non_bsp");
@@ -863,6 +987,10 @@ mod tests {
                     |_, _, _| {
                         events.borrow_mut().push("arch::set_guest_regs");
                     },
+                    || {
+                        events.borrow_mut().push("observe_cpl0_cr3");
+                    },
+                    || panic!("catch_up_flush must not run when already active"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -870,11 +998,13 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
+                        "vcpu::mark_curr_active",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "arch::guest_regs",
                         "orig_handler",
                         "slat::violation::handle",
+                        "observe_cpl0_cr3",
                     ]
                 );
                 assert_eq!(*hv_context.borrow(), hv_after);
@@ -908,6 +1038,10 @@ mod tests {
                         events.borrow_mut().push("first::handle");
                     },
                     || {
+                        events.borrow_mut().push("vcpu::mark_curr_active");
+                        false
+                    },
+                    || {
                         events.borrow_mut().push("first::handle_non_bsp");
                     },
                     || {
@@ -931,6 +1065,10 @@ mod tests {
                         set_regs_calls.set(set_regs_calls.get() + 1);
                         panic!("arch::set_guest_regs must NOT be called on ExitReason::Unknown");
                     },
+                    || {
+                        events.borrow_mut().push("observe_cpl0_cr3");
+                    },
+                    || panic!("catch_up_flush must not run when already active"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -942,9 +1080,11 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
+                        "vcpu::mark_curr_active",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "orig_handler",
+                        "observe_cpl0_cr3",
                     ]
                 );
             }
@@ -966,6 +1106,10 @@ mod tests {
                     0x88,
                     || {
                         events.borrow_mut().push("first::handle");
+                    },
+                    || {
+                        events.borrow_mut().push("vcpu::mark_curr_active");
+                        false
                     },
                     || {
                         events.borrow_mut().push("first::handle_non_bsp");
@@ -993,6 +1137,8 @@ mod tests {
                         set_regs_calls.set(set_regs_calls.get() + 1);
                         panic!("arch::set_guest_regs must NOT be called on ExitReason::Nmi");
                     },
+                    || panic!("observe_cpl0_cr3 must NEVER be called on ExitReason::Nmi"),
+                    || panic!("catch_up_flush must not run when already active"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -1004,6 +1150,7 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
+                        "vcpu::mark_curr_active",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "orig_handler",
@@ -1016,35 +1163,58 @@ mod tests {
 
     #[test]
     fn detour_composes_with_handle_vmexit_and_hypercall_for_all_paths() {
+        const TEST_KEY: u64 = 0x0000_A1B2_C3D4_E5F6;
+        const TEST_CR3: u64 = 0x0000_0001_2345_6000;
+
         struct PanicBackend;
 
         impl HypercallBackend for PanicBackend {
+            fn boot_key(&self) -> u64 {
+                TEST_KEY
+            }
+            fn bound_cr3(&self) -> u64 {
+                normalize_cr3(TEST_CR3)
+            }
+            fn try_bind_cr3(&mut self, _: u64) -> bool {
+                unreachable!("unexpected try_bind_cr3")
+            }
+            fn try_unbind_cr3(&mut self, _: u64) -> bool {
+                unreachable!("unexpected try_unbind_cr3")
+            }
+            fn guest_cpl(&mut self) -> u8 {
+                unreachable!("unexpected guest_cpl")
+            }
             fn guest_cr3(&mut self) -> Cr3 {
-                unreachable!("unexpected guest_cr3")
-            }
-            fn copy_phys(&mut self, _: usize, _: usize, _: u64) -> bool {
-                unreachable!("unexpected copy_phys")
-            }
-            fn copy_virt(&mut self, _: Cr3, _: usize, _: Cr3, _: usize, _: u64) -> bool {
-                unreachable!("unexpected copy_virt")
+                Cr3::from_raw(TEST_CR3)
             }
             fn translate_guest_va(&mut self, _: Cr3, _: usize) -> PhysAddr {
                 unreachable!("unexpected translate_guest_va")
             }
-            fn hyperv_slat_cr3(&mut self) -> Cr3 {
-                unreachable!("unexpected hyperv_slat_cr3")
-            }
-            fn translate_slat(&mut self, _: Cr3, _: usize) -> PhysAddr {
-                unreachable!("unexpected translate_slat")
-            }
-            fn hook_add(&mut self, _: PhysAddr, _: PhysAddr) -> bool {
+            fn hook_add(&mut self, _: PhysAddr, _: Cr3, _: u64, _: u64) -> bool {
                 unreachable!("unexpected hook_add")
             }
             fn hook_remove(&mut self, _: PhysAddr) -> bool {
                 unreachable!("unexpected hook_remove")
             }
-            fn hide_page(&mut self, _: PhysAddr, _: usize) -> bool {
+            fn hook_swap(&mut self, _: PhysAddr, _: Cr3, _: u64, _: u64) -> bool {
+                unreachable!("unexpected hook_swap")
+            }
+            fn hook_swap_pair(
+                &mut self,
+                _: PhysAddr,
+                _: u64,
+                _: PhysAddr,
+                _: u64,
+                _: Cr3,
+                _: u64,
+            ) -> bool {
+                unreachable!("unexpected hook_swap_pair")
+            }
+            fn hide_page(&mut self, _: PhysAddr, _: usize) -> crate::slat::hook::HideOutcome {
                 unreachable!("unexpected hide_page")
+            }
+            fn flush_slat_all(&mut self) {
+                unreachable!("unexpected flush_slat_all")
             }
             fn free_page_count(&mut self) -> usize {
                 unreachable!("unexpected free_page_count")
@@ -1061,11 +1231,20 @@ mod tests {
             fn mem_write(&mut self, _: MemOpRequest) -> MemOpResponse {
                 unreachable!("unexpected mem_write")
             }
+            fn probe_kernel_va(&mut self, _: Cr3, _: u64) -> bool {
+                unreachable!("unexpected probe_kernel_va")
+            }
+            fn captured_kernel_cr3(&self) -> u64 {
+                unreachable!("unexpected captured_kernel_cr3")
+            }
+            fn arm_kernel_cr3_capture(&mut self, _: u64) {
+                unreachable!("unexpected arm_kernel_cr3_capture")
+            }
         }
 
         // Case A: Authenticated `HcType::Test` hypercall over `ExitReason::Cpuid`.
         {
-            let pre_exit = sample_regs(0xDEAD, HcInfo::new(HcType::Test, ALLOWED_KEY).raw());
+            let pre_exit = sample_regs(0xDEAD, HcInfo::new(HcType::Test, TEST_KEY).raw());
             let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
             let snapshots = Cell::new(0usize);
             let writebacks = Cell::new(0usize);
@@ -1076,6 +1255,7 @@ mod tests {
                 3,
                 4,
                 || {},
+                || false,
                 || {},
                 || ExitReason::Cpuid,
                 |_, _| {
@@ -1097,6 +1277,8 @@ mod tests {
                     writebacks.set(writebacks.get() + 1);
                     *hv_context.borrow_mut() = *regs;
                 },
+                || panic!("observe_cpl0_cr3 must not run on handled hypercall Cpuid"),
+                || {},
             );
 
             assert_eq!(ret, 0x55);
@@ -1107,9 +1289,9 @@ mod tests {
             assert_eq!(*hv_context.borrow(), expected);
         }
 
-        // Case B: Unauthenticated `CPUID` leaves Hyper-V's output untouched.
+        // Case B: Unauthenticated `CPUID` leaves Hyper-V's output untouched and invokes observe.
         {
-            let pre_exit = sample_regs(0x0, HcInfo::new(HcType::Test, ALLOWED_KEY ^ 1).raw());
+            let pre_exit = sample_regs(0x0, HcInfo::new(HcType::Test, TEST_KEY ^ 1).raw());
             let hv_after = GuestRegs {
                 rax: 0x1111,
                 rbx: 0x2222,
@@ -1120,6 +1302,7 @@ mod tests {
             let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
             let snapshots = Cell::new(0usize);
             let writebacks = Cell::new(0usize);
+            let observes = Cell::new(0usize);
 
             let ret = detour_with(
                 1,
@@ -1127,6 +1310,7 @@ mod tests {
                 3,
                 4,
                 || {},
+                || false,
                 || {},
                 || ExitReason::Cpuid,
                 |_, _| {
@@ -1146,15 +1330,21 @@ mod tests {
                 |_, _, _| {
                     writebacks.set(writebacks.get() + 1);
                 },
+                || {
+                    observes.set(observes.get() + 1);
+                },
+                || {},
             );
 
             assert_eq!(ret, 0x66);
             assert_eq!(snapshots.get(), 1);
             assert_eq!(writebacks.get(), 0);
+            assert_eq!(observes.get(), 1);
             assert_eq!(*hv_context.borrow(), hv_after);
         }
 
-        // Case C: `ExitReason::Nmi` invokes NMI handler without snapshotting or writing back regs.
+        // Case C: `ExitReason::Nmi` invokes NMI handler without snapshotting, writing back regs,
+        // or calling `observe_cpl0_cr3`.
         {
             let nmi_calls = Cell::new(0usize);
             let writebacks = Cell::new(0usize);
@@ -1165,6 +1355,7 @@ mod tests {
                 3,
                 4,
                 || {},
+                || false,
                 || {},
                 || ExitReason::Nmi,
                 |_, _| panic!("guest_regs must not run on Nmi"),
@@ -1175,6 +1366,8 @@ mod tests {
                 |_, _, _| {
                     writebacks.set(writebacks.get() + 1);
                 },
+                || panic!("observe_cpl0_cr3 must NEVER run on Nmi"),
+                || {},
             );
 
             assert_eq!(ret, 0x77);
@@ -1182,12 +1375,14 @@ mod tests {
             assert_eq!(writebacks.get(), 0);
         }
 
-        // Case D: Handled `ExitReason::SlatViolation` writes back pre-exit `regs` (`vmexit.cpp:51-52`).
+        // Case D: Handled `ExitReason::SlatViolation` writes back pre-exit `regs` (`vmexit.cpp:51-52`)
+        // and runs `observe_cpl0_cr3`.
         {
             let pre_exit = sample_regs(0x99, 0xAA);
             let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
             let snapshots = Cell::new(0usize);
             let writebacks = Cell::new(0usize);
+            let observes = Cell::new(0usize);
 
             let ret = detour_with(
                 1,
@@ -1195,6 +1390,7 @@ mod tests {
                 3,
                 4,
                 || {},
+                || false,
                 || {},
                 || ExitReason::SlatViolation,
                 |_, _| {
@@ -1212,18 +1408,23 @@ mod tests {
                     writebacks.set(writebacks.get() + 1);
                     *hv_context.borrow_mut() = *regs;
                 },
+                || {
+                    observes.set(observes.get() + 1);
+                },
+                || {},
             );
 
             assert_eq!(ret, 0x88);
             assert_eq!(snapshots.get(), 1);
             assert_eq!(writebacks.get(), 1);
+            assert_eq!(observes.get(), 1);
             assert_eq!(*hv_context.borrow(), pre_exit);
         }
 
-        // Case E: Invalid `HcType::MemRead` makes zero backend calls (`PanicBackend`) and returns
-        // `true` so `detour_with` writes the acknowledged `MemOpResponse` back into `rax`.
+        // Case E: Invalid `HcType::MemRead` makes zero memory-op backend calls (`PanicBackend`)
+        // and returns `true` so `detour_with` writes the acknowledged `MemOpResponse` back into `rax`.
         {
-            let mut pre_exit = sample_regs(0xDEAD, HcInfo::new(HcType::MemRead, ALLOWED_KEY).raw());
+            let mut pre_exit = sample_regs(0xDEAD, HcInfo::new(HcType::MemRead, TEST_KEY).raw());
             pre_exit.r10 = 0; // zero length -> InvalidLength
             pre_exit.r11 = 0; // valid flags
             let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
@@ -1236,6 +1437,7 @@ mod tests {
                 3,
                 4,
                 || {},
+                || false,
                 || {},
                 || ExitReason::Cpuid,
                 |_, _| {
@@ -1256,6 +1458,8 @@ mod tests {
                     writebacks.set(writebacks.get() + 1);
                     *hv_context.borrow_mut() = *regs;
                 },
+                || panic!("observe_cpl0_cr3 must not run on handled hypercall Cpuid"),
+                || {},
             );
 
             assert_eq!(ret, 0x99);
@@ -1267,11 +1471,12 @@ mod tests {
         }
 
         // Case F: `ExitReason::Unknown` skips `guest_regs`, all attachment sub-handlers, and
-        // `set_guest_regs`, returning Hyper-V's result untouched.
+        // `set_guest_regs`, invokes `observe_cpl0_cr3`, and returns Hyper-V's result untouched.
         {
             let hv_after = sample_regs(0xCAFE, 0xBABE);
             let hv_context: RefCell<GuestRegs> = RefCell::new(sample_regs(0x1, 0x2));
             let writebacks = Cell::new(0usize);
+            let observes = Cell::new(0usize);
 
             let ret = detour_with(
                 1,
@@ -1279,6 +1484,7 @@ mod tests {
                 3,
                 4,
                 || {},
+                || false,
                 || {},
                 || ExitReason::Unknown,
                 |_, _| panic!("guest_regs must not run on Unknown"),
@@ -1292,11 +1498,115 @@ mod tests {
                 |_, _, _| {
                     writebacks.set(writebacks.get() + 1);
                 },
+                || {
+                    observes.set(observes.get() + 1);
+                },
+                || {},
             );
 
             assert_eq!(ret, 0xAA);
             assert_eq!(writebacks.get(), 0);
+            assert_eq!(observes.get(), 1);
             assert_eq!(*hv_context.borrow(), hv_after);
         }
+    }
+
+    #[test]
+    fn detour_marks_vcpu_active_and_runs_catch_up_flush_once_on_first_vmexit() {
+        let cpu = crate::vcpu::Vcpu::new();
+        assert!(!cpu.is_active());
+
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let ret1 = detour_with(
+            1,
+            2,
+            3,
+            4,
+            || events.borrow_mut().push("first::handle"),
+            || {
+                events.borrow_mut().push("mark_active");
+                cpu.mark_active()
+            },
+            || {
+                assert!(
+                    cpu.is_active(),
+                    "vCPU must already be marked active before handle_non_bsp"
+                );
+                events.borrow_mut().push("first::handle_non_bsp");
+            },
+            || {
+                events.borrow_mut().push("exit_reason");
+                ExitReason::Unknown
+            },
+            |_, _| panic!("guest_regs must not run on Unknown"),
+            |_, _, _, _| {
+                events.borrow_mut().push("orig_handler");
+                0x42
+            },
+            |_| panic!("hypercall must not run on Unknown"),
+            || panic!("slat must not run on Unknown"),
+            || panic!("nmi must not run on Unknown"),
+            |_, _, _| panic!("set_guest_regs must not run on Unknown"),
+            || events.borrow_mut().push("observe_cpl0_cr3"),
+            || events.borrow_mut().push("catch_up_flush"),
+        );
+
+        assert_eq!(ret1, 0x42);
+        assert!(cpu.is_active());
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "first::handle",
+                "mark_active",
+                "first::handle_non_bsp",
+                "exit_reason",
+                "orig_handler",
+                "observe_cpl0_cr3",
+                "catch_up_flush",
+            ]
+        );
+
+        // Second VMEXIT on the same vCPU sees `mark_active() == false` and skips `catch_up_flush`.
+        events.borrow_mut().clear();
+        let ret2 = detour_with(
+            1,
+            2,
+            3,
+            4,
+            || events.borrow_mut().push("first::handle"),
+            || {
+                events.borrow_mut().push("mark_active");
+                cpu.mark_active()
+            },
+            || events.borrow_mut().push("first::handle_non_bsp"),
+            || {
+                events.borrow_mut().push("exit_reason");
+                ExitReason::Unknown
+            },
+            |_, _| panic!("guest_regs must not run on Unknown"),
+            |_, _, _, _| {
+                events.borrow_mut().push("orig_handler");
+                0x43
+            },
+            |_| panic!("hypercall must not run on Unknown"),
+            || panic!("slat must not run on Unknown"),
+            || panic!("nmi must not run on Unknown"),
+            |_, _, _| panic!("set_guest_regs must not run on Unknown"),
+            || events.borrow_mut().push("observe_cpl0_cr3"),
+            || panic!("catch_up_flush must not run on subsequent VMEXITs"),
+        );
+
+        assert_eq!(ret2, 0x43);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "first::handle",
+                "mark_active",
+                "first::handle_non_bsp",
+                "exit_reason",
+                "orig_handler",
+                "observe_cpl0_cr3",
+            ]
+        );
     }
 }

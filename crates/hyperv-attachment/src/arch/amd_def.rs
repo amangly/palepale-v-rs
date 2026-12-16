@@ -68,7 +68,9 @@ pub struct VmcbControl {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VmcbSaveState {
-    pub pad_one: [u8; 0x150],
+    pub pad_one: [u8; 0xCB],
+    pub cpl: u8,
+    pub pad_after_cpl: [u8; 0x84],
     pub cr3: u64,
     pub pad_two: [u8; 0x20],
     pub rip: u64,
@@ -132,6 +134,7 @@ const _: () = {
     assert!(offset_of!(VmcbControl, next_rip) == 0xC8);
     assert!(offset_of!(Vmcb, control) == 0);
     assert!(offset_of!(Vmcb, save_state) == 0x400);
+    assert!(offset_of!(VmcbSaveState, cpl) == 0xCB);
     assert!(offset_of!(VmcbSaveState, cr3) == 0x150);
     assert!(offset_of!(VmcbSaveState, rip) == 0x178);
     assert!(offset_of!(VmcbSaveState, rsp) == 0x1D8);
@@ -166,12 +169,13 @@ mod tests {
         );
         assert_eq!(
             [
+                offset_of!(Vmcb, save_state.cpl),
                 offset_of!(Vmcb, save_state.cr3),
                 offset_of!(Vmcb, save_state.rip),
                 offset_of!(Vmcb, save_state.rsp),
                 offset_of!(Vmcb, save_state.rax)
             ],
-            [0x550, 0x578, 0x5D8, 0x5F8]
+            [0x4CB, 0x550, 0x578, 0x5D8, 0x5F8]
         );
     }
     #[test]

@@ -11,10 +11,34 @@
 //!   reference count so multiple non-overlapping hooks on the same 4 KiB page compose into one
 //!   shadow page (invoking Ring -1 `hook_add` once on first install and `hook_remove` once when
 //!   the last hook on that page is removed).
-//! - [`HookManager::remove`] detaches the hook's target and optional overflow patches (restoring
-//!   only that hook's displaced bytes when sibling hooks remain on the page, or dropping the
-//!   shared [`Shadow`] when its refcount reaches zero) strictly BEFORE returning the stub slot to
-//!   [`HookArena`].
+//! - Live `SHADOW` backing pages reside exclusively in Ring -1's hidden heap (`BootInfo::heap_range`),
+//!   never in usermode `VirtualAlloc` memory. Usermode keeps a local 4 KiB working image per
+//!   active [`Shadow`] strictly for offline multi-hook composition; `HookAdd`, `HookSwap`, and
+//!   `HookSwapPair` pass a transient pre-faulted, `VirtualLock`ed staging buffer VA + length
+//!   (`4096`), Ring -1 copies the image into a Ring -1 hidden-heap page, and usermode frees the
+//!   transient staging buffer immediately after the hypercall returns. Superseded and removed
+//!   Ring -1 shadow pages are reclaimed strictly through Ring -1's epoch-acknowledged deferred
+//!   queue after SLAT shootdown — usermode never calls `VirtualFree` on a live shadow backing.
+//! - [`HookArena`] publishes each newly assembled trampoline stub into Ring -1's hidden-heap
+//!   `Pad` shadow page via [`HookArena::alloc_and_publish`] (`HcType::HookSwap`) strictly before
+//!   [`HookManager`] redirects any target page to `stub_va`.
+//! - **Cross-page hooks (`target` + `overflow`):**
+//!   - When both pages are already shadowed, both replacement pages are prepared offline and
+//!     published together in a single `HcType::HookSwapPair` call (one `HOOKS.write()` lock,
+//!     all-or-nothing validation, one `cache::flush_all()` shootdown).
+//!   - When neither page is shadowed (install) or both drop to refcount zero (remove), the
+//!     existing `HookAdd`/`HookRemove` fast path runs with zero copy-on-write swaps.
+//!   - When one page is shared and the other is fresh (install) or departing (remove), the shared
+//!     page is prepared offline up front (install) or swapped first (remove) so every failure path
+//!     rolls back cleanly without mutating any live shadow page, serialized across the existing
+//!     `HookAdd`/`HookRemove` + `HookSwap` boundary.
+//!   - Residual hardware boundary: x86-64 hardware does not provide a single-instruction cross-page
+//!     atomic PTE+TLB switch across peer vCPUs without stop-the-world vCPU quiescing, and mixed
+//!     shared/unshared cross-page transitions span two hypercalls.
+//! - [`HookManager::remove`] detaches the hook's target and optional overflow patches strictly
+//!   BEFORE returning the stub slot to [`HookArena`]; if a shared-page `HookSwap`/`HookSwapPair`
+//!   fails, `remove` fails closed without modifying `records`, live shadow pages, or freeing the
+//!   trampoline slot.
 
 pub mod arena;
 pub mod encode;
@@ -96,6 +120,46 @@ impl SharedShadow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StubBuildError {
+    MissingBootKey,
+    SizeOverflow,
+}
+
+impl StubBuildError {
+    #[inline]
+    const fn log_message(self) -> &'static str {
+        match self {
+            Self::MissingBootKey => "hook::install: monitor hook requires an active boot key",
+            Self::SizeOverflow => "hook::install: stub size overflow",
+        }
+    }
+}
+
+#[inline]
+const fn checked_stub_size(
+    pre_len: usize,
+    orig_len: usize,
+    post_len: usize,
+    monitor: bool,
+) -> Option<usize> {
+    let monitor_len = if monitor {
+        encode::MONITOR_STUB_SIZE
+    } else {
+        0
+    };
+    let Some(n) = pre_len.checked_add(monitor_len) else {
+        return None;
+    };
+    let Some(n) = n.checked_add(orig_len) else {
+        return None;
+    };
+    let Some(n) = n.checked_add(post_len) else {
+        return None;
+    };
+    n.checked_add(encode::ABS_JMP_SIZE)
+}
+
 /// Assembles the trampoline stub bytes matching `hook.cpp:31-55`:
 /// `pre` + optional `monitor` + relocated `orig_bytes` + `post` + `abs_jmp(return_va)`.
 fn collect_stub_bytes(
@@ -104,28 +168,25 @@ fn collect_stub_bytes(
     post: &[u8],
     return_va: usize,
     monitor: bool,
-) -> Option<Vec<u8>> {
-    let monitor_len = if monitor {
-        encode::MONITOR_STUB_SIZE
+) -> Result<Vec<u8>, StubBuildError> {
+    let total = checked_stub_size(pre.len(), orig_bytes.len(), post.len(), monitor)
+        .ok_or(StubBuildError::SizeOverflow)?;
+
+    let monitor_key = if monitor {
+        Some(crate::hypercall::active_key().ok_or(StubBuildError::MissingBootKey)?)
     } else {
-        0
+        None
     };
-    let total = pre
-        .len()
-        .checked_add(monitor_len)?
-        .checked_add(orig_bytes.len())?
-        .checked_add(post.len())?
-        .checked_add(encode::ABS_JMP_SIZE)?;
 
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(pre);
-    if monitor {
-        out.extend_from_slice(&encode::encode_monitor_stub());
+    if let Some(key) = monitor_key {
+        out.extend_from_slice(&encode::encode_monitor_stub(key));
     }
     out.extend_from_slice(orig_bytes);
     out.extend_from_slice(post);
     out.extend_from_slice(&encode::encode_abs_jmp(return_va));
-    Some(out)
+    Ok(out)
 }
 
 /// Owned manager of all installed inline kernel SLAT hooks and their GPA-keyed shared shadow
@@ -195,14 +256,14 @@ impl HookManager {
     }
 
     /// Installs an inline SLAT shadow hook at `target_va`, placing the trampoline stub into
-    /// `arena` and patching the target entry page(s) under `kernel.curr_cr3`.
+    /// `arena` and patching the target entry page(s) under `kernel.kernel_cr3`.
     ///
     /// Multiple non-overlapping hooks on the same 4 KiB physical page share one [`Shadow`] page:
     /// Ring -1 `hook_add` runs only when the first hook on that page GPA is installed.
     ///
     /// # Safety
     /// - Compatible `hyperv-attachment` must be active in Ring -1.
-    /// - `kernel.curr_cr3` must reflect valid, live guest kernel mappings for `target_va`.
+    /// - `kernel.kernel_cr3` must reflect valid, live guest kernel mappings for `target_va`.
     /// - `pre` and `post` must contain valid x86-64 machine code safe to execute in kernel
     ///   context at `target_va`.
     pub unsafe fn install(
@@ -214,7 +275,7 @@ impl HookManager {
         post: &[u8],
         monitor: bool,
     ) -> bool {
-        let curr_cr3 = kernel.curr_cr3;
+        let kernel_cr3 = kernel.kernel_cr3;
         self.install_with(
             arena,
             target_va,
@@ -227,11 +288,11 @@ impl HookManager {
             },
             |page_va| {
                 // SAFETY: Forwarded to `HookManager::install` caller contract.
-                unsafe { crate::hypercall::translate_va(curr_cr3, page_va) }
+                unsafe { crate::hypercall::translate_va(kernel_cr3, page_va) }
             },
             |page_va, page_gpa, off, patch| {
                 // SAFETY: Forwarded to `HookManager::install` caller contract.
-                unsafe { Shadow::create_for_gpa(curr_cr3, page_va, page_gpa, off, patch) }
+                unsafe { Shadow::create_for_gpa(kernel_cr3, page_va, page_gpa, off, patch) }
             },
         )
     }
@@ -279,36 +340,42 @@ impl HookManager {
             return false;
         };
 
-        let Some(stub) = collect_stub_bytes(pre, &orig.bytes, post, return_va, monitor) else {
-            crate::log_err!("hook::install: stub size overflow");
-            return false;
+        let stub = match collect_stub_bytes(pre, &orig.bytes, post, return_va, monitor) {
+            Ok(stub) => stub,
+            Err(err) => {
+                crate::log_err!("{}", err.log_message());
+                return false;
+            }
         };
         let stub_size = stub.len();
 
-        let Some(slot) = arena.alloc(stub_size) else {
+        // Relocated original bytes sit immediately after `pre` and the optional monitor stub
+        // (`hook.cpp:122-123`). Publish the assembled stub into Ring -1's hidden-heap `Pad` page
+        // via `HookSwap` strictly before redirecting target code to `stub_va`.
+        let orig_off = pre.len() + if monitor { encode::MONITOR_STUB_SIZE } else { 0 };
+        let Some(stub_va) = arena.alloc_and_publish(stub_size, |stub_va, dst| {
+            dst.copy_from_slice(&stub);
+            orig_bytes::resolve_fixups(dst, orig_off, &orig.fixups, stub_va)
+        }) else {
             return false;
         };
-        let stub_va = slot.va;
-        slot.bytes.copy_from_slice(&stub);
 
-        // Relocated original bytes sit immediately after `pre` and the optional monitor stub
-        // (`hook.cpp:122-123`).
-        let orig_off = pre.len() + if monitor { encode::MONITOR_STUB_SIZE } else { 0 };
-
-        if !orig_bytes::resolve_fixups(slot.bytes, orig_off, &orig.fixups, stub_va) {
-            arena.free(stub_va, stub_size);
-            return false;
-        }
-
-        let Some((target, overflow)) = self.redirect_entry(
+        let (target, overflow) = match self.redirect_entry(
             target_va,
             stub_va,
             &fallback_orig,
             &mut translate_page,
             &mut create_shadow,
-        ) else {
-            arena.free(stub_va, stub_size);
-            return false;
+        ) {
+            Ok(pair) => pair,
+            Err(was_published) => {
+                if was_published {
+                    arena.free(stub_va, stub_size);
+                } else {
+                    arena.free_unpublished(stub_va, stub_size);
+                }
+                return false;
+            }
         };
 
         self.records.insert(
@@ -334,8 +401,13 @@ impl HookManager {
     }
 
     /// Injectable hook-removal core verifying that target and overflow page patches are detached
-    /// (and any zero-refcount [`Shadow`] pages dropped) strictly BEFORE `free_slot` returns the
-    /// trampoline slot to `arena`.
+    /// (via offline `HookSwap`/`HookSwapPair` when siblings remain, or by dropping any
+    /// zero-refcount [`Shadow`] via `HookRemove` without `VirtualFree`ing live Ring -1 backing)
+    /// strictly BEFORE `free_slot` returns the trampoline slot to `arena`.
+    ///
+    /// Transactional on shared-page swap failure: if preparing or publishing a replacement shadow
+    /// page fails, leaves `self.records`, all live shadow pages, and `arena` untouched and returns
+    /// `false` so no live jump can target a freed trampoline stub.
     pub fn remove_with<F>(
         &mut self,
         arena: &mut HookArena,
@@ -345,23 +417,85 @@ impl HookManager {
     where
         F: FnOnce(&mut HookArena, usize, usize),
     {
-        let Some(rec) = self.records.remove(&target_va) else {
+        let Some(rec) = self.records.get(&target_va).cloned() else {
             crate::log_err!("hook::remove: not hooked");
             return false;
         };
 
-        let stub_va = rec.stub_va;
-        let stub_size = rec.stub_size;
-        self.detach_page_patch(rec.target);
-        if let Some(overflow) = rec.overflow {
-            self.detach_page_patch(overflow);
+        let target_survives = self
+            .shadows
+            .get(&rec.target.page_gpa)
+            .is_some_and(|s| s.refcount > 1);
+        let overflow_survives = rec.overflow.is_some_and(|ov| {
+            self.shadows
+                .get(&ov.page_gpa)
+                .is_some_and(|s| s.refcount > 1)
+        });
+
+        match (rec.overflow, target_survives, overflow_survives) {
+            // Single-page fast path: last hook on page -> HookRemove before VirtualFree.
+            (None, false, _) => {
+                let _ = self.shadows.remove(&rec.target.page_gpa);
+            }
+
+            // Single-page shared path: sibling(s) remain -> offline restore + HookSwap.
+            (None, true, _) => {
+                if !self.detach_shared_page_single(rec.target) {
+                    return false;
+                }
+            }
+
+            // Cross-page fast path: both pages reach refcount 0 -> drop target then overflow.
+            (Some(overflow), false, false) => {
+                let _ = self.shadows.remove(&rec.target.page_gpa);
+                let _ = self.shadows.remove(&overflow.page_gpa);
+            }
+
+            // Cross-page shared path: BOTH pages retain sibling hooks -> offline restore both
+            // and publish together in one `HcType::HookSwapPair` call before freeing old pages.
+            (Some(overflow), true, true) => {
+                if !self.detach_shared_page_pair(rec.target, overflow) {
+                    return false;
+                }
+            }
+
+            // Cross-page mixed paths: perform the fallible `HookSwap` on the surviving shared
+            // page FIRST (so any swap failure leaves both pages and `records` completely intact),
+            // then drop the departing page (`HookRemove` -> `VirtualFree`).
+            (Some(overflow), true, false) => {
+                if !self.detach_shared_page_single(rec.target) {
+                    return false;
+                }
+                let _ = self.shadows.remove(&overflow.page_gpa);
+            }
+            (Some(overflow), false, true) => {
+                if !self.detach_shared_page_single(overflow) {
+                    return false;
+                }
+                let _ = self.shadows.remove(&rec.target.page_gpa);
+            }
         }
-        free_slot(arena, stub_va, stub_size);
+
+        let _ = self.records.remove(&target_va);
+        free_slot(arena, rec.stub_va, rec.stub_size);
         true
     }
 
     /// Translates and pre-validates target (and optional overflow) pages, then attaches the
-    /// 14-byte entry jump, rolling back page 0 cleanly if attaching the overflow page fails.
+    /// 14-byte entry jump via Ring -1 hidden-heap shadow pages.
+    ///
+    /// - Single-hook fast path (unshadowed page(s)) uses `create_shadow` (`HookAdd`).
+    /// - Single-page shared update composes offline into a transient staging buffer, publishes via
+    ///   `HcType::HookSwap`, updates the local working image, and frees the transient staging page.
+    /// - Cross-page dual-shared update prepares both candidate images into transient staging
+    ///   buffers offline and commits both via a single `HcType::HookSwapPair`.
+    /// - Cross-page mixed update prepares the shared page offline FIRST, then creates the fresh
+    ///   shadow (`HookAdd`), then commits `HookSwap` (rolling back the fresh shadow via
+    ///   `HookRemove` if `HookSwap` fails).
+    ///
+    /// On failure, returns `Err(true)` if any shadow page had transiently published `stub_va`
+    /// (requiring [`HookArena`] quarantine) or `Err(false)` if failure occurred strictly before
+    /// `stub_va` became visible in any live shadow page.
     fn redirect_entry<TranslatePage, CreateShadow>(
         &mut self,
         target_va: usize,
@@ -369,7 +503,7 @@ impl HookManager {
         fallback_orig: &[u8; encode::ABS_JMP_SIZE],
         translate_page: &mut TranslatePage,
         create_shadow: &mut CreateShadow,
-    ) -> Option<(PagePatch, Option<PagePatch>)>
+    ) -> Result<(PagePatch, Option<PagePatch>), bool>
     where
         TranslatePage: FnMut(u64) -> u64,
         CreateShadow: FnMut(u64, u64, usize, &[u8]) -> Option<Shadow>,
@@ -380,7 +514,9 @@ impl HookManager {
         let len0 = entry.len().min(PAGE_SIZE_USIZE - off0);
 
         let overflow_span = if len0 < entry.len() {
-            let page1_va = page0_va.checked_add(PAGE_SIZE_USIZE)?;
+            let Some(page1_va) = page0_va.checked_add(PAGE_SIZE_USIZE) else {
+                return Err(false);
+            };
             Some((page1_va, 0usize, entry.len() - len0))
         } else {
             None
@@ -389,54 +525,241 @@ impl HookManager {
         let page0_gpa = page_align_gpa(translate_page(page0_va as u64));
         if page0_gpa == 0 {
             crate::log_err!("hook: failed to translate target page {:#x}", page0_va);
-            return None;
+            return Err(false);
         }
         if !self.can_attach_to_existing(page0_va as u64, page0_gpa, off0, len0) {
-            return None;
+            return Err(false);
         }
 
-        let overflow_gpa = if let Some((page1_va, off1, len1)) = overflow_span {
+        let overflow_info = if let Some((page1_va, off1, len1)) = overflow_span {
             let gpa1 = page_align_gpa(translate_page(page1_va as u64));
             if gpa1 == 0 {
                 crate::log_err!("hook: failed to translate overflow page {:#x}", page1_va);
-                return None;
+                return Err(false);
+            }
+            if gpa1 == page0_gpa {
+                crate::log_err!(
+                    "hook: cross-page target {:#x} and overflow {:#x} alias same GPA {:#x}",
+                    page0_va,
+                    page1_va,
+                    page0_gpa
+                );
+                return Err(false);
             }
             if !self.can_attach_to_existing(page1_va as u64, gpa1, off1, len1) {
-                return None;
+                return Err(false);
             }
-            Some(gpa1)
+            Some((page1_va as u64, gpa1, off1, len1))
         } else {
             None
         };
 
-        let target = self.attach_page_patch(
-            page0_va as u64,
-            page0_gpa,
-            off0,
-            &entry[..len0],
-            &fallback_orig[..len0],
-            create_shadow,
-        )?;
+        let p0_shared = self.shadows.contains_key(&page0_gpa);
+        let p1_shared = overflow_info.is_some_and(|(_, g1, _, _)| self.shadows.contains_key(&g1));
 
-        let overflow = if let Some((page1_va, off1, len1)) = overflow_span {
-            let page1_gpa = overflow_gpa?;
-            let Some(ov) = self.attach_page_patch(
-                page1_va as u64,
-                page1_gpa,
-                off1,
-                &entry[len0..len0 + len1],
-                &fallback_orig[len0..len0 + len1],
-                create_shadow,
-            ) else {
-                self.detach_page_patch(target);
-                return None;
-            };
-            Some(ov)
-        } else {
-            None
-        };
+        match (overflow_info, p0_shared, p1_shared) {
+            // Case 1: Single-page, unshadowed (single-hook fast path).
+            (None, false, _) => {
+                let (shadow, patch) = Self::create_fresh_page_shadow(
+                    page0_va as u64,
+                    page0_gpa,
+                    off0,
+                    &entry[..len0],
+                    &fallback_orig[..len0],
+                    create_shadow,
+                )?;
+                self.shadows.insert(
+                    page0_gpa,
+                    SharedShadow {
+                        shadow,
+                        refcount: 1,
+                        patches: vec![(off0, len0)],
+                    },
+                );
+                Ok((patch, None))
+            }
 
-        Some((target, overflow))
+            // Case 2: Single-page, already shadowed (offline copy + HookSwap -> VirtualFree old).
+            (None, true, _) => {
+                let patch = self
+                    .attach_shared_page_single(page0_gpa, off0, &entry[..len0])
+                    .ok_or(false)?;
+                Ok((patch, None))
+            }
+
+            // Case 3: Cross-page, neither shadowed (existing fast path with page-0 rollback).
+            (Some((page1_va, page1_gpa, off1, len1)), false, false) => {
+                let (shadow0, patch0) = Self::create_fresh_page_shadow(
+                    page0_va as u64,
+                    page0_gpa,
+                    off0,
+                    &entry[..len0],
+                    &fallback_orig[..len0],
+                    create_shadow,
+                )?;
+                let (shadow1, patch1) = match Self::create_fresh_page_shadow(
+                    page1_va,
+                    page1_gpa,
+                    off1,
+                    &entry[len0..len0 + len1],
+                    &fallback_orig[len0..len0 + len1],
+                    create_shadow,
+                ) {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        // Drop `shadow0`: calls `hook_remove(page0_gpa)` before `VirtualFree`.
+                        drop(shadow0);
+                        return Err(true);
+                    }
+                };
+                self.shadows.insert(
+                    page0_gpa,
+                    SharedShadow {
+                        shadow: shadow0,
+                        refcount: 1,
+                        patches: vec![(off0, len0)],
+                    },
+                );
+                self.shadows.insert(
+                    page1_gpa,
+                    SharedShadow {
+                        shadow: shadow1,
+                        refcount: 1,
+                        patches: vec![(off1, len1)],
+                    },
+                );
+                Ok((patch0, Some(patch1)))
+            }
+
+            // Case 4: Cross-page, BOTH already shadowed -> offline prepare both + single
+            // `HcType::HookSwapPair` -> free both superseded pages strictly after shootdown.
+            (Some((_, page1_gpa, off1, len1)), true, true) => {
+                let (patch0, patch1) = self
+                    .attach_shared_page_pair(
+                        page0_gpa,
+                        off0,
+                        &entry[..len0],
+                        page1_gpa,
+                        off1,
+                        &entry[len0..len0 + len1],
+                    )
+                    .ok_or(false)?;
+                Ok((patch0, Some(patch1)))
+            }
+
+            // Case 5a: Cross-page, page 0 shared + page 1 unshadowed.
+            // Prepare page 0 offline FIRST, then `create_shadow(page 1)`, then `HookSwap(page 0)`.
+            // If `create_shadow(page 1)` fails, page 0 is never touched (`Err(false)`).
+            // If `HookSwap(page 0)` fails, drop page 1 (`HookRemove` + `VirtualFree`, `Err(true)`).
+            (Some((page1_va, page1_gpa, off1, len1)), true, false) => {
+                let (prep0, orig0) = {
+                    let shared0 = self.shadows.get(&page0_gpa).ok_or(false)?;
+                    if shared0.refcount.checked_add(1).is_none() {
+                        return Err(false);
+                    }
+                    shared0
+                        .shadow
+                        .prepare_replacement(off0, &entry[..len0])
+                        .ok_or(false)?
+                };
+                let (shadow1, patch1) = Self::create_fresh_page_shadow(
+                    page1_va,
+                    page1_gpa,
+                    off1,
+                    &entry[len0..len0 + len1],
+                    &fallback_orig[len0..len0 + len1],
+                    create_shadow,
+                )?;
+                let swap_ok = self
+                    .shadows
+                    .get(&page0_gpa)
+                    .is_some_and(|s0| s0.shadow.publish_replacement(&prep0));
+                if !swap_ok {
+                    crate::log_err!("hook: hook_swap failed for shared target GPA {:#x}", page0_gpa);
+                    drop(prep0);
+                    drop(shadow1);
+                    return Err(true);
+                }
+
+                let shared0 = self
+                    .shadows
+                    .get_mut(&page0_gpa)
+                    .expect("shared page0 exists");
+                shared0.shadow.commit_prepared(prep0);
+                shared0.refcount += 1;
+                shared0.patches.push((off0, len0));
+                debug_assert_eq!(shared0.refcount, shared0.patches.len());
+
+                self.shadows.insert(
+                    page1_gpa,
+                    SharedShadow {
+                        shadow: shadow1,
+                        refcount: 1,
+                        patches: vec![(off1, len1)],
+                    },
+                );
+
+                let patch0 = Self::build_page_patch(page0_gpa, off0, &orig0);
+                Ok((patch0, Some(patch1)))
+            }
+
+            // Case 5b: Cross-page, page 0 unshadowed + page 1 shared.
+            // Prepare page 1 offline FIRST, then `create_shadow(page 0)`, then `HookSwap(page 1)`.
+            (Some((_, page1_gpa, off1, len1)), false, true) => {
+                let (prep1, orig1) = {
+                    let shared1 = self.shadows.get(&page1_gpa).ok_or(false)?;
+                    if shared1.refcount.checked_add(1).is_none() {
+                        return Err(false);
+                    }
+                    shared1
+                        .shadow
+                        .prepare_replacement(off1, &entry[len0..len0 + len1])
+                        .ok_or(false)?
+                };
+                let (shadow0, patch0) = Self::create_fresh_page_shadow(
+                    page0_va as u64,
+                    page0_gpa,
+                    off0,
+                    &entry[..len0],
+                    &fallback_orig[..len0],
+                    create_shadow,
+                )?;
+                let swap_ok = self
+                    .shadows
+                    .get(&page1_gpa)
+                    .is_some_and(|s1| s1.shadow.publish_replacement(&prep1));
+                if !swap_ok {
+                    crate::log_err!(
+                        "hook: hook_swap failed for shared overflow GPA {:#x}",
+                        page1_gpa
+                    );
+                    drop(prep1);
+                    drop(shadow0);
+                    return Err(true);
+                }
+
+                let shared1 = self
+                    .shadows
+                    .get_mut(&page1_gpa)
+                    .expect("shared page1 exists");
+                shared1.shadow.commit_prepared(prep1);
+                shared1.refcount += 1;
+                shared1.patches.push((off1, len1));
+                debug_assert_eq!(shared1.refcount, shared1.patches.len());
+
+                self.shadows.insert(
+                    page0_gpa,
+                    SharedShadow {
+                        shadow: shadow0,
+                        refcount: 1,
+                        patches: vec![(off0, len0)],
+                    },
+                );
+
+                let patch1 = Self::build_page_patch(page1_gpa, off1, &orig1);
+                Ok((patch0, Some(patch1)))
+            }
+        }
     }
 
     /// Pre-checks overlap and backing availability if `page_gpa` already has an active shared
@@ -469,7 +792,7 @@ impl HookManager {
             return false;
         }
         let Some(slice) = shared.shadow.as_slice() else {
-            crate::log_err!("hook: shared shadow page {:#x} is not writable", page_gpa);
+            crate::log_err!("hook: shared shadow page {:#x} is not readable", page_gpa);
             return false;
         };
         if end > slice.len() {
@@ -483,18 +806,30 @@ impl HookManager {
         true
     }
 
-    /// Composes `patch` into an existing shared [`Shadow`] for `page_gpa` (incrementing its
-    /// refcount without invoking `create_shadow` / Ring -1 `hook_add`), or creates a new
-    /// [`Shadow`] with `refcount = 1` when `page_gpa` is not yet shadowed.
-    fn attach_page_patch<CreateShadow>(
-        &mut self,
+    #[inline]
+    fn build_page_patch(page_gpa: u64, offset: usize, displaced: &[u8]) -> PagePatch {
+        debug_assert!(!displaced.is_empty() && displaced.len() <= encode::ABS_JMP_SIZE);
+        let mut orig_bytes = [0u8; encode::ABS_JMP_SIZE];
+        orig_bytes[..displaced.len()].copy_from_slice(displaced);
+        PagePatch {
+            page_gpa,
+            offset,
+            len: displaced.len(),
+            orig_bytes,
+        }
+    }
+
+    /// Creates a brand-new [`Shadow`] for an unshadowed page GPA (`HookAdd` fast path), verifying
+    /// the returned GPA matches `page_gpa` and returning `Err(true)` if a mismatched shadow had to
+    /// be dropped (so caller quarantines any transiently published stub VA).
+    fn create_fresh_page_shadow<CreateShadow>(
         page_va: u64,
         page_gpa: u64,
         off: usize,
         patch: &[u8],
         fallback_orig: &[u8],
         create_shadow: &mut CreateShadow,
-    ) -> Option<PagePatch>
+    ) -> Result<(Shadow, PagePatch), bool>
     where
         CreateShadow: FnMut(u64, u64, usize, &[u8]) -> Option<Shadow>,
     {
@@ -502,59 +837,7 @@ impl HookManager {
         debug_assert!(!patch.is_empty() && patch.len() <= encode::ABS_JMP_SIZE);
         debug_assert_eq!(patch.len(), fallback_orig.len());
 
-        let patch_end = off.checked_add(patch.len())?;
-        if patch_end > PAGE_SIZE_USIZE {
-            crate::log_err!(
-                "hook: patch out of bounds on page {:#x} (off={:#x}, len={:#x})",
-                page_va,
-                off,
-                patch.len()
-            );
-            return None;
-        }
-
-        if let Some(shared) = self.shadows.get_mut(&page_gpa) {
-            if shared.overlaps(off, patch.len()) {
-                crate::log_err!(
-                    "hook: patch at {:#x}+{:#x}..{:#x} overlaps existing hook on page GPA {:#x}",
-                    page_va,
-                    off,
-                    patch_end,
-                    page_gpa
-                );
-                return None;
-            }
-            let next_refcount = shared.refcount.checked_add(1)?;
-            let Some(slice) = shared.shadow.as_mut_slice() else {
-                crate::log_err!("hook: shared shadow page {:#x} is not writable", page_gpa);
-                return None;
-            };
-            if patch_end > slice.len() {
-                crate::log_err!(
-                    "hook: shared shadow page {:#x} shorter than patch end {:#x}",
-                    page_gpa,
-                    patch_end
-                );
-                return None;
-            }
-
-            let mut orig_bytes = [0u8; encode::ABS_JMP_SIZE];
-            orig_bytes[..patch.len()].copy_from_slice(&slice[off..patch_end]);
-            slice[off..patch_end].copy_from_slice(patch);
-
-            shared.refcount = next_refcount;
-            shared.patches.push((off, patch.len()));
-            debug_assert_eq!(shared.refcount, shared.patches.len());
-
-            return Some(PagePatch {
-                page_gpa,
-                offset: off,
-                len: patch.len(),
-                orig_bytes,
-            });
-        }
-
-        let shadow = create_shadow(page_va, page_gpa, off, patch)?;
+        let shadow = create_shadow(page_va, page_gpa, off, patch).ok_or(false)?;
         let actual_gpa = page_align_gpa(shadow.gpa());
         if actual_gpa == 0 || actual_gpa != page_gpa {
             crate::log_err!(
@@ -563,84 +846,196 @@ impl HookManager {
                 page_gpa,
                 actual_gpa
             );
-            return None;
+            drop(shadow);
+            return Err(true);
         }
 
-        let mut orig_bytes = [0u8; encode::ABS_JMP_SIZE];
         let saved = shadow.initial_orig_bytes();
-        if saved.len() == patch.len() {
-            orig_bytes[..patch.len()].copy_from_slice(saved);
+        let orig_slice = if saved.len() == patch.len() {
+            saved
         } else {
-            orig_bytes[..patch.len()].copy_from_slice(fallback_orig);
-        }
-
-        self.shadows.insert(
-            page_gpa,
-            SharedShadow {
-                shadow,
-                refcount: 1,
-                patches: vec![(off, patch.len())],
-            },
-        );
-
-        Some(PagePatch {
-            page_gpa,
-            offset: off,
-            len: patch.len(),
-            orig_bytes,
-        })
+            fallback_orig
+        };
+        let page_patch = Self::build_page_patch(page_gpa, off, orig_slice);
+        Ok((shadow, page_patch))
     }
 
-    /// Detaches a single-page patch from its shared shadow page.
-    ///
-    /// - When sibling hooks remain (`refcount > 0`), restores only `patch`'s original bytes in
-    ///   place without invoking Ring -1 `hook_remove` and without clobbering other patches.
-    /// - When the last hook leaves (`refcount == 0`), removes and drops the [`Shadow`], invoking
-    ///   Ring -1 `hook_remove(page_gpa)` strictly before freeing its backing page.
-    fn detach_page_patch(&mut self, patch: PagePatch) {
-        let remove_page = if let Some(shared) = self.shadows.get_mut(&patch.page_gpa) {
-            if let Some(idx) = shared
-                .patches
-                .iter()
-                .position(|&(p_off, p_len)| p_off == patch.offset && p_len == patch.len)
-            {
-                shared.patches.swap_remove(idx);
-            }
-            shared.refcount = shared.refcount.saturating_sub(1);
-            debug_assert_eq!(shared.refcount, shared.patches.len());
+    /// Composes `patch` into an already-shadowed single page offline and publishes it to Ring -1
+    /// via `HcType::HookSwap` (Ring -1 retires the superseded hidden-heap page after epoch ack).
+    fn attach_shared_page_single(
+        &mut self,
+        page_gpa: u64,
+        off: usize,
+        patch: &[u8],
+    ) -> Option<PagePatch> {
+        let shared = self.shadows.get_mut(&page_gpa)?;
+        if shared.overlaps(off, patch.len()) {
+            return None;
+        }
+        let next_refcount = shared.refcount.checked_add(1)?;
+        let displaced = shared.shadow.replace_patch(off, patch)?;
 
-            if shared.refcount == 0 {
-                true
-            } else {
-                if let Some(slice) = shared.shadow.as_mut_slice()
-                    && let Some(end) = patch.offset.checked_add(patch.len)
-                    && end <= slice.len()
-                {
-                    slice[patch.offset..end].copy_from_slice(patch.orig_bytes());
-                }
-                false
+        shared.refcount = next_refcount;
+        shared.patches.push((off, patch.len()));
+        debug_assert_eq!(shared.refcount, shared.patches.len());
+
+        Some(Self::build_page_patch(page_gpa, off, &displaced))
+    }
+
+    /// Composes two cross-page slices into two already-shadowed pages offline and publishes both
+    /// in a single `HcType::HookSwapPair` hypercall.
+    fn attach_shared_page_pair(
+        &mut self,
+        page0_gpa: u64,
+        off0: usize,
+        patch0: &[u8],
+        page1_gpa: u64,
+        off1: usize,
+        patch1: &[u8],
+    ) -> Option<(PagePatch, PagePatch)> {
+        if page0_gpa == page1_gpa {
+            return None;
+        }
+        let (prep0, disp0, prep1, disp1) = {
+            let s0 = self.shadows.get(&page0_gpa)?;
+            let s1 = self.shadows.get(&page1_gpa)?;
+            if s0.overlaps(off0, patch0.len()) || s1.overlaps(off1, patch1.len()) {
+                return None;
             }
-        } else {
-            false
+            let _ = s0.refcount.checked_add(1)?;
+            let _ = s1.refcount.checked_add(1)?;
+
+            let (prep0, disp0) = s0.shadow.prepare_replacement(off0, patch0)?;
+            let (prep1, disp1) = s1.shadow.prepare_replacement(off1, patch1)?;
+            if !Shadow::publish_replacement_pair(&s0.shadow, &prep0, &s1.shadow, &prep1) {
+                crate::log_err!(
+                    "hook: hook_swap_pair failed for GPAs ({:#x}, {:#x})",
+                    page0_gpa,
+                    page1_gpa
+                );
+                return None;
+            }
+            (prep0, disp0, prep1, disp1)
         };
 
-        if remove_page {
-            // Drops `Shadow`: calls `hook_remove(page_gpa)` strictly before `VirtualFree`.
-            let _ = self.shadows.remove(&patch.page_gpa);
+        let s0 = self.shadows.get_mut(&page0_gpa)?;
+        s0.shadow.commit_prepared(prep0);
+        s0.refcount += 1;
+        s0.patches.push((off0, patch0.len()));
+        debug_assert_eq!(s0.refcount, s0.patches.len());
+
+        let s1 = self.shadows.get_mut(&page1_gpa)?;
+        s1.shadow.commit_prepared(prep1);
+        s1.refcount += 1;
+        s1.patches.push((off1, patch1.len()));
+        debug_assert_eq!(s1.refcount, s1.patches.len());
+
+        Some((
+            Self::build_page_patch(page0_gpa, off0, &disp0),
+            Self::build_page_patch(page1_gpa, off1, &disp1),
+        ))
+    }
+
+    /// Restores `patch.orig_bytes()` on a surviving (`refcount > 1`) shared page offline and
+    /// publishes via `HcType::HookSwap`.
+    ///
+    /// Returns `false` leaving `self.shadows` completely untouched if offline prep or `HookSwap`
+    /// fails.
+    fn detach_shared_page_single(&mut self, patch: PagePatch) -> bool {
+        let Some(shared) = self.shadows.get_mut(&patch.page_gpa) else {
+            return false;
+        };
+        if shared.refcount <= 1 {
+            return false;
         }
+        if shared
+            .shadow
+            .replace_patch(patch.offset, patch.orig_bytes())
+            .is_none()
+        {
+            return false;
+        }
+        if let Some(idx) = shared
+            .patches
+            .iter()
+            .position(|&(p_off, p_len)| p_off == patch.offset && p_len == patch.len)
+        {
+            shared.patches.swap_remove(idx);
+        }
+        shared.refcount = shared.refcount.saturating_sub(1);
+        debug_assert_eq!(shared.refcount, shared.patches.len());
+        true
+    }
+
+    /// Restores both halves of a cross-page hook on two surviving (`refcount > 1`) shared pages
+    /// offline and publishes via a single `HcType::HookSwapPair`.
+    fn detach_shared_page_pair(&mut self, patch0: PagePatch, patch1: PagePatch) -> bool {
+        if patch0.page_gpa == patch1.page_gpa {
+            return false;
+        }
+        let (prep0, prep1) = {
+            let Some(s0) = self.shadows.get(&patch0.page_gpa) else {
+                return false;
+            };
+            let Some(s1) = self.shadows.get(&patch1.page_gpa) else {
+                return false;
+            };
+            if s0.refcount <= 1 || s1.refcount <= 1 {
+                return false;
+            }
+            let Some((prep0, _)) = s0
+                .shadow
+                .prepare_replacement(patch0.offset, patch0.orig_bytes())
+            else {
+                return false;
+            };
+            let Some((prep1, _)) = s1
+                .shadow
+                .prepare_replacement(patch1.offset, patch1.orig_bytes())
+            else {
+                return false;
+            };
+            if !Shadow::publish_replacement_pair(&s0.shadow, &prep0, &s1.shadow, &prep1) {
+                crate::log_err!(
+                    "hook: hook_swap_pair restore failed for GPAs ({:#x}, {:#x})",
+                    patch0.page_gpa,
+                    patch1.page_gpa
+                );
+                return false;
+            }
+            (prep0, prep1)
+        };
+
+        for (patch, prep) in [(patch0, prep0), (patch1, prep1)] {
+            if let Some(shared) = self.shadows.get_mut(&patch.page_gpa) {
+                shared.shadow.commit_prepared(prep);
+                if let Some(idx) = shared
+                    .patches
+                    .iter()
+                    .position(|&(p_off, p_len)| p_off == patch.offset && p_len == patch.len)
+                {
+                    shared.patches.swap_remove(idx);
+                }
+                shared.refcount = shared.refcount.saturating_sub(1);
+                debug_assert_eq!(shared.refcount, shared.patches.len());
+            }
+        }
+        true
     }
 }
 
 impl Drop for HookManager {
     fn drop(&mut self) {
+        // Bulk teardown drops every active `Shadow` directly (`HookRemove` once per shared GPA,
+        // zero usermode `VirtualFree` of live Ring -1 backing) without issuing redundant
+        // `HookSwap` calls, while preserving `target` -> `overflow` order for cross-page hooks.
         let records = core::mem::take(&mut self.records);
         for (_, rec) in records {
-            self.detach_page_patch(rec.target);
+            let _ = self.shadows.remove(&rec.target.page_gpa);
             if let Some(overflow) = rec.overflow {
-                self.detach_page_patch(overflow);
+                let _ = self.shadows.remove(&overflow.page_gpa);
             }
         }
-        debug_assert!(self.shadows.is_empty());
         self.shadows.clear();
     }
 }
@@ -654,12 +1049,11 @@ mod tests {
     use iced_x86::{Code, Decoder, DecoderOptions, Mnemonic, Register};
 
     use super::{HookArena, HookManager, PAGE_SIZE_USIZE, Shadow, encode};
-    use crate::hook::shadow::TestShadowPage;
+    use crate::hook::shadow::{TestShadowOps, TestShadowPage};
 
     const TEST_CR3: u64 = 0x0000_0001_5555_0000;
     const PAD_BASE: usize = 0xFFFF_F801_2010_0000;
     const PAD_GPA: u64 = 0x0000_0000_1111_0000;
-    const SHADOW_GPA_BASE: u64 = 0x0000_0000_2222_0000;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum HookEvent {
@@ -670,16 +1064,52 @@ mod tests {
             gpa: u64,
         },
         HookAdd(u64),
+        HookSwap {
+            target_gpa: u64,
+            staging_va: u64,
+            staging_len: u64,
+        },
+        HookSwapPair {
+            target0_gpa: u64,
+            staging0_va: u64,
+            target1_gpa: u64,
+            staging1_va: u64,
+            staging_len: u64,
+        },
         HookRemove(u64),
-        VirtualFree(usize),
+        FreeStaging(usize),
         ArenaFree {
             stub_va: usize,
             stub_size: usize,
         },
     }
 
-    fn make_recorded_shadow_with_snapshot<F>(
+    struct SwapTestControl {
+        swap_ok: Cell<bool>,
+        swap_pair_ok: Cell<bool>,
+        published_images: RefCell<Vec<(u64, Vec<u8>)>>,
+    }
+
+    impl SwapTestControl {
+        fn new() -> Rc<Self> {
+            Rc::new(Self {
+                swap_ok: Cell::new(true),
+                swap_pair_ok: Cell::new(true),
+                published_images: RefCell::new(Vec::new()),
+            })
+        }
+    }
+
+    fn copy_staging_image(staging_va: u64) -> Vec<u8> {
+        let ptr = core::ptr::with_exposed_provenance::<u8>(staging_va as usize);
+        // SAFETY: `staging_va` points to a live, locked 4 KiB `TestShadowPage` for the duration of
+        // the `HookAdd`/`HookSwap`/`HookSwapPair` callback.
+        unsafe { core::slice::from_raw_parts(ptr, PAGE_SIZE_USIZE).to_vec() }
+    }
+
+    fn make_recorded_shadow_with_control<F>(
         events: &Rc<RefCell<Vec<HookEvent>>>,
+        control: &Rc<SwapTestControl>,
         page_va: u64,
         off: usize,
         patch: &[u8],
@@ -697,8 +1127,9 @@ mod tests {
         });
         let ev_free = Rc::clone(events);
         let ev_add = Rc::clone(events);
+        let ctrl_add = Rc::clone(control);
         let ev_rem = Rc::clone(events);
-        Shadow::create_for_gpa_with(
+        let mut shadow = Shadow::create_for_gpa_with(
             TEST_CR3,
             page_va,
             gpa,
@@ -710,7 +1141,7 @@ mod tests {
                     size,
                     None,
                     Some(Box::new(move |ptr| {
-                        fl.borrow_mut().push(HookEvent::VirtualFree(ptr.addr()));
+                        fl.borrow_mut().push(HookEvent::FreeStaging(ptr.addr()));
                     })),
                 )
             },
@@ -719,13 +1150,15 @@ mod tests {
                 true
             },
             move |_cr3, va| {
-                if va == page_va {
-                    gpa
-                } else {
-                    SHADOW_GPA_BASE + (gpa & 0xFFFF)
-                }
+                assert_eq!(va, page_va);
+                gpa
             },
-            move |target_gpa, _shadow_gpa| {
+            move |target_gpa, staging_va, staging_len| {
+                assert_eq!(staging_len, PAGE_SIZE_USIZE as u64);
+                ctrl_add
+                    .published_images
+                    .borrow_mut()
+                    .push((target_gpa, copy_staging_image(staging_va)));
                 ev_add.borrow_mut().push(HookEvent::HookAdd(target_gpa));
                 true
             },
@@ -734,7 +1167,76 @@ mod tests {
                 true
             })),
         )
-        .expect("recorded test shadow must succeed")
+        .expect("recorded test shadow must succeed");
+
+        let ev_alloc = Rc::clone(events);
+        let ev_swap = Rc::clone(events);
+        let ctrl_swap = Rc::clone(control);
+        let ev_pair = Rc::clone(events);
+        let ctrl_pair = Rc::clone(control);
+        shadow.set_test_ops(TestShadowOps {
+            alloc_staging: Box::new(move |size| {
+                let fl = Rc::clone(&ev_alloc);
+                TestShadowPage::new(
+                    size,
+                    None,
+                    Some(Box::new(move |ptr| {
+                        fl.borrow_mut().push(HookEvent::FreeStaging(ptr.addr()));
+                    })),
+                )
+            }),
+            hook_swap: Box::new(move |target_gpa, staging_va, staging_len| {
+                assert_eq!(staging_len, PAGE_SIZE_USIZE as u64);
+                let ok = ctrl_swap.swap_ok.get();
+                if ok {
+                    ctrl_swap
+                        .published_images
+                        .borrow_mut()
+                        .push((target_gpa, copy_staging_image(staging_va)));
+                }
+                ev_swap.borrow_mut().push(HookEvent::HookSwap {
+                    target_gpa,
+                    staging_va,
+                    staging_len,
+                });
+                ok
+            }),
+            hook_swap_pair: Some(Box::new(
+                move |target0_gpa, staging0_va, target1_gpa, staging1_va, staging_len| {
+                    assert_eq!(staging_len, PAGE_SIZE_USIZE as u64);
+                    let ok = ctrl_pair.swap_pair_ok.get();
+                    if ok {
+                        let mut imgs = ctrl_pair.published_images.borrow_mut();
+                        imgs.push((target0_gpa, copy_staging_image(staging0_va)));
+                        imgs.push((target1_gpa, copy_staging_image(staging1_va)));
+                    }
+                    ev_pair.borrow_mut().push(HookEvent::HookSwapPair {
+                        target0_gpa,
+                        staging0_va,
+                        target1_gpa,
+                        staging1_va,
+                        staging_len,
+                    });
+                    ok
+                },
+            )),
+        });
+        shadow
+    }
+
+    fn make_recorded_shadow_with_snapshot<F>(
+        events: &Rc<RefCell<Vec<HookEvent>>>,
+        page_va: u64,
+        off: usize,
+        patch: &[u8],
+        gpa: u64,
+        fill_snapshot: F,
+    ) -> Shadow
+    where
+        F: FnMut(&mut [u8]),
+    {
+        let control = SwapTestControl::new();
+        make_recorded_shadow_with_control(events, &control, page_va, off, patch, gpa, fill_snapshot)
     }
 
     fn make_recorded_shadow(
@@ -790,33 +1292,59 @@ mod tests {
         let target_gpa: u64 = 0x0000_0000_3333_1000;
         let pre: [u8; 2] = [0x90, 0x50];
         let post: [u8; 3] = [0x58, 0x90, 0x90];
+        const TEST_MONITOR_KEY: u64 = 0x0000_B4E1_92D3_47A5;
 
-        let ok = hooks.install_with(
-            &mut arena,
-            target_va,
-            &pre,
-            &post,
-            true,
-            |va, out| {
-                assert_eq!(va, target_va as u64);
-                out.fill(0x90);
-                out[..prologue.len()].copy_from_slice(&prologue);
-                true
-            },
-            |page_va| {
-                assert_eq!(page_va, 0xFFFF_F801_2000_1000);
-                target_gpa
-            },
-            |page_va, page_gpa, off, patch| {
-                assert_eq!(page_va, 0xFFFF_F801_2000_1000);
-                assert_eq!(page_gpa, target_gpa);
-                assert_eq!(off, 0x200);
-                assert_eq!(patch.len(), encode::ABS_JMP_SIZE);
-                Some(make_recorded_shadow(
-                    &events, page_va, off, patch, page_gpa, 0xA5,
-                ))
-            },
-        );
+        // With no active runtime key, installing a `monitor = true` hook must fail closed.
+        let ok_uninit = crate::hypercall::with_test_key(None, || {
+            hooks.install_with(
+                &mut arena,
+                target_va,
+                &pre,
+                &post,
+                true,
+                |va, out| {
+                    assert_eq!(va, target_va as u64);
+                    out.fill(0x90);
+                    out[..prologue.len()].copy_from_slice(&prologue);
+                    true
+                },
+                |_page_va| target_gpa,
+                |_page_va, _page_gpa, _off, _patch| {
+                    panic!("monitor hook without runtime key must not create shadow page")
+                },
+            )
+        });
+        assert!(!ok_uninit);
+        assert!(hooks.is_empty());
+
+        let ok = crate::hypercall::with_test_key(Some(TEST_MONITOR_KEY), || {
+            hooks.install_with(
+                &mut arena,
+                target_va,
+                &pre,
+                &post,
+                true,
+                |va, out| {
+                    assert_eq!(va, target_va as u64);
+                    out.fill(0x90);
+                    out[..prologue.len()].copy_from_slice(&prologue);
+                    true
+                },
+                |page_va| {
+                    assert_eq!(page_va, 0xFFFF_F801_2000_1000);
+                    target_gpa
+                },
+                |page_va, page_gpa, off, patch| {
+                    assert_eq!(page_va, 0xFFFF_F801_2000_1000);
+                    assert_eq!(page_gpa, target_gpa);
+                    assert_eq!(off, 0x200);
+                    assert_eq!(patch.len(), encode::ABS_JMP_SIZE);
+                    Some(make_recorded_shadow(
+                        &events, page_va, off, patch, page_gpa, 0xA5,
+                    ))
+                },
+            )
+        });
         assert!(ok);
         assert!(hooks.is_hooked(target_va));
         assert_eq!(hooks.len(), 1);
@@ -848,7 +1376,7 @@ mod tests {
         let stub = &arena.shadow_bytes().expect("arena shadow")[..51];
         let mut expected_stub = Vec::new();
         expected_stub.extend_from_slice(&pre);
-        expected_stub.extend_from_slice(&encode::encode_monitor_stub());
+        expected_stub.extend_from_slice(&encode::encode_monitor_stub(TEST_MONITOR_KEY));
         expected_stub.extend_from_slice(&[0x48, 0x89, 0x5C, 0x24, 0x08]);
         // `mov rax, [rip + disp1]`: target = target_va + 12 + 0x1000, end = PAD_BASE + 16 + 12.
         let disp1: i32 = -0x000F_DE10;
@@ -1164,57 +1692,73 @@ mod tests {
         let page1_va: u64 = 0xFFFF_F801_2000_2000;
         let page0_gpa: u64 = 0x0000_0000_7777_1000;
         let page1_gpa: u64 = 0x0000_0000_7777_2000;
-        let page0_ptr = Cell::new(0usize);
 
-        let ok = hooks.install_with(
-            &mut arena,
-            cross_va,
-            &[0x90, 0x90],
-            &[0x90],
-            true,
-            |_va, out| {
-                out.fill(0x90);
-                true
-            },
-            |page_va| {
-                if page_va == page0_va {
-                    page0_gpa
-                } else {
-                    assert_eq!(page_va, page1_va);
-                    page1_gpa
-                }
-            },
-            |page_va, page_gpa, off, patch| {
-                if page_va == page0_va {
-                    let s = make_recorded_shadow(&events, page_va, off, patch, page_gpa, 0xEE);
-                    page0_ptr.set(s.as_ptr().addr());
-                    Some(s)
-                } else {
-                    None
-                }
-            },
-        );
+        let ok = crate::hypercall::with_test_key(Some(0x7B21_88C4_3109), || {
+            hooks.install_with(
+                &mut arena,
+                cross_va,
+                &[0x90, 0x90],
+                &[0x90],
+                true,
+                |_va, out| {
+                    out.fill(0x90);
+                    true
+                },
+                |page_va| {
+                    if page_va == page0_va {
+                        page0_gpa
+                    } else {
+                        assert_eq!(page_va, page1_va);
+                        page1_gpa
+                    }
+                },
+                |page_va, page_gpa, off, patch| {
+                    if page_va == page0_va {
+                        Some(make_recorded_shadow(&events, page_va, off, patch, page_gpa, 0xEE))
+                    } else {
+                        None
+                    }
+                },
+            )
+        });
         assert!(!ok);
         assert!(!hooks.is_hooked(cross_va));
         assert!(hooks.is_empty());
         assert_eq!(hooks.shadow_page_count(), 0);
+        // Page-0 shadow was transiently published before page-1 failed, so the rolled-back stub
+        // enters quarantine rather than becoming immediately reusable.
+        assert_eq!(arena.quarantine_len(), 1);
+        assert_ne!(arena.hole_pairs(), vec![(0, 256)]);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(0, 256)]);
 
-        let captured = events.borrow();
-        assert_eq!(captured.len(), 4);
-        assert_eq!(
-            captured[0],
-            HookEvent::ShadowCreate {
-                page_va: page0_va,
-                off: 0xFF9,
-                patch_len: 7,
-                gpa: page0_gpa,
-            }
-        );
-        assert_eq!(captured[1], HookEvent::HookAdd(page0_gpa));
-        assert_eq!(captured[2], HookEvent::HookRemove(page0_gpa));
-        assert_eq!(captured[3], HookEvent::VirtualFree(page0_ptr.get()));
-        drop(captured);
+        {
+            let captured = events.borrow();
+            // Pad HookSwap -> Pad FreeStaging -> ShadowCreate(page0) -> HookAdd(page0)
+            // -> FreeStaging(page0) -> HookRemove(page0) [ZERO VirtualFree on HookRemove!].
+            assert_eq!(captured.len(), 6);
+            assert!(matches!(
+                captured[0],
+                HookEvent::HookSwap {
+                    target_gpa: PAD_GPA,
+                    staging_len: 4096,
+                    ..
+                }
+            ));
+            assert!(matches!(captured[1], HookEvent::FreeStaging(a) if a != 0));
+            assert_eq!(
+                captured[2],
+                HookEvent::ShadowCreate {
+                    page_va: page0_va,
+                    off: 0xFF9,
+                    patch_len: 7,
+                    gpa: page0_gpa,
+                }
+            );
+            assert_eq!(captured[3], HookEvent::HookAdd(page0_gpa));
+            assert!(matches!(captured[4], HookEvent::FreeStaging(a) if a != 0));
+            assert_eq!(captured[5], HookEvent::HookRemove(page0_gpa));
+        }
 
         // Subcase B: Page-0 shadow failure frees the allocated arena slot cleanly.
         let ok_p0 = hooks.install_with(
@@ -1301,40 +1845,36 @@ mod tests {
         let page0_gpa: u64 = 0x0000_0000_8888_1000;
         let page1_gpa: u64 = 0x0000_0000_8888_2000;
 
-        assert!(hooks.install_with(
-            &mut arena,
-            cross_va,
-            &[0x90],
-            &[0x90],
-            true,
-            |_va, out| {
-                out.fill(0x90);
-                true
-            },
-            |page_va| {
-                if page_va == page0_va {
-                    page0_gpa
-                } else {
-                    assert_eq!(page_va, page1_va);
-                    page1_gpa
-                }
-            },
-            |page_va, page_gpa, off, patch| {
-                Some(make_recorded_shadow(
-                    &events, page_va, off, patch, page_gpa, 0xCC,
-                ))
-            },
-        ));
-
-        let (target_ptr, overflow_ptr, stub_va, stub_size) = {
-            let rec = hooks.get(cross_va).expect("cross-page record");
-            let ov_gpa = rec.overflow.expect("overflow").page_gpa;
-            (
-                hooks.shadow(rec.target.page_gpa).unwrap().as_ptr().addr(),
-                hooks.shadow(ov_gpa).unwrap().as_ptr().addr(),
-                rec.stub_va,
-                rec.stub_size,
+        assert!(crate::hypercall::with_test_key(Some(0x7B21_88C4_3109), || {
+            hooks.install_with(
+                &mut arena,
+                cross_va,
+                &[0x90],
+                &[0x90],
+                true,
+                |_va, out| {
+                    out.fill(0x90);
+                    true
+                },
+                |page_va| {
+                    if page_va == page0_va {
+                        page0_gpa
+                    } else {
+                        assert_eq!(page_va, page1_va);
+                        page1_gpa
+                    }
+                },
+                |page_va, page_gpa, off, patch| {
+                    Some(make_recorded_shadow(
+                        &events, page_va, off, patch, page_gpa, 0xCC,
+                    ))
+                },
             )
+        }));
+
+        let (stub_va, stub_size) = {
+            let rec = hooks.get(cross_va).expect("cross-page record");
+            (rec.stub_va, rec.stub_size)
         };
         events.borrow_mut().clear();
 
@@ -1349,17 +1889,18 @@ mod tests {
 
         assert!(!hooks.is_hooked(cross_va));
         assert!(hooks.is_empty());
+        assert_eq!(arena.quarantine_len(), 1);
+        assert_eq!(arena.quarantine_bytes(), stub_size);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(0, 256)]);
 
-        // Exact drop-before-arena-free witness:
-        // target unhook -> target free -> overflow unhook -> overflow free -> arena.free!
+        // Exact drop-before-arena-free witness with ZERO usermode VirtualFree of live backing:
+        // target unhook -> overflow unhook -> arena.free!
         assert_eq!(
             *events.borrow(),
             vec![
                 HookEvent::HookRemove(page0_gpa),
-                HookEvent::VirtualFree(target_ptr),
                 HookEvent::HookRemove(page1_gpa),
-                HookEvent::VirtualFree(overflow_ptr),
                 HookEvent::ArenaFree { stub_va, stub_size },
             ]
         );
@@ -1381,7 +1922,6 @@ mod tests {
         for unwind_via_panic in [false, true] {
             let events = Rc::new(RefCell::new(Vec::new()));
             let pad = make_recorded_shadow(&events, PAD_BASE as u64, 0, &[], PAD_GPA, 0xCC);
-            let pad_ptr = pad.as_ptr().addr();
             let mut state = TestAppState {
                 hooks: HookManager::new(),
                 arena: HookArena::from_test_shadow(pad, PAD_BASE, 512),
@@ -1434,25 +1974,6 @@ mod tests {
                 },
             ));
 
-            let single_ptr = state
-                .hooks
-                .shadow(single_gpa)
-                .expect("single shadow")
-                .as_ptr()
-                .addr();
-            let cross0_ptr = state
-                .hooks
-                .shadow(cross0_gpa)
-                .expect("cross0 shadow")
-                .as_ptr()
-                .addr();
-            let cross1_ptr = state
-                .hooks
-                .shadow(cross1_gpa)
-                .expect("cross1 shadow")
-                .as_ptr()
-                .addr();
-
             events.borrow_mut().clear();
 
             if unwind_via_panic {
@@ -1466,7 +1987,8 @@ mod tests {
             }
 
             let log = events.borrow();
-            assert_eq!(log.len(), 8);
+            // 3 target/overflow HookRemoves + 1 Pad HookRemove, ZERO VirtualFree!
+            assert_eq!(log.len(), 4);
 
             let pos = |ev: HookEvent| {
                 log.iter()
@@ -1474,24 +1996,14 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing event {ev:?} in {log:?}"))
             };
 
-            // Every shadow removes its hook strictly before freeing its own backing page.
-            let p_single_rem = pos(HookEvent::HookRemove(single_gpa));
-            let p_single_free = pos(HookEvent::VirtualFree(single_ptr));
-            assert!(p_single_rem < p_single_free);
-
+            let _p_single_rem = pos(HookEvent::HookRemove(single_gpa));
             let p_cross0_rem = pos(HookEvent::HookRemove(cross0_gpa));
-            let p_cross0_free = pos(HookEvent::VirtualFree(cross0_ptr));
             let p_cross1_rem = pos(HookEvent::HookRemove(cross1_gpa));
-            let p_cross1_free = pos(HookEvent::VirtualFree(cross1_ptr));
-            assert!(p_cross0_rem < p_cross0_free);
-            assert!(p_cross1_rem < p_cross1_free);
-            assert!(p_cross0_free < p_cross1_rem);
+            assert!(p_cross0_rem < p_cross1_rem);
 
-            // Pad arena shadow teardown MUST be strictly last (indices 6 and 7).
+            // Pad arena shadow teardown MUST be strictly last (index 3).
             let p_pad_rem = pos(HookEvent::HookRemove(PAD_GPA));
-            let p_pad_free = pos(HookEvent::VirtualFree(pad_ptr));
-            assert_eq!(p_pad_rem, 6);
-            assert_eq!(p_pad_free, 7);
+            assert_eq!(p_pad_rem, 3);
         }
     }
 
@@ -1522,7 +2034,8 @@ mod tests {
 
             let create_count = Cell::new(0usize);
 
-            // Install Hook A (first on `page_gpa` -> creates shared shadow and calls `hook_add` once).
+            // Install Hook A (first on `page_gpa` -> publishes Pad via HookSwap, creates shared
+            // shadow via `hook_add` once, frees transient staging immediately).
             assert!(hooks.install_with(
                 &mut arena,
                 va_a,
@@ -1549,24 +2062,26 @@ mod tests {
                 },
             ));
 
-            // Install Hook B (same 4 KiB page GPA -> composes into existing shadow without
-            // allocating a second shadow or calling `hook_add` again).
-            assert!(hooks.install_with(
-                &mut arena,
-                va_b,
-                &[0x90, 0x90],
-                &[0x90],
-                true,
-                read_nops,
-                |pva| {
-                    assert_eq!(pva, page_va);
-                    page_gpa
-                },
-                |_pva, _pgpa, _off, _patch| {
-                    create_count.set(create_count.get() + 1);
-                    panic!("second hook on same page GPA must reuse existing shadow");
-                },
-            ));
+            // Install Hook B (same 4 KiB page GPA -> publishes Pad via HookSwap, stages new
+            // composed working image and calls `HookSwap(page_gpa)` + frees transient staging).
+            assert!(crate::hypercall::with_test_key(Some(0x7B21_88C4_3109), || {
+                hooks.install_with(
+                    &mut arena,
+                    va_b,
+                    &[0x90, 0x90],
+                    &[0x90],
+                    true,
+                    read_nops,
+                    |pva| {
+                        assert_eq!(pva, page_va);
+                        page_gpa
+                    },
+                    |_pva, _pgpa, _off, _patch| {
+                        create_count.set(create_count.get() + 1);
+                        panic!("second hook on same page GPA must swap existing shadow, not hook_add");
+                    },
+                )
+            }));
 
             assert_eq!(create_count.get(), 1);
             assert_eq!(hooks.len(), 2);
@@ -1574,26 +2089,39 @@ mod tests {
             assert!(hooks.is_hooked(va_b));
             assert_eq!(hooks.shadow_page_count(), 1);
             assert_eq!(hooks.shadow_refcount(page_gpa), 2);
-            assert_eq!(
-                *events.borrow(),
-                vec![
+            {
+                let log = events.borrow();
+                assert_eq!(log.len(), 9);
+                // Install A: Pad HookSwap -> FreeStaging -> ShadowCreate -> HookAdd -> FreeStaging.
+                assert!(matches!(log[0], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+                assert!(matches!(log[1], HookEvent::FreeStaging(_)));
+                assert_eq!(
+                    log[2],
                     HookEvent::ShadowCreate {
                         page_va,
                         off: 0x100,
                         patch_len: encode::ABS_JMP_SIZE,
                         gpa: page_gpa,
-                    },
-                    HookEvent::HookAdd(page_gpa),
-                ]
-            );
+                    }
+                );
+                assert_eq!(log[3], HookEvent::HookAdd(page_gpa));
+                assert!(matches!(log[4], HookEvent::FreeStaging(_)));
+                // Install B: Pad HookSwap -> FreeStaging -> target HookSwap -> FreeStaging.
+                assert!(matches!(log[5], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+                assert!(matches!(log[6], HookEvent::FreeStaging(_)));
+                assert!(matches!(
+                    log[7],
+                    HookEvent::HookSwap { target_gpa, staging_len: 4096, .. } if target_gpa == page_gpa
+                ));
+                assert!(matches!(log[8], HookEvent::FreeStaging(_)));
+            }
 
             let rec_a = hooks.get(va_a).expect("hook A").clone();
             let rec_b = hooks.get(va_b).expect("hook B").clone();
             let jmp_a = encode::encode_abs_jmp(rec_a.stub_va);
             let jmp_b = encode::encode_abs_jmp(rec_b.stub_va);
-            let shadow_ptr = hooks.shadow(page_gpa).expect("shared shadow").as_ptr().addr();
 
-            // Both 14-byte entry jumps coexist on the same 4 KiB shadow page with untouched bytes intact.
+            // Both 14-byte entry jumps coexist on the same 4 KiB working image with untouched bytes intact.
             {
                 let page = hooks
                     .shadow(page_gpa)
@@ -1609,8 +2137,9 @@ mod tests {
 
             events.borrow_mut().clear();
 
-            // Remove the first hook: must NOT call `hook_remove` or `VirtualFree`, must restore
-            // only its 14 bytes, and must leave the sibling hook active and still patched.
+            // Remove the first hook: must NOT call `hook_remove`, must stage offline restore and
+            // call `HookSwap` -> `FreeStaging(transient)` strictly before `ArenaFree`, leaving
+            // the sibling hook active and still patched.
             let (first_va, first_rec, second_va, second_rec) = if remove_a_first {
                 (va_a, rec_a, va_b, rec_b)
             } else {
@@ -1631,14 +2160,29 @@ mod tests {
             assert_eq!(hooks.len(), 1);
             assert_eq!(hooks.shadow_page_count(), 1);
             assert_eq!(hooks.shadow_refcount(page_gpa), 1);
-            assert_eq!(
-                *events.borrow(),
-                vec![HookEvent::ArenaFree {
-                    stub_va: first_rec.stub_va,
-                    stub_size: first_rec.stub_size,
-                }],
-                "removing first of two hooks on one page must not invoke hook_remove or VirtualFree"
-            );
+            {
+                let log = events.borrow();
+                assert_eq!(log.len(), 3);
+                let stg = match log[0] {
+                    HookEvent::HookSwap {
+                        target_gpa,
+                        staging_va,
+                        staging_len: 4096,
+                    } => {
+                        assert_eq!(target_gpa, page_gpa);
+                        staging_va as usize
+                    }
+                    ref other => panic!("expected HookSwap, got {other:?}"),
+                };
+                assert_eq!(log[1], HookEvent::FreeStaging(stg));
+                assert_eq!(
+                    log[2],
+                    HookEvent::ArenaFree {
+                        stub_va: first_rec.stub_va,
+                        stub_size: first_rec.stub_size,
+                    }
+                );
+            }
 
             {
                 let page = hooks
@@ -1663,8 +2207,8 @@ mod tests {
 
             events.borrow_mut().clear();
 
-            // Remove the second (last) hook: must call `hook_remove` ONCE, strictly before
-            // `VirtualFree`, strictly before `arena.free`.
+            // Remove the second (last) hook: must call `hook_remove` ONCE with ZERO VirtualFree,
+            // strictly before `arena.free`.
             let ev_free2 = Rc::clone(&events);
             assert!(hooks.remove_with(&mut arena, second_va, move |arena, va, size| {
                 ev_free2.borrow_mut().push(HookEvent::ArenaFree {
@@ -1678,12 +2222,13 @@ mod tests {
             assert_eq!(hooks.shadow_page_count(), 0);
             assert_eq!(hooks.shadow_refcount(page_gpa), 0);
             assert!(hooks.shadow(page_gpa).is_none());
+            assert_eq!(arena.quarantine_len(), 2);
+            assert_eq!(arena.drain_quarantine(), 2);
             assert_eq!(arena.hole_pairs(), vec![(0, 512)]);
             assert_eq!(
                 *events.borrow(),
                 vec![
                     HookEvent::HookRemove(page_gpa),
-                    HookEvent::VirtualFree(shadow_ptr),
                     HookEvent::ArenaFree {
                         stub_va: second_rec.stub_va,
                         stub_size: second_rec.stub_size,
@@ -1747,41 +2292,43 @@ mod tests {
         assert_eq!(hooks.shadow_refcount(page_a_gpa), 1);
         assert_eq!(hooks.shadow_refcount(page_b_gpa), 1);
 
-        let ptr_a = hooks.shadow(page_a_gpa).unwrap().as_ptr().addr();
-        let ptr_b = hooks.shadow(page_b_gpa).unwrap().as_ptr().addr();
-        assert_ne!(ptr_a, ptr_b);
         let stub_b_jmp = encode::encode_abs_jmp(hooks.get(va_b).unwrap().stub_va);
 
-        assert_eq!(
-            *events.borrow(),
-            vec![
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 10);
+            assert!(matches!(log[0], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+            assert!(matches!(log[1], HookEvent::FreeStaging(_)));
+            assert_eq!(
+                log[2],
                 HookEvent::ShadowCreate {
                     page_va: page_a_va,
                     off: 0x100,
                     patch_len: encode::ABS_JMP_SIZE,
                     gpa: page_a_gpa,
-                },
-                HookEvent::HookAdd(page_a_gpa),
+                }
+            );
+            assert_eq!(log[3], HookEvent::HookAdd(page_a_gpa));
+            assert!(matches!(log[4], HookEvent::FreeStaging(_)));
+            assert!(matches!(log[5], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+            assert!(matches!(log[6], HookEvent::FreeStaging(_)));
+            assert_eq!(
+                log[7],
                 HookEvent::ShadowCreate {
                     page_va: page_b_va,
                     off: 0x100,
                     patch_len: encode::ABS_JMP_SIZE,
                     gpa: page_b_gpa,
-                },
-                HookEvent::HookAdd(page_b_gpa),
-            ]
-        );
+                }
+            );
+            assert_eq!(log[8], HookEvent::HookAdd(page_b_gpa));
+            assert!(matches!(log[9], HookEvent::FreeStaging(_)));
+        }
         events.borrow_mut().clear();
 
-        // Removing hook A unhooks only page A while page B remains active and patched.
+        // Removing hook A unhooks only page A with ZERO VirtualFree while page B stays active.
         assert!(hooks.remove(&mut arena, va_a));
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                HookEvent::HookRemove(page_a_gpa),
-                HookEvent::VirtualFree(ptr_a),
-            ]
-        );
+        assert_eq!(*events.borrow(), vec![HookEvent::HookRemove(page_a_gpa)]);
         assert_eq!(hooks.shadow_page_count(), 1);
         assert_eq!(hooks.shadow_refcount(page_a_gpa), 0);
         assert_eq!(hooks.shadow_refcount(page_b_gpa), 1);
@@ -1792,15 +2339,11 @@ mod tests {
 
         events.borrow_mut().clear();
         assert!(hooks.remove(&mut arena, va_b));
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                HookEvent::HookRemove(page_b_gpa),
-                HookEvent::VirtualFree(ptr_b),
-            ]
-        );
+        assert_eq!(*events.borrow(), vec![HookEvent::HookRemove(page_b_gpa)]);
         assert!(hooks.is_empty());
         assert_eq!(hooks.shadow_page_count(), 0);
+        assert_eq!(arena.quarantine_len(), 2);
+        assert_eq!(arena.drain_quarantine(), 2);
         assert_eq!(arena.hole_pairs(), vec![(0, 512)]);
     }
 
@@ -1873,7 +2416,8 @@ mod tests {
         events.borrow_mut().clear();
 
         // Install cross-page Hook C spanning ALREADY-SHADOWED page0 + page1:
-        // must NOT create any shadow or call `hook_add`.
+        // publishes Pad via HookSwap, composes both target pages offline into transient staging
+        // buffers, publishes them together via ONE `HookSwapPair`, and frees both staging pages.
         assert!(hooks.install_with(
             &mut arena,
             va_cross,
@@ -1886,7 +2430,28 @@ mod tests {
                 panic!("cross-page hook over two already-shadowed pages must not call create_shadow")
             },
         ));
-        assert!(events.borrow().is_empty());
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 5);
+            assert!(matches!(log[0], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+            assert!(matches!(log[1], HookEvent::FreeStaging(_)));
+            let (s0, s1) = match log[2] {
+                HookEvent::HookSwapPair {
+                    target0_gpa,
+                    staging0_va,
+                    target1_gpa,
+                    staging1_va,
+                    staging_len: 4096,
+                } => {
+                    assert_eq!(target0_gpa, page0_gpa);
+                    assert_eq!(target1_gpa, page1_gpa);
+                    (staging0_va as usize, staging1_va as usize)
+                }
+                ref other => panic!("expected HookSwapPair, got {other:?}"),
+            };
+            assert_eq!(log[3], HookEvent::FreeStaging(s0));
+            assert_eq!(log[4], HookEvent::FreeStaging(s1));
+        }
         assert_eq!(hooks.shadow_page_count(), 2);
         assert_eq!(hooks.shadow_refcount(page0_gpa), 2);
         assert_eq!(hooks.shadow_refcount(page1_gpa), 2);
@@ -1903,9 +2468,30 @@ mod tests {
             assert_eq!(&p1[0x200..0x20E], &jmp_b);
         }
 
-        // Remove Hook C: restores both halves cleanly without unhooking page0 or page1.
+        // Remove Hook C: restores both halves offline and publishes together via ONE `HookSwapPair`,
+        // freeing ONLY the two transient staging buffers (without unhooking page0 or page1).
+        events.borrow_mut().clear();
         assert!(hooks.remove(&mut arena, va_cross));
-        assert!(events.borrow().is_empty());
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 3);
+            let (s0, s1) = match log[0] {
+                HookEvent::HookSwapPair {
+                    target0_gpa,
+                    staging0_va,
+                    target1_gpa,
+                    staging1_va,
+                    staging_len: 4096,
+                } => {
+                    assert_eq!(target0_gpa, page0_gpa);
+                    assert_eq!(target1_gpa, page1_gpa);
+                    (staging0_va as usize, staging1_va as usize)
+                }
+                ref other => panic!("expected HookSwapPair, got {other:?}"),
+            };
+            assert_eq!(log[1], HookEvent::FreeStaging(s0));
+            assert_eq!(log[2], HookEvent::FreeStaging(s1));
+        }
         assert_eq!(hooks.shadow_refcount(page0_gpa), 1);
         assert_eq!(hooks.shadow_refcount(page1_gpa), 1);
         {
@@ -1925,8 +2511,12 @@ mod tests {
         events.borrow_mut().clear();
 
         // Now install a cross-page hook where page0 is ALREADY shared (with Hook A) and creating
-        // the new overflow shadow on page1 FAILS: rollback must restore page0[0xFF8..] and leave
-        // Hook A intact without calling `hook_remove(page0_gpa)`.
+        // the new overflow shadow on page1 FAILS: page0 is prepared offline FIRST, `create_shadow`
+        // for page1 fails BEFORE `HookSwap(page0)` is ever invoked, so only the unused transient
+        // staging buffer is freed, page0's working image stays untouched, `hook_remove(page0_gpa)`
+        // is never called, and the unpublished stub returns directly to the free list!
+        let working0_before_fail = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap().to_vec();
+        let quarantine_before_fail = arena.quarantine_len();
         let holes_before_fail = arena.hole_pairs();
         let failed = hooks.install_with(
             &mut arena,
@@ -1942,9 +2532,21 @@ mod tests {
             },
         );
         assert!(!failed);
-        assert!(events.borrow().is_empty());
+        {
+            let log = events.borrow();
+            // Pad HookSwap -> Pad FreeStaging -> FreeStaging(unused prep0); ZERO page0 swap/remove!
+            assert_eq!(log.len(), 3);
+            assert!(matches!(log[0], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+            assert!(matches!(log[1], HookEvent::FreeStaging(_)));
+            assert!(matches!(log[2], HookEvent::FreeStaging(_)));
+        }
         assert_eq!(hooks.len(), 1);
         assert_eq!(hooks.shadow_refcount(page0_gpa), 1);
+        assert_eq!(
+            hooks.shadow(page0_gpa).unwrap().as_slice().unwrap(),
+            working0_before_fail.as_slice()
+        );
+        assert_eq!(arena.quarantine_len(), quarantine_before_fail);
         assert_eq!(arena.hole_pairs(), holes_before_fail);
         {
             let p0 = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap();
@@ -1952,17 +2554,13 @@ mod tests {
             assert_eq!(&p0[0xFF8..PAGE_SIZE_USIZE], &snap0[0xFF8..PAGE_SIZE_USIZE]);
         }
 
-        // Finally remove Hook A -> unhooks page0 once.
-        let ptr0 = hooks.shadow(page0_gpa).unwrap().as_ptr().addr();
+        // Finally remove Hook A -> unhooks page0 once with ZERO VirtualFree.
+        events.borrow_mut().clear();
         assert!(hooks.remove(&mut arena, va_a));
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                HookEvent::HookRemove(page0_gpa),
-                HookEvent::VirtualFree(ptr0),
-            ]
-        );
+        assert_eq!(*events.borrow(), vec![HookEvent::HookRemove(page0_gpa)]);
         assert!(hooks.is_empty());
+        assert_eq!(arena.quarantine_len(), quarantine_before_fail + 1);
+        arena.drain_quarantine();
         assert_eq!(arena.hole_pairs(), vec![(0, 512)]);
     }
 
@@ -1975,7 +2573,6 @@ mod tests {
 
         let events = Rc::new(RefCell::new(Vec::new()));
         let pad = make_recorded_shadow(&events, PAD_BASE as u64, 0, &[], PAD_GPA, 0xCC);
-        let pad_ptr = pad.as_ptr().addr();
         events.borrow_mut().clear();
 
         let mut state = TestAppState {
@@ -2007,7 +2604,6 @@ mod tests {
                 Some(make_recorded_shadow(&events, pva, off, patch, pgpa, 0x77))
             },
         ));
-        let shared_ptr = state.hooks.shadow(shared_gpa).unwrap().as_ptr().addr();
         let holes_after_mid = state.arena.hole_pairs();
 
         // 2. Reject overlapping patches on either side without leaking arena slots or mutating shadow.
@@ -2086,8 +2682,11 @@ mod tests {
         assert_eq!(state.hooks.shadow_refcount(shared_gpa), 4);
 
         // 6. Remove `va_mid` while siblings remain, then re-hook `va_mid` cleanly.
+        //    The removed stub must be quarantined so immediate re-hook gets a distinct stub VA.
+        let old_mid_stub_va = state.hooks.get(va_mid).unwrap().stub_va;
         assert!(state.hooks.remove(&mut state.arena, va_mid));
         assert_eq!(state.hooks.shadow_refcount(shared_gpa), 3);
+        assert_eq!(state.arena.quarantine_len(), 1);
         assert!(state.hooks.install_with(
             &mut state.arena,
             va_mid,
@@ -2098,34 +2697,625 @@ mod tests {
             |_| shared_gpa,
             |_pva, _pgpa, _off, _patch| panic!("re-hook on live shared page must reuse shadow"),
         ));
+        assert_ne!(
+            state.hooks.get(va_mid).unwrap().stub_va,
+            old_mid_stub_va,
+            "quarantine must prevent immediate reuse of a just-removed trampoline slot"
+        );
         assert_eq!(state.hooks.shadow_refcount(shared_gpa), 4);
 
-        // Confirm `hook_add` was called exactly once across all installs/re-hooks on `shared_gpa`.
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                HookEvent::ShadowCreate {
-                    page_va,
-                    off: 0x100,
-                    patch_len: encode::ABS_JMP_SIZE,
-                    gpa: shared_gpa,
-                },
-                HookEvent::HookAdd(shared_gpa),
-            ]
-        );
+        // Confirm `hook_add` was called ONCE and each of the 5 shared-page updates (va_left,
+        // va_right, va_alias, remove va_mid, re-hook va_mid) ran `HookSwap` cleanly.
+        {
+            let log = events.borrow();
+            let hook_add_count = log
+                .iter()
+                .filter(|e| matches!(e, HookEvent::HookAdd(g) if *g == shared_gpa))
+                .count();
+            let hook_swap_count = log
+                .iter()
+                .filter(|e| matches!(e, HookEvent::HookSwap { target_gpa, .. } if *target_gpa == shared_gpa))
+                .count();
+            let hook_rem_count = log
+                .iter()
+                .filter(|e| matches!(e, HookEvent::HookRemove(_)))
+                .count();
+            assert_eq!(hook_add_count, 1);
+            assert_eq!(hook_swap_count, 5);
+            assert_eq!(hook_rem_count, 0);
+        }
         events.borrow_mut().clear();
 
         // 7. Dropping `TestAppState` with 4 hooks sharing `shared_gpa` must call `HookRemove`
-        //    ONCE for `shared_gpa` and `VirtualFree` ONCE, strictly before `PAD_GPA` teardown.
+        //    ONCE for `shared_gpa` and ONCE for `PAD_GPA` (strictly last), with ZERO VirtualFree!
         drop(state);
         assert_eq!(
             *events.borrow(),
             vec![
                 HookEvent::HookRemove(shared_gpa),
-                HookEvent::VirtualFree(shared_ptr),
                 HookEvent::HookRemove(PAD_GPA),
-                HookEvent::VirtualFree(pad_ptr),
             ]
         );
+    }
+
+    #[test]
+    fn shared_page_swap_publishes_composed_images_via_transient_staging_and_never_virtual_frees_live_backing()
+    {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let control = SwapTestControl::new();
+        let mut arena = make_test_arena(&events, 512);
+        events.borrow_mut().clear();
+
+        let mut hooks = HookManager::new();
+        let page_va: u64 = 0xFFFF_F801_2000_E000;
+        let page_gpa: u64 = 0x0000_0000_EEEE_0000;
+        let va_a: usize = (page_va + 0x080) as usize;
+        let va_b: usize = (page_va + 0x1C0) as usize;
+
+        let mut base_snapshot = [0u8; PAGE_SIZE_USIZE];
+        for (i, b) in base_snapshot.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(73) ^ 0x3C) & 0xFF) as u8;
+        }
+        let read_nops = |_va: u64, out: &mut [u8]| {
+            out.fill(0x90);
+            true
+        };
+
+        // 1. Install Hook A (fast path -> Pad HookSwap + target HookAdd, Ring -1 receives v1).
+        assert!(hooks.install_with(
+            &mut arena,
+            va_a,
+            &[0x90],
+            &[],
+            false,
+            read_nops,
+            |_| page_gpa,
+            |pva, pgpa, off, patch| {
+                Some(make_recorded_shadow_with_control(
+                    &events,
+                    &control,
+                    pva,
+                    off,
+                    patch,
+                    pgpa,
+                    |dst| dst.copy_from_slice(&base_snapshot),
+                ))
+            },
+        ));
+        let bytes_v1 = hooks.shadow(page_gpa).unwrap().as_slice().unwrap().to_vec();
+        let jmp_a = encode::encode_abs_jmp(hooks.get(va_a).unwrap().stub_va);
+        assert_eq!(&bytes_v1[0x080..0x08E], &jmp_a);
+        assert_eq!(control.published_images.borrow().len(), 1);
+        assert_eq!(control.published_images.borrow()[0].0, page_gpa);
+        assert_eq!(control.published_images.borrow()[0].1, bytes_v1);
+
+        // 2. Install sibling Hook B on same page:
+        //    - Ring -1 receives v2 with BOTH Hook A and Hook B patches intact.
+        //    - Transient staging buffer is freed immediately after HookSwap returns.
+        events.borrow_mut().clear();
+        control.published_images.borrow_mut().clear();
+        assert!(hooks.install_with(
+            &mut arena,
+            va_b,
+            &[0x90, 0x90],
+            &[],
+            false,
+            read_nops,
+            |_| page_gpa,
+            |_pva, _pgpa, _off, _patch| panic!("must swap, not create"),
+        ));
+        let bytes_v2 = hooks.shadow(page_gpa).unwrap().as_slice().unwrap().to_vec();
+        let jmp_b = encode::encode_abs_jmp(hooks.get(va_b).unwrap().stub_va);
+        assert_eq!(&bytes_v2[0x080..0x08E], &jmp_a, "sibling Hook A patch must survive swap");
+        assert_eq!(&bytes_v2[0x1C0..0x1CE], &jmp_b);
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 4);
+            assert!(matches!(log[0], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+            assert!(matches!(log[1], HookEvent::FreeStaging(_)));
+            let stg = match log[2] {
+                HookEvent::HookSwap {
+                    target_gpa,
+                    staging_va,
+                    staging_len: 4096,
+                } => {
+                    assert_eq!(target_gpa, page_gpa);
+                    staging_va as usize
+                }
+                ref other => panic!("expected target HookSwap, got {other:?}"),
+            };
+            assert_eq!(log[3], HookEvent::FreeStaging(stg));
+        }
+        {
+            let imgs = control.published_images.borrow();
+            assert_eq!(imgs.len(), 1);
+            assert_eq!(imgs[0].0, page_gpa);
+            assert_eq!(imgs[0].1, bytes_v2);
+        }
+
+        // 3. Remove Hook A while sibling Hook B survives:
+        //    - HookSwap delivers v3 (Hook A restored, Hook B intact), frees transient staging,
+        //      and calls ArenaFree strictly afterward.
+        events.borrow_mut().clear();
+        control.published_images.borrow_mut().clear();
+        let rec_a = hooks.get(va_a).unwrap().clone();
+        let ev_af = Rc::clone(&events);
+        assert!(hooks.remove_with(&mut arena, va_a, move |arena, va, size| {
+            ev_af.borrow_mut().push(HookEvent::ArenaFree {
+                stub_va: va,
+                stub_size: size,
+            });
+            arena.free(va, size);
+        }));
+        let bytes_v3 = hooks.shadow(page_gpa).unwrap().as_slice().unwrap().to_vec();
+        assert_eq!(&bytes_v3[0x080..0x08E], &base_snapshot[0x080..0x08E]);
+        assert_eq!(&bytes_v3[0x1C0..0x1CE], &jmp_b, "surviving Hook B patch must survive swap");
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 3);
+            let stg = match log[0] {
+                HookEvent::HookSwap {
+                    target_gpa,
+                    staging_va,
+                    staging_len: 4096,
+                } => {
+                    assert_eq!(target_gpa, page_gpa);
+                    staging_va as usize
+                }
+                ref other => panic!("expected target HookSwap, got {other:?}"),
+            };
+            assert_eq!(log[1], HookEvent::FreeStaging(stg));
+            assert_eq!(
+                log[2],
+                HookEvent::ArenaFree {
+                    stub_va: rec_a.stub_va,
+                    stub_size: rec_a.stub_size,
+                }
+            );
+        }
+        {
+            let imgs = control.published_images.borrow();
+            assert_eq!(imgs.len(), 1);
+            assert_eq!(imgs[0].0, page_gpa);
+            assert_eq!(imgs[0].1, bytes_v3);
+        }
+
+        // 4. Removing last Hook B calls HookRemove with ZERO VirtualFree of any live shadow backing.
+        events.borrow_mut().clear();
+        assert!(hooks.remove(&mut arena, va_b));
+        assert_eq!(*events.borrow(), vec![HookEvent::HookRemove(page_gpa)]);
+    }
+
+    #[test]
+    fn swap_failures_and_mixed_cross_page_paths_preserve_invariants_and_roll_back_cleanly() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let control = SwapTestControl::new();
+        let pad_control = SwapTestControl::new();
+        let pad = make_recorded_shadow_with_control(
+            &events,
+            &pad_control,
+            PAD_BASE as u64,
+            0,
+            &[],
+            PAD_GPA,
+            |dst| dst.fill(0xCC),
+        );
+        let mut arena = HookArena::from_test_shadow(pad, PAD_BASE, 512);
+        events.borrow_mut().clear();
+
+        let mut hooks = HookManager::new();
+        let page0_va: u64 = 0xFFFF_F801_2000_1000;
+        let page1_va: u64 = 0xFFFF_F801_2000_2000;
+        let page0_gpa: u64 = 0x0000_0000_F111_1000;
+        let page1_gpa: u64 = 0x0000_0000_F111_2000;
+        let va_a: usize = (page0_va + 0x100) as usize;
+        let va_b: usize = (page0_va + 0x200) as usize;
+        let va_c: usize = (page1_va + 0x100) as usize;
+        let va_cross: usize = (page0_va + 0xFF8) as usize;
+        let read_nops = |_va: u64, out: &mut [u8]| {
+            out.fill(0x90);
+            true
+        };
+
+        // 0. Pad `HookSwap` failure rejects install cleanly before target translation/shadowing.
+        pad_control.swap_ok.set(false);
+        assert!(!hooks.install_with(
+            &mut arena,
+            va_a,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |_| panic!("Pad swap failure must abort before translate_page"),
+            |_, _, _, _| panic!("Pad swap failure must abort before create_shadow"),
+        ));
+        assert!(hooks.is_empty());
+        assert_eq!(arena.hole_pairs(), vec![(0, 512)]);
+        pad_control.swap_ok.set(true);
+
+        // Install Hook A on page0.
+        assert!(hooks.install_with(
+            &mut arena,
+            va_a,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |_| page0_gpa,
+            |pva, pgpa, off, patch| {
+                Some(make_recorded_shadow_with_control(
+                    &events,
+                    &control,
+                    pva,
+                    off,
+                    patch,
+                    pgpa,
+                    |dst| dst.fill(0x41),
+                ))
+            },
+        ));
+        let snap_a = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap().to_vec();
+        let holes_after_a = arena.hole_pairs();
+
+        // 1. Single-page `HookSwap` failure on install leaves working image, refcount, and arena intact.
+        control.swap_ok.set(false);
+        events.borrow_mut().clear();
+        assert!(!hooks.install_with(
+            &mut arena,
+            va_b,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |_| page0_gpa,
+            |_pva, _pgpa, _off, _patch| panic!("must attempt swap, not create"),
+        ));
+        assert!(!hooks.is_hooked(va_b));
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 1);
+        assert_eq!(hooks.shadow(page0_gpa).unwrap().as_slice().unwrap(), snap_a.as_slice());
+        assert_eq!(arena.hole_pairs(), holes_after_a);
+        assert_eq!(arena.quarantine_len(), 0);
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 4);
+            assert!(matches!(log[0], HookEvent::HookSwap { target_gpa: PAD_GPA, .. }));
+            assert!(matches!(log[1], HookEvent::FreeStaging(_)));
+            let stg = match log[2] {
+                HookEvent::HookSwap {
+                    target_gpa,
+                    staging_va,
+                    staging_len: 4096,
+                } => {
+                    assert_eq!(target_gpa, page0_gpa);
+                    staging_va as usize
+                }
+                ref other => panic!("expected target HookSwap, got {other:?}"),
+            };
+            assert_eq!(log[3], HookEvent::FreeStaging(stg));
+        }
+
+        // 2. Allow Hook B to install, then fail `HookSwap` during `remove(va_b)`:
+        //    must return `false`, keep `va_b` in `records`, keep working image untouched, and NOT
+        //    free `va_b`'s trampoline slot!
+        control.swap_ok.set(true);
+        assert!(hooks.install_with(
+            &mut arena,
+            va_b,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |_| page0_gpa,
+            |_pva, _pgpa, _off, _patch| panic!("must swap"),
+        ));
+        let snap_ab = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap().to_vec();
+        control.swap_ok.set(false);
+        let free_slot_called = Cell::new(false);
+        assert!(!hooks.remove_with(&mut arena, va_b, |_arena, _va, _sz| {
+            free_slot_called.set(true);
+        }));
+        assert!(!free_slot_called.get(), "failed swap on remove must NOT free trampoline stub");
+        assert!(hooks.is_hooked(va_b));
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 2);
+        assert_eq!(hooks.shadow(page0_gpa).unwrap().as_slice().unwrap(), snap_ab.as_slice());
+
+        // Re-enable swap and remove Hook B cleanly.
+        control.swap_ok.set(true);
+        assert!(hooks.remove(&mut arena, va_b));
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 1);
+
+        // 3. Mixed cross-page install (page0 shared + page1 unshadowed) where `create_shadow(page1)`
+        //    succeeds and `HookSwap(page0)` FAILS -> must unhook newly created page1 (ZERO
+        //    VirtualFree of live backing), leave page0 untouched, and quarantine the stub!
+        let snap_p0_live = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap().to_vec();
+        let q_before = arena.quarantine_len();
+        control.swap_ok.set(false);
+        events.borrow_mut().clear();
+        assert!(!hooks.install_with(
+            &mut arena,
+            va_cross,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |pva| if pva == page0_va { page0_gpa } else { page1_gpa },
+            |pva, pgpa, off, patch| {
+                assert_eq!(pva, page1_va);
+                Some(make_recorded_shadow_with_control(
+                    &events,
+                    &control,
+                    pva,
+                    off,
+                    patch,
+                    pgpa,
+                    |dst| dst.fill(0x42),
+                ))
+            },
+        ));
+        assert!(!hooks.is_hooked(va_cross));
+        assert_eq!(hooks.shadow_page_count(), 1);
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 1);
+        assert_eq!(
+            hooks.shadow(page0_gpa).unwrap().as_slice().unwrap(),
+            snap_p0_live.as_slice()
+        );
+        assert_eq!(arena.quarantine_len(), q_before + 1);
+        {
+            let log = events.borrow();
+            assert!(log.iter().any(|e| *e == HookEvent::HookAdd(page1_gpa)));
+            assert!(log.iter().any(|e| *e == HookEvent::HookRemove(page1_gpa)));
+        }
+
+        // 4. Mixed cross-page install succeeds (page0 shared + page1 unshadowed), then test mixed
+        //    cross-page remove failure (`HookSwap(page0)` fails -> page1 NOT unhooked!), followed
+        //    by successful mixed remove (swaps page0 + unhooks page1 with ZERO live VirtualFree).
+        control.swap_ok.set(true);
+        assert!(hooks.install_with(
+            &mut arena,
+            va_cross,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |pva| if pva == page0_va { page0_gpa } else { page1_gpa },
+            |pva, pgpa, off, patch| {
+                Some(make_recorded_shadow_with_control(
+                    &events,
+                    &control,
+                    pva,
+                    off,
+                    patch,
+                    pgpa,
+                    |dst| dst.fill(0x42),
+                ))
+            },
+        ));
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 2);
+        assert_eq!(hooks.shadow_refcount(page1_gpa), 1);
+
+        control.swap_ok.set(false);
+        assert!(!hooks.remove(&mut arena, va_cross));
+        assert!(hooks.is_hooked(va_cross));
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 2);
+        assert_eq!(hooks.shadow_refcount(page1_gpa), 1);
+
+        control.swap_ok.set(true);
+        events.borrow_mut().clear();
+        assert!(hooks.remove(&mut arena, va_cross));
+        assert_eq!(hooks.shadow_refcount(page0_gpa), 1);
+        assert_eq!(hooks.shadow_refcount(page1_gpa), 0);
+        {
+            let log = events.borrow();
+            assert_eq!(log.len(), 3);
+            let stg = match log[0] {
+                HookEvent::HookSwap {
+                    target_gpa,
+                    staging_va,
+                    staging_len: 4096,
+                } => {
+                    assert_eq!(target_gpa, page0_gpa);
+                    staging_va as usize
+                }
+                ref other => panic!("expected page0 HookSwap, got {other:?}"),
+            };
+            assert_eq!(log[1], HookEvent::FreeStaging(stg));
+            assert_eq!(log[2], HookEvent::HookRemove(page1_gpa));
+        }
+
+        // 5. Dual-shared cross-page `HookSwapPair` failure on install and remove leaves both
+        //    working images untouched and never frees any live page or trampoline slot.
+        assert!(hooks.install_with(
+            &mut arena,
+            va_c,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |_| page1_gpa,
+            |pva, pgpa, off, patch| {
+                Some(make_recorded_shadow_with_control(
+                    &events,
+                    &control,
+                    pva,
+                    off,
+                    patch,
+                    pgpa,
+                    |dst| dst.fill(0x43),
+                ))
+            },
+        ));
+        let snap0_dual = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap().to_vec();
+        let snap1_dual = hooks.shadow(page1_gpa).unwrap().as_slice().unwrap().to_vec();
+
+        control.swap_pair_ok.set(false);
+        assert!(!hooks.install_with(
+            &mut arena,
+            va_cross,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |pva| if pva == page0_va { page0_gpa } else { page1_gpa },
+            |_pva, _pgpa, _off, _patch| panic!("must use HookSwapPair"),
+        ));
+        assert!(!hooks.is_hooked(va_cross));
+        assert_eq!(hooks.shadow(page0_gpa).unwrap().as_slice().unwrap(), snap0_dual.as_slice());
+        assert_eq!(hooks.shadow(page1_gpa).unwrap().as_slice().unwrap(), snap1_dual.as_slice());
+
+        // Succeed on dual-shared install, then fail `HookSwapPair` on remove -> leaves both intact!
+        control.swap_pair_ok.set(true);
+        assert!(hooks.install_with(
+            &mut arena,
+            va_cross,
+            &[],
+            &[],
+            false,
+            read_nops,
+            |pva| if pva == page0_va { page0_gpa } else { page1_gpa },
+            |_pva, _pgpa, _off, _patch| panic!("must use HookSwapPair"),
+        ));
+        let snap0_with_cross = hooks.shadow(page0_gpa).unwrap().as_slice().unwrap().to_vec();
+        let snap1_with_cross = hooks.shadow(page1_gpa).unwrap().as_slice().unwrap().to_vec();
+        control.swap_pair_ok.set(false);
+        assert!(!hooks.remove(&mut arena, va_cross));
+        assert!(hooks.is_hooked(va_cross));
+        assert_eq!(
+            hooks.shadow(page0_gpa).unwrap().as_slice().unwrap(),
+            snap0_with_cross.as_slice()
+        );
+        assert_eq!(
+            hooks.shadow(page1_gpa).unwrap().as_slice().unwrap(),
+            snap1_with_cross.as_slice()
+        );
+
+        // Re-enable pair swap and verify clean removal delivers exact restored images to Ring -1.
+        control.swap_pair_ok.set(true);
+        control.published_images.borrow_mut().clear();
+        assert!(hooks.remove(&mut arena, va_cross));
+        {
+            let imgs = control.published_images.borrow();
+            assert_eq!(imgs.len(), 2);
+            assert_eq!(imgs[0].0, page0_gpa);
+            assert_eq!(imgs[0].1, snap0_dual);
+            assert_eq!(imgs[1].0, page1_gpa);
+            assert_eq!(imgs[1].1, snap1_dual);
+        }
+    }
+
+    #[test]
+    fn collect_stub_bytes_distinguishes_missing_boot_key_from_size_overflow() {
+        let orig = [0x90u8; encode::ABS_JMP_SIZE];
+        let return_va: usize = 0xFFFF_F801_2000_1210;
+
+        // 1. `monitor = true` with no active boot key returns `MissingBootKey` with a clear
+        //    missing-key diagnostic (never misreported as "stub size overflow").
+        let missing = crate::hypercall::with_test_key(None, || {
+            super::collect_stub_bytes(&[0x90], &orig, &[0x90], return_va, true)
+        });
+        assert_eq!(missing, Err(super::StubBuildError::MissingBootKey));
+        let msg = super::StubBuildError::MissingBootKey.log_message();
+        assert!(
+            msg.contains("boot key"),
+            "missing-key diagnostic should mention boot key: {msg}"
+        );
+        assert!(
+            !msg.contains("overflow"),
+            "missing-key diagnostic must not misreport size overflow: {msg}"
+        );
+
+        // 2. Size overflow remains distinct and reports "stub size overflow".
+        assert_eq!(super::checked_stub_size(usize::MAX, 0, 0, false), None);
+        assert_eq!(
+            super::checked_stub_size(usize::MAX - encode::ABS_JMP_SIZE, 0, 0, true),
+            None
+        );
+        assert_eq!(
+            super::StubBuildError::SizeOverflow.log_message(),
+            "hook::install: stub size overflow"
+        );
+
+        // 3. `monitor = false` does not require an active key, and `monitor = true` succeeds once
+        //    an active key is present.
+        let no_mon = crate::hypercall::with_test_key(None, || {
+            super::collect_stub_bytes(&[], &orig, &[], return_va, false)
+        });
+        assert!(no_mon.is_ok());
+
+        let with_mon = crate::hypercall::with_test_key(Some(0x0000_B4E1_92D3_47A5), || {
+            super::collect_stub_bytes(&[], &orig, &[], return_va, true)
+        });
+        assert!(with_mon.is_ok());
+
+        // 4. `install_with(..., monitor = true)` without an active boot key fails cleanly without
+        //    mutating `hooks` or `arena`.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut arena = make_test_arena(&events, 256);
+        let mut hooks = HookManager::new();
+        let ok = crate::hypercall::with_test_key(None, || {
+            hooks.install_with(
+                &mut arena,
+                0xFFFF_F801_2000_4200,
+                &[],
+                &[],
+                true,
+                |_va, out| {
+                    out.fill(0x90);
+                    true
+                },
+                |_page_va| panic!("missing boot key must fail before translate_page"),
+                |_page_va, _page_gpa, _off, _patch| {
+                    panic!("missing boot key must fail before create_shadow")
+                },
+            )
+        });
+        assert!(!ok);
+        assert!(hooks.is_empty());
+        assert_eq!(arena.hole_pairs(), vec![(0, 256)]);
+        assert_eq!(arena.quarantine_len(), 0);
+    }
+
+    #[test]
+    fn install_and_remove_churn_on_tight_arena_evicts_quarantine_fifo_instead_of_wedging() {
+        // Each plain NOP-prologue hook (`pre = &[]`, `post = &[]`, `monitor = false`) needs
+        // exactly 14 (orig) + 14 (abs_jmp) = 28 bytes. A 112-byte arena fits exactly 4 hooks
+        // (< DEFAULT_QUARANTINE_LEN = 8), so 4 install+remove cycles fill quarantine completely.
+        // Further installs MUST succeed by FIFO-evicting the oldest quarantined slot.
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut arena = make_test_arena(&events, 112);
+        let mut hooks = HookManager::new();
+        let target_va: usize = 0xFFFF_F801_2000_F100;
+        let target_gpa: u64 = 0x0000_0000_5555_F000;
+
+        let mut observed_stub_vas = Vec::new();
+        for iter in 0..12 {
+            assert!(
+                hooks.install_with(
+                    &mut arena,
+                    target_va,
+                    &[],
+                    &[],
+                    false,
+                    |_va, out| {
+                        out.fill(0x90);
+                        true
+                    },
+                    |_page_va| target_gpa,
+                    |pva, pgpa, off, patch| {
+                        Some(make_recorded_shadow(&events, pva, off, patch, pgpa, 0x90))
+                    },
+                ),
+                "install iteration {iter} must not fail due to un-evicted quarantine"
+            );
+            let stub_va = hooks.get(target_va).expect("installed").stub_va;
+            observed_stub_vas.push(stub_va);
+            assert!(hooks.remove(&mut arena, target_va));
+        }
+
+        // Slots cycle strictly FIFO across the 4 x 28-byte offsets (`0, 28, 56, 84`).
+        for (i, &va) in observed_stub_vas.iter().enumerate() {
+            assert_eq!(va, PAD_BASE + (i % 4) * 28, "iteration {i}");
+        }
+        assert!(hooks.is_empty());
+        assert_eq!(arena.quarantine_len(), 4);
     }
 }

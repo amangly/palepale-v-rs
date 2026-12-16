@@ -6,7 +6,7 @@ use crate::{
 };
 use core::{
     ptr::{self, NonNull},
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 use shared::{boot_info::BootInfo, heap::HVA_HEAP_PAGE_COUNT, identity_map::hva_identity_map_base};
 
@@ -25,6 +25,7 @@ struct PageState {
 }
 
 static ARENA_BASE: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+static RESERVED_PAGES: AtomicUsize = AtomicUsize::new(0);
 static PAGE_MTX: SpinLock<PageState> = SpinLock::new(PageState {
     free: Bitset::new(),
     reserved: 0,
@@ -106,6 +107,7 @@ pub unsafe fn init_mapped(base: *mut u8, size: usize, reserved: usize) -> Result
         state.free.reset(index);
     }
     state.reserved = reserved;
+    RESERVED_PAGES.store(reserved, Ordering::Release);
     ARENA_BASE.store(base, Ordering::Release);
     Ok(())
 }
@@ -123,6 +125,19 @@ pub fn index_of(p: *const u8) -> Option<usize> {
     index_from_base(ARENA_BASE.load(Ordering::Acquire), p)
 }
 
+/// Returns `true` iff `p` is a 4 KiB-aligned pointer inside the allocatable (non-reserved)
+/// portion of this allocator's arena (`reserved <= index < HVA_HEAP_PAGE_COUNT`).
+///
+/// Lock-free and reads no pointee.
+#[must_use]
+pub fn is_freeable_page(p: *const u8) -> bool {
+    let base = ARENA_BASE.load(Ordering::Acquire);
+    let Some(index) = index_from_base(base, p) else {
+        return false;
+    };
+    p.addr().is_multiple_of(PAGE_SIZE) && index >= RESERVED_PAGES.load(Ordering::Acquire)
+}
+
 /// Number of currently free 4 KiB pages. Acquires `PAGE_MTX` and is not NMI-safe.
 pub fn free_count() -> usize {
     PAGE_MTX.lock().free.count()
@@ -130,12 +145,25 @@ pub fn free_count() -> usize {
 
 /// Allocate and zero a contiguous run. This lock-taking operation is not NMI-safe.
 pub fn alloc(n: usize) -> Option<NonNull<u8>> {
+    alloc_with_reserve(n, 0)
+}
+
+/// Allocate and zero a contiguous run of `n` pages ONLY if at least `min_free_after` free pages
+/// remain in the arena after the allocation succeeds (checked atomically under `PAGE_MTX`).
+///
+/// Used for Ring -1-owned SLAT shadow-page backing so hook shadow allocations can never starve
+/// page-split PT or slab allocations. This lock-taking operation is not NMI-safe.
+pub fn alloc_with_reserve(n: usize, min_free_after: usize) -> Option<NonNull<u8>> {
     if n == 0 || n > HVA_HEAP_PAGE_COUNT {
         return None;
     }
+    let min_required = n.checked_add(min_free_after)?;
     let mut state = PAGE_MTX.lock();
     let base = ARENA_BASE.load(Ordering::Acquire);
     if base.is_null() {
+        return None;
+    }
+    if state.free.count() < min_required {
         return None;
     }
     let start = state.free.find_first_run(n);
@@ -197,6 +225,7 @@ pub(crate) mod test_support {
             {
                 let mut state = PAGE_MTX.lock();
                 ARENA_BASE.store(ptr::null_mut(), Ordering::Release);
+                RESERVED_PAGES.store(0, Ordering::Release);
                 state.free.reset_all();
                 state.reserved = 0;
             }
@@ -710,6 +739,7 @@ mod tests {
                 // SAFETY: `first_usable` has provenance for the full contiguous arena;
                 // subtracting 1 or 2 pages stays inside the reserved prefix `[0, 2)`.
                 let reserved_ptr = unsafe { first_usable.as_ptr().sub(offset_pages * PAGE_SIZE) };
+                assert!(!is_freeable_page(reserved_ptr));
                 let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // SAFETY: not in NMI; reserved-prefix pointers deterministically panic
                     // before mutating the bitmap and without dereferencing.
@@ -733,6 +763,9 @@ mod tests {
             }
 
             assert_eq!(free_count(), HVA_HEAP_PAGE_COUNT - 3);
+            assert!(is_freeable_page(first_usable.as_ptr()));
+            assert!(!is_freeable_page(first_usable.as_ptr().wrapping_add(1)));
+            assert!(!is_freeable_page(ptr::null()));
             // SAFETY: `first_usable` is the sole live one-page allocation owned by this test.
             unsafe {
                 free(first_usable.as_ptr(), 1);
@@ -743,6 +776,76 @@ mod tests {
         // on normal return or unwind, and no allocator access occurs outside it.
         unsafe {
             with_reserved(2, run);
+        }
+    }
+
+    #[test]
+    fn alloc_with_reserve_enforces_watermark_without_starving_regular_alloc() {
+        const RESERVE: usize = 256;
+
+        // Uninitialized arena rejects cleanly without panic.
+        {
+            let _serial = test_support::SERIAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(ARENA_BASE.load(Ordering::Acquire).is_null());
+            assert!(alloc_with_reserve(1, RESERVE).is_none());
+            assert!(alloc_with_reserve(1, usize::MAX).is_none());
+        }
+
+        // Arena with exactly `RESERVE + 2` free pages: two 1-page reserve allocations succeed,
+        // third fails at exact watermark `RESERVE`, while unrestricted `alloc(1)` still succeeds
+        // for page-split PT allocations.
+        let reserved = HVA_HEAP_PAGE_COUNT - (RESERVE + 2);
+        let run = || {
+            assert_eq!(free_count(), RESERVE + 2);
+            assert!(alloc_with_reserve(0, RESERVE).is_none());
+            assert!(alloc_with_reserve(1, usize::MAX).is_none());
+            assert!(alloc_with_reserve(3, RESERVE).is_none());
+
+            let p1 = alloc_with_reserve(1, RESERVE).expect("free=258 -> 257 >= 256");
+            assert_eq!(free_count(), RESERVE + 1);
+            // SAFETY: `p1` is exclusively owned, zeroed 4 KiB page.
+            unsafe {
+                assert!(core::slice::from_raw_parts(p1.as_ptr(), PAGE_SIZE).iter().all(|&b| b == 0));
+                p1.as_ptr().write_bytes(0x5A, PAGE_SIZE);
+            }
+
+            let p2 = alloc_with_reserve(1, RESERVE).expect("free=257 -> 256 >= 256");
+            assert_eq!(free_count(), RESERVE);
+            assert_ne!(p1, p2);
+
+            // At exact watermark (`free_count == 256`), reserve-guarded allocation MUST fail.
+            assert!(alloc_with_reserve(1, RESERVE).is_none());
+            assert_eq!(free_count(), RESERVE);
+
+            // Unrestricted `alloc(1)` (used by SLAT page splits and slab refills) MUST still draw
+            // from the reserved watermark pages cleanly.
+            let pt_page = alloc(1).expect("unrestricted alloc must still succeed inside reserve");
+            assert_eq!(free_count(), RESERVE - 1);
+            assert!(alloc_with_reserve(1, RESERVE).is_none());
+
+            // Freeing `pt_page` and `p1` restores `free_count == RESERVE + 1`, allowing reserve alloc
+            // again and re-zeroing the freed page.
+            // SAFETY: `pt_page` and `p1` are exclusively owned 1-page allocations.
+            unsafe {
+                free(pt_page.as_ptr(), 1);
+                free(p1.as_ptr(), 1);
+            }
+            assert_eq!(free_count(), RESERVE + 1);
+            let p3 = alloc_with_reserve(1, RESERVE).expect("free=257 -> 256 succeeds after free");
+            assert_eq!(p3, p1);
+            // SAFETY: `p3` is exclusively owned and freshly re-zeroed.
+            unsafe {
+                assert!(core::slice::from_raw_parts(p3.as_ptr(), PAGE_SIZE).iter().all(|&b| b == 0));
+                free(p3.as_ptr(), 1);
+                free(p2.as_ptr(), 1);
+            }
+            assert_eq!(free_count(), RESERVE + 2);
+        };
+        // SAFETY: serialized single-threaded test; no pointers escape the closure.
+        unsafe {
+            with_reserved(reserved, run);
         }
     }
 }

@@ -6,13 +6,13 @@
 //!
 //! # Scope, Physical-Address Schema, & Publication Contract (`docs/PORTING.md` §5 #10, #11, #36, #37, #62)
 //!
-//! - **Conservative non-reclamation for [`merge`] (`docs/PORTING.md` §5 #10, #62):** [`merge`]
+//! - **Deferred reclamation for [`merge`] (`docs/PORTING.md` §5 #10, #62):** [`merge`]
 //!   replaces a 4 KiB page-table PDE with a 2 MiB large PDE via one aligned `AtomicU64`
 //!   `Release` store and reports the retired page-table HPA plus whether it belongs to the
 //!   attachment page-allocator arena via [`MergeOutcome`]. It deliberately never calls
-//!   `mem::alloc::page::free` because remote SLAT cache flush broadcasts are asynchronous and
-//!   unacknowledged, eliminating the cross-vCPU UAF window without introducing locks,
-//!   allocations, or completion waits into the NMI handler.
+//!   `mem::alloc::page::free` inline; callers (`slat::hook::remove`) broadcast a bounded
+//!   epoch-tracked SLAT shootdown (`slat::hook::cache::flush_all`) and reclaim heap-owned
+//!   frames only once `min_acked_epoch() >= retire_epoch`.
 //! - **Below-48-bit physical address schema:** All paging/SLAT PFN fields declared in `crates/ia32`
 //!   encode only physical address bits below bit 48 (`[47:12]` 36-bit 4 KiB PFN, `[47:21]` 27-bit
 //!   2 MiB PFN, `[47:30]` 18-bit 1 GiB PFN). This port does **not** claim 52-bit HPA support.
@@ -367,10 +367,10 @@ pub unsafe fn find_split_leaf(slat_cr3: Cr3, gpa: PhysAddr) -> *mut SlatPte {
 /// Result of attempting to merge a 4 KiB SLAT page table back into a 2 MiB large PDE
 /// (`docs/PORTING.md` §5 #10, #62).
 ///
-/// Under the bounded §5 #62 conservative non-reclamation rule, [`merge`] never calls
-/// `mem::alloc::page::free` on a retired page-table frame; instead it reports the replaced
+/// [`merge`] never calls `mem::alloc::page::free` inline; instead it reports the replaced
 /// page table's physical address and whether that frame resides inside the attachment's
-/// page-allocator arena.
+/// page-allocator arena so callers (`slat::hook::remove`) can defer reclamation until after
+/// cross-vCPU shootdown acknowledgement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergeOutcome {
     /// `true` if the target PDE is now a 2 MiB large entry or was already non-present / 2 MiB
@@ -3815,6 +3815,7 @@ mod tests {
                             gpa: make_gpa(0, 0, 2, 100, 0),
                             original_hpa: 0x0406_4000,
                             shadow_hpa: 0x0900_0000,
+                            shadow_owned: false,
                         }),
                         Ok(())
                     );

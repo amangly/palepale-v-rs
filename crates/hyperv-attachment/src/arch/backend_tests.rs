@@ -26,10 +26,14 @@ use super::intel::{
 };
 use super::{
     Arch, ArchBackend, SlatEntry, SlatLargeEntry, SlatPde, SlatPde2Mb, SlatPdpte, SlatPdpte1Gb,
-    SlatPml4e, SlatPte, current, flush_slat_cache as arch_flush_slat_cache, init as arch_init,
-    slat_init_merge_pde, slat_init_split_pde, slat_init_split_pte, slat_is_large, slat_is_present,
-    slat_perm, slat_set_perm, slat_set_table_pde, slat_set_table_pdpte,
+    SlatPml4e, SlatPte, current, flush_slat_both as arch_flush_slat_both,
+    flush_slat_cache as arch_flush_slat_cache,
+    flush_slat_on_root_switch as arch_flush_slat_on_root_switch,
+    flush_slat_single as arch_flush_slat_single, init as arch_init, slat_init_merge_pde,
+    slat_init_split_pde, slat_init_split_pte, slat_is_large, slat_is_present, slat_perm,
+    slat_set_perm, slat_set_table_pde, slat_set_table_pdpte,
 };
+use amd_test_support::AmdGlobalsGuard;
 use core::any::TypeId;
 use core::cell::UnsafeCell;
 use core::mem::{MaybeUninit, size_of};
@@ -38,77 +42,14 @@ use ia32::cr::Cr3;
 use ia32::ept::{EptPde, EptPde2Mb, EptPdpte, EptPdpte1Gb, EptPml4e, EptPte};
 use ia32::paging::{Pde2Mb64, Pde64, Pdpte1Gb64, Pdpte64, Pml4e64, Pte64};
 use ia32::vmx::{
-    InterruptionType, InveptDescriptor, InveptType, VMX_EXIT_REASON_EPT_VIOLATION,
-    VMX_EXIT_REASON_EXCEPTION_OR_NMI, VMX_EXIT_REASON_EXECUTE_CPUID, VmexitInterruptInformation,
-    VmxExitQualificationEptViolation,
+    InterruptionType, InveptDescriptor, InveptType, VMCS_GUEST_SS_ACCESS_RIGHTS,
+    VMX_EXIT_REASON_EPT_VIOLATION, VMX_EXIT_REASON_EXCEPTION_OR_NMI,
+    VMX_EXIT_REASON_EXECUTE_CPUID, VmexitInterruptInformation, VmxExitQualificationEptViolation,
 };
+use intel_test_support::IntelGlobalsGuard;
 use shared::boot_info::BootInfo;
 use shared::guest_regs::GuestRegs;
-use std::sync::{Mutex, MutexGuard};
 use std::vec::Vec;
-
-static AMD_GLOBALS_TEST_LOCK: Mutex<()> = Mutex::new(());
-static INTEL_GLOBALS_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-struct AmdGlobalsGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl AmdGlobalsGuard {
-    fn acquire() -> Self {
-        let lock = AMD_GLOBALS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Assert clean zero-initialized entry state BEFORE installing the teardown guard so
-        // leaked global state is never silently masked before failing.
-        // SAFETY: `lock` serializes all host-test access to `VMCB_GADGET` and `FLUSH_BY_ASID`.
-        assert_eq!(
-            unsafe { amd_test_support::read_gadget() },
-            [0u8; VMCB_GADGET_SIZE],
-            "VMCB_GADGET must be clean/zeroed on fixture entry"
-        );
-        assert!(
-            !amd_test_support::read_flush_by_asid(),
-            "FLUSH_BY_ASID must be false on fixture entry"
-        );
-        Self { _lock: lock }
-    }
-}
-
-impl Drop for AmdGlobalsGuard {
-    fn drop(&mut self) {
-        // SAFETY: Rust runs `Drop::drop` strictly before dropping struct fields, so `self._lock`
-        // remains held across this teardown write (including during unwind) and is released only
-        // after `VMCB_GADGET` and `FLUSH_BY_ASID` are restored to their clean defaults.
-        unsafe { amd_test_support::reset_gadget() };
-        amd_test_support::reset_flush_by_asid();
-    }
-}
-
-struct IntelGlobalsGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl IntelGlobalsGuard {
-    fn acquire() -> Self {
-        let lock = INTEL_GLOBALS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        assert!(
-            !intel_test_support::read_single_context_invept(),
-            "SINGLE_CONTEXT_INVEPT must be false on fixture entry"
-        );
-        Self { _lock: lock }
-    }
-}
-
-impl Drop for IntelGlobalsGuard {
-    fn drop(&mut self) {
-        // `Drop::drop` runs before `_lock` drops, keeping `SINGLE_CONTEXT_INVEPT` serialized
-        // across normal exit and panic unwind.
-        intel_test_support::reset_single_context_invept();
-    }
-}
 
 fn zeroed_vmcb() -> Vmcb {
     Vmcb {
@@ -130,7 +71,9 @@ fn zeroed_vmcb() -> Vmcb {
             pad_seven: [0; 0x330],
         },
         save_state: VmcbSaveState {
-            pad_one: [0; 0x150],
+            pad_one: [0; 0xCB],
+            cpl: 0,
+            pad_after_cpl: [0; 0x84],
             cr3: 0,
             pad_two: [0; 0x20],
             rip: 0,
@@ -2696,7 +2639,7 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
     assert_eq!(Amd::tlb_flush_control(), TlbControl::FLUSH_ENTIRE_TLB);
 
     // 4. Bounded native-only non-invoked function-pointer retention block pinning the real
-    //    hardware `init` / `flush_slat_cache` / `cpuid` entrypoints without invoking Ring 0
+    //    hardware `init` / `flush_slat_*` / `cpuid` entrypoints without invoking Ring 0
     //    `rdmsr`, Ring -1 `invept`, or `VMCB_GADGET` on host.
     #[cfg(not(miri))]
     {
@@ -2705,8 +2648,26 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
         let amd_init_fn: unsafe fn(&BootInfo) = Amd::init;
         let amd_trait_init_fn: unsafe fn(&BootInfo) = <Amd as ArchBackend>::init;
         let active_init_fn: unsafe fn(&BootInfo) = arch_init;
+        let intel_root_switch_fn: unsafe fn() = Intel::flush_slat_on_root_switch;
+        let intel_trait_root_switch_fn: unsafe fn() =
+            <Intel as ArchBackend>::flush_slat_on_root_switch;
+        let intel_single_fn: unsafe fn(Cr3) = Intel::flush_slat_single;
+        let intel_trait_single_fn: unsafe fn(Cr3) = <Intel as ArchBackend>::flush_slat_single;
+        let intel_both_fn: unsafe fn() = Intel::flush_slat_both;
+        let intel_trait_both_fn: unsafe fn() = <Intel as ArchBackend>::flush_slat_both;
         let intel_flush_fn: unsafe fn() = Intel::flush_slat_cache;
+        let intel_trait_flush_fn: unsafe fn() = <Intel as ArchBackend>::flush_slat_cache;
+        let amd_root_switch_fn: unsafe fn() = Amd::flush_slat_on_root_switch;
+        let amd_trait_root_switch_fn: unsafe fn() = <Amd as ArchBackend>::flush_slat_on_root_switch;
+        let amd_single_fn: unsafe fn(Cr3) = Amd::flush_slat_single;
+        let amd_trait_single_fn: unsafe fn(Cr3) = <Amd as ArchBackend>::flush_slat_single;
+        let amd_both_fn: unsafe fn() = Amd::flush_slat_both;
+        let amd_trait_both_fn: unsafe fn() = <Amd as ArchBackend>::flush_slat_both;
         let amd_flush_fn: unsafe fn() = Amd::flush_slat_cache;
+        let amd_trait_flush_fn: unsafe fn() = <Amd as ArchBackend>::flush_slat_cache;
+        let active_root_switch_fn: unsafe fn() = arch_flush_slat_on_root_switch;
+        let active_single_fn: unsafe fn(Cr3) = arch_flush_slat_single;
+        let active_both_fn: unsafe fn() = arch_flush_slat_both;
         let active_flush_fn: unsafe fn() = arch_flush_slat_cache;
         let amd_cpuid_fn: fn(u32) -> CpuidRegs = Amd::cpuid;
 
@@ -2716,10 +2677,410 @@ fn init_wrappers_update_and_preserve_state_without_hardware_exec() {
             core::hint::black_box(amd_init_fn as *const ()),
             core::hint::black_box(amd_trait_init_fn as *const ()),
             core::hint::black_box(active_init_fn as *const ()),
+            core::hint::black_box(intel_root_switch_fn as *const ()),
+            core::hint::black_box(intel_trait_root_switch_fn as *const ()),
+            core::hint::black_box(intel_single_fn as *const ()),
+            core::hint::black_box(intel_trait_single_fn as *const ()),
+            core::hint::black_box(intel_both_fn as *const ()),
+            core::hint::black_box(intel_trait_both_fn as *const ()),
             core::hint::black_box(intel_flush_fn as *const ()),
+            core::hint::black_box(intel_trait_flush_fn as *const ()),
+            core::hint::black_box(amd_root_switch_fn as *const ()),
+            core::hint::black_box(amd_trait_root_switch_fn as *const ()),
+            core::hint::black_box(amd_single_fn as *const ()),
+            core::hint::black_box(amd_trait_single_fn as *const ()),
+            core::hint::black_box(amd_both_fn as *const ()),
+            core::hint::black_box(amd_trait_both_fn as *const ()),
             core::hint::black_box(amd_flush_fn as *const ()),
+            core::hint::black_box(amd_trait_flush_fn as *const ()),
+            core::hint::black_box(active_root_switch_fn as *const ()),
+            core::hint::black_box(active_single_fn as *const ()),
+            core::hint::black_box(active_both_fn as *const ()),
             core::hint::black_box(active_flush_fn as *const ()),
             core::hint::black_box(amd_cpuid_fn as *const ()),
+        ] {
+            assert!(!ptr.is_null());
+        }
+    }
+}
+
+#[test]
+fn intel_flush_split_root_switch_noop_single_context_and_both_mutation() {
+    const HV_EPTP: Cr3 = Cr3::from_raw(0x0000_0001_2345_601E);
+    const SH_EPTP: Cr3 = Cr3::from_raw(0x0000_0009_8765_401E);
+    const ZERO_CR3: Cr3 = Cr3::from_raw(0);
+
+    // 1. Const & runtime flush planning for root-switch, single-root, and both-root primitives.
+    const PLAN_SWITCH: InveptPlan = Intel::plan_slat_root_switch();
+    const PLAN_SINGLE_SH: InveptPlan = Intel::plan_slat_single_flush(true, SH_EPTP);
+    const PLAN_SINGLE_ZERO: InveptPlan = Intel::plan_slat_single_flush(true, ZERO_CR3);
+    const PLAN_SINGLE_FALLBACK: InveptPlan = Intel::plan_slat_single_flush(false, SH_EPTP);
+    const PLAN_SINGLE_FALLBACK_ZERO: InveptPlan = Intel::plan_slat_single_flush(false, ZERO_CR3);
+    const PLAN_BOTH: InveptPlan = Intel::plan_slat_flush(true, HV_EPTP, SH_EPTP);
+
+    const _: () = {
+        assert!(matches!(PLAN_SWITCH, InveptPlan::None));
+        assert!(matches!(
+            PLAN_SINGLE_SH,
+            InveptPlan::Single(InveptDescriptor {
+                ept_pointer: 0x0000_0009_8765_401E,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_SINGLE_ZERO,
+            InveptPlan::AllContext(InveptDescriptor {
+                ept_pointer: 0,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_SINGLE_FALLBACK,
+            InveptPlan::AllContext(InveptDescriptor {
+                ept_pointer: 0,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_SINGLE_FALLBACK_ZERO,
+            InveptPlan::AllContext(InveptDescriptor {
+                ept_pointer: 0,
+                reserved: 0
+            })
+        ));
+        assert!(matches!(
+            PLAN_BOTH,
+            InveptPlan::Both(
+                InveptDescriptor {
+                    ept_pointer: 0x0000_0001_2345_601E,
+                    reserved: 0
+                },
+                InveptDescriptor {
+                    ept_pointer: 0x0000_0009_8765_401E,
+                    reserved: 0
+                }
+            )
+        ));
+    };
+
+    assert_eq!(PLAN_SWITCH, InveptPlan::None);
+
+    // 2. Real hardware no-op entrypoints execute zero privileged instructions (safe on host/Miri).
+    // SAFETY: `Intel::flush_slat_on_root_switch` is a pure no-op issuing zero VMX instructions.
+    unsafe {
+        Intel::flush_slat_on_root_switch();
+        <Intel as ArchBackend>::flush_slat_on_root_switch();
+        #[cfg(feature = "intel")]
+        arch_flush_slat_on_root_switch();
+    }
+
+    // 3. End-to-end stateful dispatch across all three primitives before init, with bit 25 set,
+    //    and with bit 25 clear.
+    let _intel_guard = IntelGlobalsGuard::acquire();
+    let default_bi = BootInfo::default();
+
+    let record_root_switch = || -> Vec<(InveptType, InveptDescriptor)> {
+        let mut calls = Vec::new();
+        Intel::flush_slat_on_root_switch_with(|ty, desc| calls.push((ty, *desc)));
+        calls
+    };
+    let record_single = |root: Cr3| -> Vec<(InveptType, InveptDescriptor)> {
+        let mut calls = Vec::new();
+        Intel::flush_slat_single_with(root, |ty, desc| calls.push((ty, *desc)));
+        calls
+    };
+    let record_both = |hv: Cr3, sh: Cr3| -> Vec<(InveptType, InveptDescriptor)> {
+        let mut calls = Vec::new();
+        Intel::flush_slat_both_with(hv, sh, |ty, desc| calls.push((ty, *desc)));
+        calls
+    };
+
+    // Before init (single-context unsupported): pure switch STILL performs zero INVEPT;
+    // single and both fall back safely to AllContext.
+    assert!(record_root_switch().is_empty());
+    assert_eq!(
+        record_single(SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+    assert_eq!(
+        record_both(HV_EPTP, SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+
+    // Init with single-context INVEPT supported (bit 25 = 1).
+    Intel::init_with(
+        &default_bi,
+        || CPUID_01_ECX_VMX,
+        |msr| match msr {
+            IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+            IA32_VMX_PROCBASED_CTLS2 => IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+            IA32_VMX_EPT_VPID_CAP => IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT,
+            _ => 0,
+        },
+    );
+    assert!(Intel::single_context_invept_supported());
+
+    // Pure switch performs ZERO INVEPT.
+    assert!(record_root_switch().is_empty());
+
+    // Single-root flush performs EXACTLY ONE SingleContext(SHADOW) (never flushes HYPERV).
+    assert_eq!(
+        record_single(SH_EPTP),
+        [(
+            InveptType::SingleContext,
+            InveptDescriptor::new(SH_EPTP.raw())
+        )]
+    );
+    // Single-root flush with zero EPTP falls back safely to AllContext.
+    assert_eq!(
+        record_single(ZERO_CR3),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+
+    // Mutation flush (`flush_slat_both_with` & `flush_slat_cache_with`) still flushes BOTH roots.
+    assert_eq!(
+        record_both(HV_EPTP, SH_EPTP),
+        [
+            (
+                InveptType::SingleContext,
+                InveptDescriptor::new(HV_EPTP.raw())
+            ),
+            (
+                InveptType::SingleContext,
+                InveptDescriptor::new(SH_EPTP.raw())
+            ),
+        ]
+    );
+    let mut cache_alias_calls = Vec::new();
+    Intel::flush_slat_cache_with(HV_EPTP, SH_EPTP, |ty, desc| {
+        cache_alias_calls.push((ty, *desc))
+    });
+    assert_eq!(cache_alias_calls, record_both(HV_EPTP, SH_EPTP));
+
+    // Init with bit 25 clear -> pure switch STILL performs zero INVEPT; single & both fall back
+    // to AllContext.
+    Intel::init_with(
+        &default_bi,
+        || CPUID_01_ECX_VMX,
+        |msr| match msr {
+            IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+            IA32_VMX_PROCBASED_CTLS2 => IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+            IA32_VMX_EPT_VPID_CAP => (1u64 << 20) | (1u64 << 26),
+            _ => 0,
+        },
+    );
+    assert!(!Intel::single_context_invept_supported());
+    assert!(record_root_switch().is_empty());
+    assert_eq!(
+        record_single(SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+    assert_eq!(
+        record_both(HV_EPTP, SH_EPTP),
+        [(InveptType::AllContext, InveptDescriptor::default())]
+    );
+}
+
+#[test]
+fn amd_flush_split_pure_switch_single_and_both_write_tlb_control_0x03_and_0x01() {
+    let _amd_guard = AmdGlobalsGuard::acquire();
+
+    let mut gadget_src = [0x90u8; VMCB_GADGET_SRC_LEN];
+    gadget_src[VMCB_GADGET_DEREF_CHECK_OFFSET] = VMCB_GADGET_DEREF_MARKER;
+    let bi = BootInfo {
+        vmcb_gadget: gadget_src.as_mut_ptr(),
+        ..BootInfo::default()
+    };
+
+    let mut init_vmcb = zeroed_vmcb();
+    init_vmcb.control.pad_two.fill(0xA5);
+    init_vmcb.control.pad_three.fill(0x5A);
+    let vmcb_cell = UnsafeCell::new(init_vmcb);
+    let vmcb_ptr: *mut Vmcb = vmcb_cell.get();
+    let shadow_root = Cr3::from_raw(0x0000_0009_8765_4000);
+
+    // 1. FlushByAsid supported -> pure root switch, single-root flush, and both-root flush MUST
+    //    all write `TlbControl::FLUSH_GUEST_TLB_ENTRIES` (`0x03`) without downgrading `0x01`.
+    // SAFETY: `gadget_src` is 26 initialized bytes; serialized under `AmdGlobalsGuard`.
+    unsafe {
+        Amd::init_with(&bi, |leaf| match leaf {
+            CPUID_EXT_MAX_LEAF => CpuidRegs {
+                eax: CPUID_SVM_FEATURES_LEAF,
+                ..CpuidRegs::default()
+            },
+            CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                ecx: CPUID_EXT_FEATURES_ECX_SVM,
+                ..CpuidRegs::default()
+            },
+            CPUID_SVM_FEATURES_LEAF => CpuidRegs {
+                edx: CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID,
+                ..CpuidRegs::default()
+            },
+            _ => CpuidRegs::default(),
+        });
+    }
+    assert!(Amd::flush_by_asid_supported());
+
+    // SAFETY: `vmcb_ptr` points to our exclusive live local `UnsafeCell<Vmcb>`.
+    unsafe {
+        for initial in [
+            TlbControl::DO_NOT_FLUSH,
+            TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES,
+            TlbControl::FLUSH_GUEST_TLB_ENTRIES,
+        ] {
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_GUEST_TLB_ENTRIES
+            );
+
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_single_in_vmcb(vmcb_ptr, shadow_root);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_GUEST_TLB_ENTRIES
+            );
+
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_both_in_vmcb(vmcb_ptr);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_GUEST_TLB_ENTRIES
+            );
+        }
+
+        // Already-pending `FLUSH_ENTIRE_TLB` (`0x01`) must never be downgraded to `0x03`.
+        for op in 0..3 {
+            addr_of_mut!((*vmcb_ptr).control.tlb_control)
+                .write_volatile(TlbControl::FLUSH_ENTIRE_TLB);
+            match op {
+                0 => Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr),
+                1 => Amd::flush_slat_single_in_vmcb(vmcb_ptr, shadow_root),
+                _ => Amd::flush_slat_both_in_vmcb(vmcb_ptr),
+            }
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_ENTIRE_TLB
+            );
+        }
+    }
+
+    // 2. FlushByAsid unsupported -> pure root switch, single-root flush, and both-root flush all
+    //    fall back to `TlbControl::FLUSH_ENTIRE_TLB` (`0x01`).
+    // SAFETY: `gadget_src` is 26 initialized bytes; serialized under `AmdGlobalsGuard`.
+    unsafe {
+        Amd::init_with(&bi, |leaf| match leaf {
+            CPUID_EXT_MAX_LEAF => CpuidRegs {
+                eax: CPUID_SVM_FEATURES_LEAF,
+                ..CpuidRegs::default()
+            },
+            CPUID_EXT_FEATURES_LEAF => CpuidRegs {
+                ecx: CPUID_EXT_FEATURES_ECX_SVM,
+                ..CpuidRegs::default()
+            },
+            CPUID_SVM_FEATURES_LEAF => CpuidRegs {
+                edx: !CPUID_SVM_FEATURES_EDX_FLUSH_BY_ASID,
+                ..CpuidRegs::default()
+            },
+            _ => CpuidRegs::default(),
+        });
+    }
+    assert!(!Amd::flush_by_asid_supported());
+
+    // SAFETY: `vmcb_ptr` points to our exclusive live local `UnsafeCell<Vmcb>`.
+    unsafe {
+        for initial in [
+            TlbControl::DO_NOT_FLUSH,
+            TlbControl::FLUSH_GUEST_TLB_ENTRIES,
+            TlbControl::FLUSH_GUEST_NON_GLOBAL_TLB_ENTRIES,
+        ] {
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_ENTIRE_TLB
+            );
+
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_single_in_vmcb(vmcb_ptr, shadow_root);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_ENTIRE_TLB
+            );
+
+            addr_of_mut!((*vmcb_ptr).control.tlb_control).write_volatile(initial);
+            Amd::flush_slat_both_in_vmcb(vmcb_ptr);
+            assert_eq!(
+                addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                TlbControl::FLUSH_ENTIRE_TLB
+            );
+        }
+
+        assert_eq!(
+            addr_of!((*vmcb_ptr).control.pad_two).read_volatile(),
+            [0xA5; 0x4C]
+        );
+        assert_eq!(
+            addr_of!((*vmcb_ptr).control.pad_three).read_volatile(),
+            [0x5A; 0x13]
+        );
+    }
+}
+
+#[test]
+fn intel_and_amd_guest_cpl_decoders_and_vmcb_offset() {
+    // Intel: bits [6:5] (`SS.DPL`) of `VMCS_GUEST_SS_ACCESS_RIGHTS` (`0x4818`).
+    assert_eq!(VMCS_GUEST_SS_ACCESS_RIGHTS, 0x4818);
+    assert_eq!(Intel::decode_guest_cpl(0x0000_C093), 0); // Windows x64 kernel SS (DPL 0)
+    assert_eq!(Intel::decode_guest_cpl(0x0001_0000), 0); // Unusable null SS in 64-bit CPL 0
+    assert_eq!(Intel::decode_guest_cpl(0x0000_C0B3), 1); // DPL 1
+    assert_eq!(Intel::decode_guest_cpl(0x0000_C0D3), 2); // DPL 2
+    assert_eq!(Intel::decode_guest_cpl(0x0000_C0F3), 3); // Windows x64 user SS (DPL 3)
+    assert_eq!(Intel::decode_guest_cpl(0x0001_0060), 3); // Unusable SS with DPL 3
+    // Bits outside [6:5] (including low segment-type bits [3:0] = 0x3) must not leak into CPL.
+    assert_eq!(Intel::decode_guest_cpl(0x0000_0003), 0);
+    assert_eq!(Intel::decode_guest_cpl(!(0x3u64 << 5)), 0);
+    for dpl in 0u8..=3 {
+        let shifted = u64::from(dpl) << 5;
+        assert_eq!(Intel::decode_guest_cpl(shifted), dpl);
+        assert_eq!(Intel::decode_guest_cpl((!(0x3u64 << 5)) | shifted), dpl);
+    }
+    assert_eq!(Intel::decode_guest_cpl(u64::MAX), 3);
+
+    // AMD: `Vmcb.save_state.cpl` at VMCB offset `0x4CB` (`save_state + 0xCB`), masked to `& 0x3`.
+    assert_eq!(core::mem::offset_of!(Vmcb, save_state.cpl), 0x4CB);
+    let vmcb_cell = core::cell::UnsafeCell::new(zeroed_vmcb());
+    let vmcb_ptr = vmcb_cell.get();
+    for (raw, expected) in [
+        (0x00u8, 0u8),
+        (0x01, 1),
+        (0x02, 2),
+        (0x03, 3),
+        (0xFC, 0),
+        (0xFD, 1),
+        (0xFF, 3),
+    ] {
+        // SAFETY: `vmcb_ptr` points to our exclusive live local `UnsafeCell<Vmcb>`.
+        unsafe {
+            addr_of_mut!((*vmcb_ptr).save_state.cpl).write_volatile(raw);
+            assert_eq!(Amd::guest_cpl_from_vmcb(vmcb_ptr.cast_const()), expected);
+        }
+    }
+
+    #[cfg(not(miri))]
+    {
+        let intel_cpl_fn: unsafe fn() -> u8 = Intel::guest_cpl;
+        let intel_trait_cpl_fn: unsafe fn() -> u8 = <Intel as ArchBackend>::guest_cpl;
+        let amd_cpl_fn: unsafe fn() -> u8 = Amd::guest_cpl;
+        let amd_trait_cpl_fn: unsafe fn() -> u8 = <Amd as ArchBackend>::guest_cpl;
+        let active_cpl_fn: unsafe fn() -> u8 = crate::arch::guest_cpl;
+        for ptr in [
+            core::hint::black_box(intel_cpl_fn as *const ()),
+            core::hint::black_box(intel_trait_cpl_fn as *const ()),
+            core::hint::black_box(amd_cpl_fn as *const ()),
+            core::hint::black_box(amd_trait_cpl_fn as *const ()),
+            core::hint::black_box(active_cpl_fn as *const ()),
         ] {
             assert!(!ptr.is_null());
         }

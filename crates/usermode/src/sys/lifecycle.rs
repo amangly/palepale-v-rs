@@ -17,13 +17,16 @@
 //!   normal scope exit nor panic unwind leaks monitor threads, OS handles, or remote state.
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
+    HANDLE,
+};
 use windows_sys::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
 use crate::nt::launch::{
@@ -31,13 +34,18 @@ use crate::nt::launch::{
 };
 #[cfg(any(not(test), not(miri)))]
 use crate::nt::launch::NativeLaunchBackend;
-use crate::nt::process::{OwnedProcessHandle, ProcessError, find_pid_by_name};
+use crate::nt::process::{
+    OwnedProcessHandle, ProcessAccessHint, ProcessArchitecture, ProcessError, enumerate_processes,
+    find_pid_by_name,
+};
+use crate::nt::remote_alloc::RemoteAllocError;
 #[cfg(any(not(test), not(miri)))]
 use crate::nt::sync::NativeSyncBackend;
 use crate::nt::sync::{
     INFINITE, OwnedEvent, OwnedSyncHandle, SyncBackend, SyncError, WaitOutcome, wait_any_with,
     wait_one_with,
 };
+use crate::nt::thread::ThreadError;
 use crate::sys::kernel::KernelState;
 use crate::sys::session::{
     DEFAULT_INVOKE_TIMEOUT_MS, InvokeMode, LoadedModuleRecord, SessionError, SessionLiveness,
@@ -296,10 +304,10 @@ pub struct ModuleLoadSpec {
     /// Optional expected SHA-256 digest of the local module file bytes.
     pub expected_sha256: Option<[u8; 32]>,
     /// Optional explicit Win32 name for the manual-reset ready event. If `None`, a unique
-    /// `Local\palepale_ready_<pid>_<nonce>` name is generated.
+    /// `Local\palepale_ready_<pid>_<nonce>` name is generated when `wait_for_ready` is `true`.
     pub ready_event_name: Option<String>,
     /// Optional explicit Win32 name for the manual-reset stop event. If `None`, a unique
-    /// `Local\palepale_stop_<pid>_<nonce>` name is generated.
+    /// `Local\palepale_stop_<pid>_<nonce>` name is generated when `wait_for_ready` is `true`.
     pub stop_event_name: Option<String>,
     /// Invocation path used for `LoadLibraryW` (default [`InvokeMode::RemoteThread`]).
     pub invoke_mode: InvokeMode,
@@ -307,6 +315,9 @@ pub struct ModuleLoadSpec {
     pub load_timeout_ms: u32,
     /// Bounded timeout waiting for the module to signal its ready event after `LoadLibraryW`.
     pub ready_timeout_ms: u32,
+    /// When `true` (default), wait for the module's ready event after `LoadLibraryW` succeeds.
+    /// When `false` (`--no-ready-wait`), transition directly from `LoadingModule` -> `Active`.
+    pub wait_for_ready: bool,
 }
 
 impl ModuleLoadSpec {
@@ -320,6 +331,7 @@ impl ModuleLoadSpec {
             invoke_mode: InvokeMode::RemoteThread,
             load_timeout_ms: DEFAULT_INVOKE_TIMEOUT_MS,
             ready_timeout_ms: DEFAULT_READY_TIMEOUT_MS,
+            wait_for_ready: true,
         }
     }
 
@@ -362,6 +374,56 @@ impl ModuleLoadSpec {
         self.ready_timeout_ms = timeout_ms;
         self
     }
+
+    /// Controls whether [`LifecycleController::load_and_await_ready`] waits for the ready event
+    /// after `LoadLibraryW` returns (default `true`).
+    #[inline]
+    pub const fn with_wait_for_ready(mut self, wait_for_ready: bool) -> Self {
+        self.wait_for_ready = wait_for_ready;
+        self
+    }
+}
+
+/// Read-only validation plan produced by [`LifecycleController::dry_run_launch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchDryRunPlan {
+    pub executable: String,
+    pub file_size: u64,
+    pub arch: ProcessArchitecture,
+    pub policy: LifecyclePolicy,
+    pub kill_on_close_job: bool,
+    pub attach_timeout_ms: u32,
+    pub current_phase: LifecyclePhase,
+}
+
+/// Read-only validation plan produced by [`LifecycleController::dry_run_attach`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachDryRunPlan {
+    pub pid: u32,
+    pub name: Option<String>,
+    pub arch: ProcessArchitecture,
+    pub access: ProcessAccessHint,
+    pub attach_timeout_ms: u32,
+    pub current_phase: LifecyclePhase,
+}
+
+/// Read-only validation plan produced by [`LifecycleController::dry_run_load`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadDryRunPlan {
+    pub path: String,
+    pub name: String,
+    pub file_size: u64,
+    pub arch: ProcessArchitecture,
+    pub sha256: [u8; 32],
+    pub sha256_verified: bool,
+    pub wait_for_ready: bool,
+    pub invoke_mode: InvokeMode,
+    pub load_timeout_ms: u32,
+    pub ready_timeout_ms: u32,
+    pub ready_event_name: Option<String>,
+    pub stop_event_name: Option<String>,
+    pub current_phase: LifecyclePhase,
+    pub pid: Option<u32>,
 }
 
 /// Result returned when [`LifecycleController::load_and_await_ready`] completes and reaches
@@ -503,6 +565,21 @@ pub enum LifecycleError {
     ReadyTimeout { module: String, timeout_ms: u32 },
     /// Waiting for module readiness was canceled via the cancel handle (session marked tainted).
     Canceled,
+    /// Waiting during launch or attach session establishment was canceled via the cancel handle
+    /// (session NOT tainted).
+    EstablishCanceled,
+    /// Reading the local target executable for dry-run validation failed.
+    TargetReadFailed {
+        path: String,
+        reason: String,
+        win32_error: Option<u32>,
+    },
+    /// Local target executable was not a valid PE32+ x64 image (e.g. 32-bit WOW64 or corrupt PE).
+    InvalidTargetImage {
+        path: String,
+        reason: &'static str,
+        unsupported_arch: bool,
+    },
 }
 
 impl From<LaunchError> for LifecycleError {
@@ -594,11 +671,418 @@ impl fmt::Display for LifecycleError {
                 "module {module:?} did not signal ready within {timeout_ms} ms (session tainted)"
             ),
             Self::Canceled => write!(f, "module ready wait canceled (session tainted)"),
+            Self::EstablishCanceled => write!(f, "lifecycle establishment canceled"),
+            Self::TargetReadFailed { path, reason, .. } => {
+                write!(f, "failed to read target executable {path:?}: {reason}")
+            }
+            Self::InvalidTargetImage { path, reason, .. } => {
+                write!(
+                    f,
+                    "target executable {path:?} failed PE32+ x64 validation: {reason}"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for LifecycleError {}
+
+/// Stable machine-readable error metadata emitted alongside human-readable lifecycle errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleErrorMeta {
+    /// Stable lowercase `snake_case` error code identifier.
+    pub code: &'static str,
+    /// `true` when the error tainted the active session (or occurred on a tainted session).
+    pub tainted: bool,
+    /// Associated PIDs when applicable (e.g., ambiguous process name matches or active session PID).
+    pub pids: Vec<u32>,
+    /// Underlying Win32 error code when available.
+    pub win32_error: Option<u32>,
+}
+
+impl LifecycleErrorMeta {
+    /// Constructs minimal metadata carrying only `code`.
+    #[inline]
+    pub const fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            tainted: false,
+            pids: Vec::new(),
+            win32_error: None,
+        }
+    }
+
+    /// Formats the stable machine-readable line:
+    /// `err_code=<snake_case>[ tainted=true][ pids=<p1>,<p2>,...][ win32=<N>]`.
+    pub fn format_line(&self) -> String {
+        let mut out = format!("err_code={}", self.code);
+        if self.tainted {
+            out.push_str(" tainted=true");
+        }
+        if !self.pids.is_empty() {
+            out.push_str(" pids=");
+            for (idx, pid) in self.pids.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = fmt::write(&mut out, format_args!("{pid}"));
+            }
+        }
+        if let Some(code) = self.win32_error {
+            let _ = fmt::write(&mut out, format_args!(" win32={code}"));
+        }
+        out
+    }
+}
+
+/// Maps a [`ProcessError`] into stable machine-readable [`LifecycleErrorMeta`].
+pub fn process_error_meta(err: &ProcessError) -> LifecycleErrorMeta {
+    match err {
+        ProcessError::InvalidPid(_) => LifecycleErrorMeta::new("invalid_pid"),
+        ProcessError::OpenFailed { win32_error, .. } => {
+            let code = match *win32_error {
+                ERROR_ACCESS_DENIED => "access_denied",
+                ERROR_INVALID_PARAMETER => "process_not_found",
+                _ => "open_process_failed",
+            };
+            LifecycleErrorMeta {
+                code,
+                win32_error: Some(*win32_error),
+                ..LifecycleErrorMeta::new(code)
+            }
+        }
+        ProcessError::QueryExitCodeFailed { win32_error }
+        | ProcessError::QueryTimesFailed { win32_error }
+        | ProcessError::QueryWow64Failed { win32_error } => LifecycleErrorMeta {
+            code: "query_process_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("query_process_failed")
+        },
+        ProcessError::SnapshotFailed { win32_error, .. } => {
+            let code = if *win32_error == ERROR_ACCESS_DENIED {
+                "access_denied"
+            } else {
+                "snapshot_failed"
+            };
+            LifecycleErrorMeta {
+                code,
+                win32_error: Some(*win32_error),
+                ..LifecycleErrorMeta::new(code)
+            }
+        }
+        ProcessError::SnapshotRetryExhausted { .. } => {
+            LifecycleErrorMeta::new("snapshot_retry_exhausted")
+        }
+        ProcessError::ModuleEnumerationFailed { win32_error, .. } => LifecycleErrorMeta {
+            code: "module_enumeration_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("module_enumeration_failed")
+        },
+        ProcessError::ModuleLimitExceeded { .. } => {
+            LifecycleErrorMeta::new("module_limit_exceeded")
+        }
+        ProcessError::ProcessEnumerationFailed { win32_error } => LifecycleErrorMeta {
+            code: "process_enumeration_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("process_enumeration_failed")
+        },
+        ProcessError::ProcessLimitExceeded { .. } => {
+            LifecycleErrorMeta::new("process_limit_exceeded")
+        }
+        ProcessError::ProcessNotFoundByName { .. } => LifecycleErrorMeta::new("process_not_found"),
+        ProcessError::AmbiguousProcessName { pids, .. } => LifecycleErrorMeta {
+            code: "ambiguous_process_name",
+            pids: pids.clone(),
+            ..LifecycleErrorMeta::new("ambiguous_process_name")
+        },
+    }
+}
+
+/// Maps a [`SyncError`] into stable machine-readable [`LifecycleErrorMeta`].
+pub fn sync_error_meta(err: &SyncError) -> LifecycleErrorMeta {
+    match err {
+        SyncError::InvalidHandle => LifecycleErrorMeta::new("invalid_handle"),
+        SyncError::InvalidName { .. } => LifecycleErrorMeta::new("invalid_event_name"),
+        SyncError::EmptyWaitSet | SyncError::TooManyWaitHandles { .. } => {
+            LifecycleErrorMeta::new("sync_error")
+        }
+        SyncError::CreateEventFailed { win32_error, .. } => LifecycleErrorMeta {
+            code: "create_event_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("create_event_failed")
+        },
+        SyncError::SetEventFailed { win32_error } => LifecycleErrorMeta {
+            code: "set_event_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("set_event_failed")
+        },
+        SyncError::ResetEventFailed { win32_error } => LifecycleErrorMeta {
+            code: "reset_event_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("reset_event_failed")
+        },
+        SyncError::WaitFailed { win32_error } => LifecycleErrorMeta {
+            code: "wait_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("wait_failed")
+        },
+        SyncError::UnexpectedWaitStatus(_) => LifecycleErrorMeta::new("wait_failed"),
+        SyncError::DuplicateHandleFailed { win32_error } => LifecycleErrorMeta {
+            code: "duplicate_handle_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("duplicate_handle_failed")
+        },
+        SyncError::QueryExitCodeFailed { win32_error } => LifecycleErrorMeta {
+            code: "query_process_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("query_process_failed")
+        },
+    }
+}
+
+fn launch_error_meta(err: &LaunchError) -> LifecycleErrorMeta {
+    const ERROR_ELEVATION_REQUIRED: u32 = 740;
+    match err {
+        LaunchError::EmptyExecutablePath => LifecycleErrorMeta::new("invalid_executable_path"),
+        LaunchError::InteriorNul { .. } => LifecycleErrorMeta::new("invalid_arguments"),
+        LaunchError::InvalidHandle => LifecycleErrorMeta::new("invalid_handle"),
+        LaunchError::CreateJobFailed { win32_error } => LifecycleErrorMeta {
+            code: "create_job_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("create_job_failed")
+        },
+        LaunchError::ConfigureJobFailed { win32_error } => LifecycleErrorMeta {
+            code: "configure_job_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("configure_job_failed")
+        },
+        LaunchError::CreateProcessFailed { win32_error, .. } => {
+            let code = match *win32_error {
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => "target_not_found",
+                ERROR_ACCESS_DENIED => "access_denied",
+                ERROR_ELEVATION_REQUIRED => "elevation_required",
+                _ => "create_process_failed",
+            };
+            LifecycleErrorMeta {
+                code,
+                win32_error: Some(*win32_error),
+                ..LifecycleErrorMeta::new(code)
+            }
+        }
+        LaunchError::QueryCreationTimeFailed { win32_error, .. } => LifecycleErrorMeta {
+            code: "query_process_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("query_process_failed")
+        },
+        LaunchError::AssignJobFailed { win32_error, .. } => LifecycleErrorMeta {
+            code: "assign_job_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("assign_job_failed")
+        },
+        LaunchError::ResumeThreadFailed { win32_error, .. } => LifecycleErrorMeta {
+            code: "resume_thread_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("resume_thread_failed")
+        },
+        LaunchError::TerminateProcessFailed { win32_error, .. }
+        | LaunchError::TerminateJobFailed { win32_error } => LifecycleErrorMeta {
+            code: "terminate_failed",
+            win32_error: Some(*win32_error),
+            ..LifecycleErrorMeta::new("terminate_failed")
+        },
+        LaunchError::HandleUnavailable { .. } => LifecycleErrorMeta::new("handle_unavailable"),
+    }
+}
+
+fn remote_alloc_win32(err: &RemoteAllocError) -> Option<u32> {
+    match err {
+        RemoteAllocError::AllocFailed { win32_error, .. }
+        | RemoteAllocError::ProtectFailed { win32_error, .. }
+        | RemoteAllocError::QueryFailed { win32_error, .. }
+        | RemoteAllocError::FreeFailed { win32_error, .. }
+        | RemoteAllocError::ReadFailed { win32_error, .. }
+        | RemoteAllocError::WriteFailed { win32_error, .. } => Some(*win32_error),
+        RemoteAllocError::InvalidHandle
+        | RemoteAllocError::InvalidSize(_)
+        | RemoteAllocError::SubrangeOutOfBounds { .. }
+        | RemoteAllocError::AlreadyFreed => None,
+    }
+}
+
+fn thread_error_win32(err: &ThreadError) -> Option<u32> {
+    match err {
+        ThreadError::OpenFailed { win32_error, .. }
+        | ThreadError::SuspendFailed { win32_error }
+        | ThreadError::ResumeFailed { win32_error }
+        | ThreadError::GetContextFailed { win32_error, .. }
+        | ThreadError::SetContextFailed { win32_error, .. }
+        | ThreadError::CreateRemoteThreadFailed { win32_error, .. }
+        | ThreadError::WaitFailed { win32_error }
+        | ThreadError::GetExitCodeFailed { win32_error } => Some(*win32_error),
+        ThreadError::InvalidThreadId(_)
+        | ThreadError::InvalidHandle
+        | ThreadError::InvalidStartAddress
+        | ThreadError::UnexpectedWaitStatus(_) => None,
+    }
+}
+
+fn session_error_meta(err: &SessionError) -> LifecycleErrorMeta {
+    match err {
+        SessionError::NoActiveSession => LifecycleErrorMeta::new("no_active_session"),
+        SessionError::SessionAlreadyActive { active_pid } => LifecycleErrorMeta {
+            code: "session_already_active",
+            pids: vec![*active_pid],
+            ..LifecycleErrorMeta::new("session_already_active")
+        },
+        SessionError::SessionNotActive { .. } => LifecycleErrorMeta::new("session_not_active"),
+        SessionError::Process(pe) => process_error_meta(pe),
+        SessionError::ProcessNotAlive { .. } => LifecycleErrorMeta::new("target_exited"),
+        SessionError::ProcessHandlePidMismatch { .. }
+        | SessionError::ProcessIdentityMismatch { .. } => {
+            LifecycleErrorMeta::new("process_identity_mismatch")
+        }
+        SessionError::UnsupportedArchitecture { .. } => {
+            LifecycleErrorMeta::new("unsupported_architecture")
+        }
+        SessionError::Cr3Resolve(_) | SessionError::InvalidCr3 { .. } => {
+            LifecycleErrorMeta::new("cr3_resolve_failed")
+        }
+        SessionError::MainModuleNotFound { .. } => LifecycleErrorMeta::new("main_module_not_found"),
+        SessionError::InvalidMainModuleHeader { .. } | SessionError::InvalidPeImage { .. } => {
+            LifecycleErrorMeta::new("invalid_pe_image")
+        }
+        SessionError::RemoteAlloc(ra) => LifecycleErrorMeta {
+            code: "remote_alloc_failed",
+            win32_error: remote_alloc_win32(ra),
+            ..LifecycleErrorMeta::new("remote_alloc_failed")
+        },
+        SessionError::Thread(te) => {
+            let win32 = thread_error_win32(te);
+            let code = if win32 == Some(ERROR_ACCESS_DENIED) {
+                "access_denied"
+            } else {
+                "thread_error"
+            };
+            LifecycleErrorMeta {
+                code,
+                win32_error: win32,
+                ..LifecycleErrorMeta::new(code)
+            }
+        }
+        SessionError::InvokeTimeout {
+            context_restored, ..
+        } => LifecycleErrorMeta {
+            code: "invoke_timeout",
+            tainted: !context_restored,
+            ..LifecycleErrorMeta::new("invoke_timeout")
+        },
+        SessionError::InvalidModulePath { .. } => LifecycleErrorMeta::new("invalid_module_path"),
+        SessionError::ModuleLoadFailed { .. } => LifecycleErrorMeta::new("module_load_failed"),
+        SessionError::ModuleNotFound { .. } | SessionError::LoadedModuleNotFound { .. } => {
+            LifecycleErrorMeta::new("module_not_found")
+        }
+        SessionError::ModuleUnloadFailed { .. } => LifecycleErrorMeta::new("module_unload_failed"),
+        SessionError::InvalidTimeout(_) => LifecycleErrorMeta::new("invalid_timeout"),
+        _ => LifecycleErrorMeta::new("session_error"),
+    }
+}
+
+impl LifecycleError {
+    /// Returns stable machine-readable metadata (`err_code`, `tainted`, `pids`, `win32`) for this error.
+    pub fn error_meta(&self) -> LifecycleErrorMeta {
+        match self {
+            Self::InvalidPhase { .. } => LifecycleErrorMeta::new("invalid_phase"),
+            Self::InvalidTimeout(_) => LifecycleErrorMeta::new("invalid_timeout"),
+            Self::Launch(err) => launch_error_meta(err),
+            Self::Process(err) => process_error_meta(err),
+            Self::Sync(err) => sync_error_meta(err),
+            Self::Session(err) => session_error_meta(err),
+            Self::MonitorSpawnFailed { .. } => LifecycleErrorMeta::new("monitor_spawn_failed"),
+            Self::AttachTimeout { .. } => LifecycleErrorMeta::new("attach_timeout"),
+            Self::TargetExitedEarly { .. } => LifecycleErrorMeta::new("target_exited_early"),
+            Self::TargetExited { .. } => LifecycleErrorMeta::new("target_exited"),
+            Self::TargetExitedDuringWait { .. } => {
+                LifecycleErrorMeta::new("target_exited_during_wait")
+            }
+            Self::InvalidModulePath { .. } => LifecycleErrorMeta::new("invalid_module_path"),
+            Self::ModuleReadFailed { reason, .. } => {
+                let lower = reason.to_ascii_lowercase();
+                let code = if lower.contains("not found")
+                    || lower.contains("cannot find")
+                    || lower.contains("os error 2")
+                    || lower.contains("os error 3")
+                {
+                    "module_not_found"
+                } else if lower.contains("access is denied")
+                    || lower.contains("permission denied")
+                    || lower.contains("os error 5")
+                {
+                    "access_denied"
+                } else {
+                    "module_read_failed"
+                };
+                LifecycleErrorMeta::new(code)
+            }
+            Self::InvalidModuleImage { reason, .. } => {
+                let code = if reason.contains("WOW64") || reason.contains("not x64") {
+                    "unsupported_architecture"
+                } else {
+                    "invalid_pe_image"
+                };
+                LifecycleErrorMeta::new(code)
+            }
+            Self::ModuleHashMismatch { .. } => LifecycleErrorMeta::new("sha256_mismatch"),
+            Self::ModuleLoadTimeout { .. } => LifecycleErrorMeta {
+                code: "module_load_timeout",
+                tainted: true,
+                ..LifecycleErrorMeta::new("module_load_timeout")
+            },
+            Self::ReadyTimeout { .. } => LifecycleErrorMeta {
+                code: "ready_timeout",
+                tainted: true,
+                ..LifecycleErrorMeta::new("ready_timeout")
+            },
+            Self::Canceled => LifecycleErrorMeta {
+                code: "canceled",
+                tainted: true,
+                ..LifecycleErrorMeta::new("canceled")
+            },
+            Self::EstablishCanceled => LifecycleErrorMeta::new("canceled"),
+            Self::TargetReadFailed {
+                reason,
+                win32_error,
+                ..
+            } => {
+                let lower = reason.to_ascii_lowercase();
+                let code = match *win32_error {
+                    Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => "target_not_found",
+                    Some(ERROR_ACCESS_DENIED) => "access_denied",
+                    _ if lower.contains("not found") || lower.contains("cannot find") => {
+                        "target_not_found"
+                    }
+                    _ if lower.contains("access is denied")
+                        || lower.contains("permission denied") =>
+                    {
+                        "access_denied"
+                    }
+                    _ => "target_read_failed",
+                };
+                LifecycleErrorMeta {
+                    code,
+                    win32_error: *win32_error,
+                    ..LifecycleErrorMeta::new(code)
+                }
+            }
+            Self::InvalidTargetImage {
+                unsupported_arch, ..
+            } => LifecycleErrorMeta::new(if *unsupported_arch {
+                "unsupported_architecture"
+            } else {
+                "invalid_pe_image"
+            }),
+        }
+    }
+}
 
 // ============================================================================
 // Injectable LifecycleBackend trait
@@ -609,6 +1093,21 @@ impl std::error::Error for LifecycleError {}
 pub trait LifecycleBackend: LaunchBackend + SyncBackend + Send + Sync {
     /// Reads the raw bytes of a local file for pre-load PE32+ x64 / SHA-256 validation.
     fn read_local_file(&self, path: &Path) -> Result<Vec<u8>, std::io::Error>;
+
+    /// Reads up to `max_bytes` from a local file together with its full byte length for read-only
+    /// PE header validation without loading large executables completely into memory.
+    fn read_local_file_prefix(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, u64), std::io::Error> {
+        let mut bytes = self.read_local_file(path)?;
+        let total = bytes.len() as u64;
+        if bytes.len() > max_bytes {
+            bytes.truncate(max_bytes);
+        }
+        Ok((bytes, total))
+    }
 
     /// Sleeps for up to `ms` milliseconds while polling for target process appearance.
     fn sleep_ms(&self, ms: u32);
@@ -759,6 +1258,27 @@ impl LifecycleBackend for NativeLifecycleBackend {
         std::fs::read(path)
     }
 
+    fn read_local_file_prefix(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, u64), std::io::Error> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target path is not a regular file",
+            ));
+        }
+        let total = meta.len();
+        let cap = usize::try_from(total).unwrap_or(max_bytes).min(max_bytes);
+        let mut buf = Vec::with_capacity(cap);
+        file.take(max_bytes as u64).read_to_end(&mut buf)?;
+        Ok((buf, total))
+    }
+
     #[inline]
     fn sleep_ms(&self, ms: u32) {
         if ms > 0 {
@@ -829,9 +1349,120 @@ impl fmt::Debug for LifecycleCancelHandle {
 }
 
 impl LifecycleCancelHandle {
-    /// Signals the controller's cancel event, waking any in-flight ready wait immediately.
+    /// Signals the controller's cancel event, waking any in-flight wait immediately.
     pub fn cancel(&self) -> Result<(), SyncError> {
         self.cancel_event.signal()
+    }
+}
+
+/// Outcome returned by [`SharedLifecycleCancel::cancel_or_arm`].
+#[derive(Debug, Clone)]
+pub enum CancelTrigger {
+    /// An already-installed cancel event was signaled immediately.
+    Signaled,
+    /// No cancel event existed yet; armed so the next installed event is signaled immediately.
+    /// The inner [`AtomicBool`] transitions to `true` when consumed by the controller.
+    Armed(Arc<AtomicBool>),
+}
+
+#[derive(Default)]
+struct SharedCancelSlotInner {
+    handle: Option<LifecycleCancelHandle>,
+    pending_consumed: Option<Arc<AtomicBool>>,
+}
+
+/// Thread-safe (`Clone + Send + Sync`) cancel coordinator shared between a
+/// [`LifecycleController`] and an out-of-band reader thread (such as `--bridge` stdin).
+#[derive(Clone, Default)]
+pub struct SharedLifecycleCancel {
+    inner: Arc<Mutex<SharedCancelSlotInner>>,
+}
+
+impl fmt::Debug for SharedLifecycleCancel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedLifecycleCancel").finish_non_exhaustive()
+    }
+}
+
+impl SharedLifecycleCancel {
+    /// Creates an empty cancel coordinator.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a cloned [`LifecycleCancelHandle`] if a cancel event is currently installed.
+    pub fn get(&self) -> Option<LifecycleCancelHandle> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handle
+            .clone()
+    }
+
+    fn install(&self, handle: LifecycleCancelHandle) -> Result<(), SyncError> {
+        let should_signal = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.handle = Some(handle.clone());
+            if let Some(consumed) = slot.pending_consumed.take() {
+                consumed.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        if should_signal {
+            handle.cancel()?;
+        }
+        Ok(())
+    }
+
+    fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handle = None;
+    }
+
+    /// Clears any unconsumed armed cancel request (for example after an in-flight command
+    /// finishes or fails before creating a cancel event).
+    pub fn clear_pending(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_consumed = None;
+    }
+
+    /// Signals the currently installed cancel handle if present, returning `Ok(true)` if signaled
+    /// or `Ok(false)` if no lifecycle cancel handle is installed.
+    pub fn cancel_active(&self) -> Result<bool, SyncError> {
+        match self.get() {
+            Some(handle) => {
+                handle.cancel()?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Signals an active cancel handle immediately, or arms a pending cancel token so a
+    /// concurrently starting `launch_and_establish`/`attach_and_establish` cancels immediately
+    /// upon creating its cancel event.
+    pub fn cancel_or_arm(&self) -> Result<CancelTrigger, SyncError> {
+        let active = {
+            let mut slot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(handle) = slot.handle.clone() {
+                Some(handle)
+            } else {
+                let consumed = Arc::new(AtomicBool::new(false));
+                slot.pending_consumed = Some(Arc::clone(&consumed));
+                return Ok(CancelTrigger::Armed(consumed));
+            }
+        };
+        if let Some(handle) = active {
+            handle.cancel()?;
+        }
+        Ok(CancelTrigger::Signaled)
     }
 }
 
@@ -915,32 +1546,60 @@ fn validate_local_module_path(path: &str) -> Result<String, LifecycleError> {
     Ok(name.to_owned())
 }
 
-fn validate_local_pe64(path: &str, bytes: &[u8]) -> Result<(), LifecycleError> {
+const DRY_RUN_EXE_HEADER_MAX_BYTES: usize = 256 * 1024;
+
+/// Inspects raw PE header bytes to distinguish valid PE32+ x64 images from 32-bit PE32
+/// (x86/WOW64), other non-x64 architectures (e.g. ARM64), and invalid/corrupt PE headers.
+///
+/// Returns `Err((reason, unsupported_arch))` on failure.
+fn inspect_pe64_bytes(bytes: &[u8]) -> Result<(), (&'static str, bool)> {
+    const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010B;
+
     if bytes.is_empty() {
-        return Err(LifecycleError::InvalidModuleImage {
-            path: path.to_owned(),
-            reason: "file is empty",
-        });
+        return Err(("file is empty", false));
     }
+
+    if bytes.len() >= 0x40 && bytes[0] == b'M' && bytes[1] == b'Z' {
+        let lfanew_i32 = i32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]);
+        if let Ok(lfanew) = usize::try_from(lfanew_i32)
+            && lfanew >= 0x40
+            && lfanew.checked_add(24).is_some_and(|end| end <= bytes.len())
+            && &bytes[lfanew..lfanew + 4] == b"PE\0\0"
+        {
+            let machine = u16::from_le_bytes([bytes[lfanew + 4], bytes[lfanew + 5]]);
+            let opt_magic = lfanew
+                .checked_add(26)
+                .filter(|&end| end <= bytes.len())
+                .map(|_| u16::from_le_bytes([bytes[lfanew + 24], bytes[lfanew + 25]]));
+            if machine == IMAGE_FILE_MACHINE_I386 || opt_magic == Some(IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+            {
+                return Err(("image is 32-bit PE32 (x86/WOW64), expected PE32+ x64", true));
+            }
+            if machine != IMAGE_FILE_MACHINE_AMD64 {
+                return Err(("image machine is not x64 (AMD64)", true));
+            }
+        }
+    }
+
     let Some(img) = pe::ImageRef::from_bytes(bytes) else {
-        return Err(LifecycleError::InvalidModuleImage {
-            path: path.to_owned(),
-            reason: "invalid DOS/PE32+ headers",
-        });
+        return Err(("invalid DOS/PE32+ headers", false));
     };
     if !img.is_x64() {
-        return Err(LifecycleError::InvalidModuleImage {
-            path: path.to_owned(),
-            reason: "image machine is not x64 (AMD64)",
-        });
+        return Err(("image machine is not x64 (AMD64)", true));
     }
     if img.size_of_image() == 0 {
-        return Err(LifecycleError::InvalidModuleImage {
-            path: path.to_owned(),
-            reason: "OptionalHeader64::SizeOfImage is zero",
-        });
+        return Err(("OptionalHeader64::SizeOfImage is zero", false));
     }
     Ok(())
+}
+
+fn validate_local_pe64(path: &str, bytes: &[u8]) -> Result<(), LifecycleError> {
+    inspect_pe64_bytes(bytes).map_err(|(reason, _)| LifecycleError::InvalidModuleImage {
+        path: path.to_owned(),
+        reason,
+    })
 }
 
 // ============================================================================
@@ -961,6 +1620,7 @@ pub struct LifecycleController {
     stop_events: Vec<OwnedEvent>,
     ready_events: Vec<OwnedEvent>,
     cancel_event: Option<Arc<OwnedEvent>>,
+    shared_cancel: SharedLifecycleCancel,
     terminate_handle: Option<OwnedSyncHandle>,
     launched: Option<LaunchedProcess>,
     launched_by_controller: bool,
@@ -1017,6 +1677,7 @@ impl LifecycleController {
             stop_events: Vec::new(),
             ready_events: Vec::new(),
             cancel_event: None,
+            shared_cancel: SharedLifecycleCancel::new(),
             terminate_handle: None,
             launched: None,
             launched_by_controller: false,
@@ -1137,13 +1798,22 @@ impl LifecycleController {
         true
     }
 
-    /// Returns a cloneable, thread-safe cancel handle once a session has been established.
+    /// Returns a cloneable, thread-safe cancel handle once a launch, attach, or session has
+    /// created its cancel event.
     pub fn cancel_handle(&self) -> Option<LifecycleCancelHandle> {
         self.cancel_event
             .as_ref()
             .map(|ev| LifecycleCancelHandle {
                 cancel_event: Arc::clone(ev),
             })
+    }
+
+    /// Returns the persistent thread-safe [`SharedLifecycleCancel`] coordinator bound to this
+    /// controller so another thread (such as a `--bridge` stdin reader) can signal cancellation
+    /// while `launch_and_establish`, `attach_and_establish`, or `load_and_await_ready` blocks.
+    #[inline]
+    pub fn shared_cancel(&self) -> SharedLifecycleCancel {
+        self.shared_cancel.clone()
     }
 
     /// Signals the controller's cancel event (if established), waking any in-flight ready wait.
@@ -1383,16 +2053,47 @@ impl LifecycleController {
         drop(launched);
     }
 
+    fn ensure_cancel_event(&mut self) -> Result<Arc<OwnedEvent>, SyncError> {
+        if let Some(ref existing) = self.cancel_event {
+            return Ok(Arc::clone(existing));
+        }
+        let sync_arc = self.sync_backend_arc();
+        let ev = Arc::new(OwnedEvent::create_manual_reset_with(sync_arc, None, false)?);
+        self.cancel_event = Some(Arc::clone(&ev));
+        self.shared_cancel.install(LifecycleCancelHandle {
+            cancel_event: Arc::clone(&ev),
+        })?;
+        Ok(ev)
+    }
+
+    fn clear_cancel_event(&mut self) {
+        self.shared_cancel.clear();
+        self.cancel_event = None;
+    }
+
+    fn is_event_signaled(&self, ev: &OwnedEvent) -> bool {
+        // SAFETY: `ev.as_raw()` is a live owned Win32 manual-reset event handle.
+        matches!(
+            unsafe { wait_one_with(self.backend.as_ref(), ev.as_raw(), 0) },
+            Ok(WaitOutcome::Signaled(0))
+        )
+    }
+
     /// Waits up to `budget_ms` for `proc_handle`'s main executable module to appear in Toolhelp
-    /// while detecting early process termination immediately via `WaitForSingleObject`.
+    /// while detecting early process termination and cancel requests immediately via
+    /// `WaitForMultipleObjects`.
     fn wait_for_main_image(
         &self,
         proc_handle: &OwnedProcessHandle,
+        cancel_ev: &OwnedEvent,
         budget_ms: u32,
         elapsed_ms: &mut u32,
     ) -> Result<(), LifecycleError> {
         let pid = proc_handle.pid();
         loop {
+            if self.is_event_signaled(cancel_ev) {
+                return Err(LifecycleError::EstablishCanceled);
+            }
             if let Some(code) = proc_handle.exit_code()? {
                 return Err(LifecycleError::TargetExitedEarly {
                     pid,
@@ -1412,16 +2113,19 @@ impl LifecycleController {
                         });
                     }
                     let step = DEFAULT_ESTABLISH_POLL_INTERVAL_MS.min(budget_ms - *elapsed_ms);
-                    // Wait on the process handle instead of blind sleeping so early exit wakes immediately.
-                    // SAFETY: `proc_handle` is a live owned process handle with `SYNCHRONIZE`.
-                    match unsafe { wait_one_with(self.backend.as_ref(), proc_handle.as_raw(), step) }
-                    {
+                    let handles = [proc_handle.as_raw(), cancel_ev.as_raw()];
+                    // Wait on [process, cancel_event] so either early exit or cancel wakes immediately.
+                    // SAFETY: Both handles are live owned handles for the duration of `wait_any_with`.
+                    match unsafe { wait_any_with(self.backend.as_ref(), &handles, step) } {
                         Ok(WaitOutcome::Signaled(0)) => {
                             let code = proc_handle.exit_code().ok().flatten();
                             return Err(LifecycleError::TargetExitedEarly {
                                 pid,
                                 exit_code: code,
                             });
+                        }
+                        Ok(WaitOutcome::Signaled(1)) => {
+                            return Err(LifecycleError::EstablishCanceled);
                         }
                         Ok(WaitOutcome::Timeout) => {
                             *elapsed_ms = elapsed_ms.saturating_add(step);
@@ -1457,13 +2161,213 @@ impl LifecycleController {
             None,
             false,
         )?);
-        let cancel_ev = Arc::new(OwnedEvent::create_manual_reset_with(sync_arc, None, false)?);
+        let _ = self.ensure_cancel_event()?;
 
         let monitor =
             ExitMonitor::spawn(pid, dup_handle, monitor_stop, Arc::clone(&self.shared))?;
-        self.cancel_event = Some(cancel_ev);
         self.monitor = Some(monitor);
         Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Read-only dry-run pre-flight validators (zero spawn / zero mutation)
+    // ------------------------------------------------------------------------
+
+    /// Validates a target launch specification read-only: checks executable existence,
+    /// readability, PE32+ x64 architecture (rejecting 32-bit WOW64 and non-x64 binaries), and
+    /// bounded timeout without spawning a process, creating a job object, or mutating phase.
+    pub fn dry_run_launch(
+        &self,
+        launch_spec: &LaunchSpec,
+        policy: LifecyclePolicy,
+        attach_timeout_ms: u32,
+    ) -> Result<LaunchDryRunPlan, LifecycleError> {
+        if attach_timeout_ms == INFINITE {
+            return Err(LifecycleError::InvalidTimeout(attach_timeout_ms));
+        }
+        if launch_spec.executable.is_empty() {
+            return Err(LifecycleError::Launch(LaunchError::EmptyExecutablePath));
+        }
+        if launch_spec.executable.contains('\0') {
+            return Err(LifecycleError::Launch(LaunchError::InteriorNul {
+                field: "executable",
+            }));
+        }
+        for arg in &launch_spec.args {
+            if arg.contains('\0') {
+                return Err(LifecycleError::Launch(LaunchError::InteriorNul {
+                    field: "args",
+                }));
+            }
+        }
+        if let Some(ref dir) = launch_spec.working_dir
+            && dir.contains('\0')
+        {
+            return Err(LifecycleError::Launch(LaunchError::InteriorNul {
+                field: "working_dir",
+            }));
+        }
+
+        let (prefix, file_size) = self
+            .backend
+            .read_local_file_prefix(
+                Path::new(&launch_spec.executable),
+                DRY_RUN_EXE_HEADER_MAX_BYTES,
+            )
+            .map_err(|err| LifecycleError::TargetReadFailed {
+                path: launch_spec.executable.clone(),
+                reason: err.to_string(),
+                win32_error: err.raw_os_error().and_then(|c| u32::try_from(c).ok()),
+            })?;
+
+        if let Err((reason, unsupported_arch)) = inspect_pe64_bytes(&prefix) {
+            return Err(LifecycleError::InvalidTargetImage {
+                path: launch_spec.executable.clone(),
+                reason,
+                unsupported_arch,
+            });
+        }
+
+        Ok(LaunchDryRunPlan {
+            executable: launch_spec.executable.clone(),
+            file_size,
+            arch: ProcessArchitecture::X64,
+            policy,
+            kill_on_close_job: launch_spec.kill_on_close_job,
+            attach_timeout_ms,
+            current_phase: self.phase(),
+        })
+    }
+
+    /// Validates an attach target read-only: resolves PID/name, probes session access, verifies
+    /// the target process is alive and native x64 (rejecting WOW64), and closes the temporary
+    /// handle immediately without opening a session or mutating controller state.
+    pub fn dry_run_attach(
+        &self,
+        target: &AttachTarget,
+        attach_timeout_ms: u32,
+    ) -> Result<AttachDryRunPlan, LifecycleError> {
+        if attach_timeout_ms == INFINITE {
+            return Err(LifecycleError::InvalidTimeout(attach_timeout_ms));
+        }
+
+        let (pid, resolved_name) = match target {
+            AttachTarget::Pid(pid) => {
+                if *pid == 0 {
+                    return Err(LifecycleError::Process(ProcessError::InvalidPid(0)));
+                }
+                let name = enumerate_processes()
+                    .ok()
+                    .and_then(|procs| procs.into_iter().find(|p| p.pid == *pid).map(|p| p.name));
+                (*pid, name)
+            }
+            AttachTarget::Name(name) => {
+                let pid = find_pid_by_name(name)?;
+                let canonical = enumerate_processes()
+                    .ok()
+                    .and_then(|procs| procs.into_iter().find(|p| p.pid == pid).map(|p| p.name))
+                    .or_else(|| Some(name.clone()));
+                (pid, canonical)
+            }
+        };
+
+        let proc_handle = match OwnedProcessHandle::open_session(pid) {
+            Ok(h) => h,
+            Err(ProcessError::OpenFailed {
+                pid,
+                access,
+                win32_error,
+            }) => {
+                if win32_error == ERROR_ACCESS_DENIED
+                    && let Ok(query_handle) = OwnedProcessHandle::open_query(pid)
+                    && let Ok(false) = query_handle.is_64bit()
+                {
+                    drop(query_handle);
+                    return Err(LifecycleError::Session(
+                        SessionError::UnsupportedArchitecture { pid },
+                    ));
+                }
+                return Err(LifecycleError::Process(ProcessError::OpenFailed {
+                    pid,
+                    access,
+                    win32_error,
+                }));
+            }
+            Err(err) => return Err(LifecycleError::Process(err)),
+        };
+
+        if let Some(code) = proc_handle.exit_code()? {
+            drop(proc_handle);
+            return Err(LifecycleError::TargetExited {
+                pid,
+                exit_code: Some(code),
+            });
+        }
+        if !proc_handle.is_64bit()? {
+            drop(proc_handle);
+            return Err(LifecycleError::Session(
+                SessionError::UnsupportedArchitecture { pid },
+            ));
+        }
+        drop(proc_handle);
+
+        Ok(AttachDryRunPlan {
+            pid,
+            name: resolved_name,
+            arch: ProcessArchitecture::X64,
+            access: ProcessAccessHint::Ok,
+            attach_timeout_ms,
+            current_phase: self.phase(),
+        })
+    }
+
+    /// Validates a module load specification read-only: checks path syntax, reads the local DLL,
+    /// validates PE32+ x64 headers, computes and optionally verifies SHA-256, and checks timeout
+    /// bounds without creating OS events, loading the DLL, or mutating controller state.
+    pub fn dry_run_load(&self, spec: &ModuleLoadSpec) -> Result<LoadDryRunPlan, LifecycleError> {
+        if spec.load_timeout_ms == INFINITE {
+            return Err(LifecycleError::InvalidTimeout(spec.load_timeout_ms));
+        }
+        if spec.wait_for_ready && spec.ready_timeout_ms == INFINITE {
+            return Err(LifecycleError::InvalidTimeout(spec.ready_timeout_ms));
+        }
+
+        let name = validate_local_module_path(&spec.path)?;
+        let file_bytes = self
+            .backend
+            .read_local_file(Path::new(&spec.path))
+            .map_err(|err| LifecycleError::ModuleReadFailed {
+                path: spec.path.clone(),
+                reason: err.to_string(),
+            })?;
+        validate_local_pe64(&spec.path, &file_bytes)?;
+        let actual_sha256 = sha256(&file_bytes);
+        if let Some(expected) = spec.expected_sha256
+            && actual_sha256 != expected
+        {
+            return Err(LifecycleError::ModuleHashMismatch {
+                path: spec.path.clone(),
+                expected,
+                actual: actual_sha256,
+            });
+        }
+
+        Ok(LoadDryRunPlan {
+            path: spec.path.clone(),
+            name,
+            file_size: file_bytes.len() as u64,
+            arch: ProcessArchitecture::X64,
+            sha256: actual_sha256,
+            sha256_verified: spec.expected_sha256.is_some(),
+            wait_for_ready: spec.wait_for_ready,
+            invoke_mode: spec.invoke_mode,
+            load_timeout_ms: spec.load_timeout_ms,
+            ready_timeout_ms: spec.ready_timeout_ms,
+            ready_event_name: spec.ready_event_name.clone(),
+            stop_event_name: spec.stop_event_name.clone(),
+            current_phase: self.phase(),
+            pid: self.pid,
+        })
     }
 
     // ------------------------------------------------------------------------
@@ -1471,7 +2375,8 @@ impl LifecycleController {
     // ------------------------------------------------------------------------
 
     /// Launches a target process according to `launch_spec`, resumes it if launched suspended,
-    /// waits up to `attach_timeout_ms` for its main executable image, opens the session via
+    /// waits up to `attach_timeout_ms` for its main executable image (cancelable via
+    /// [`LifecycleCancelHandle`] / [`SharedLifecycleCancel`]), opens the session via
     /// [`SessionManager::open_with_handle`] without reopening by PID, starts the background exit
     /// monitor, and returns a [`LifecycleSnapshot`].
     pub fn launch_and_establish(
@@ -1492,14 +2397,25 @@ impl LifecycleController {
             return Err(LifecycleError::InvalidTimeout(attach_timeout_ms));
         }
 
+        // Create and publish the cancel event BEFORE spawning/waiting so concurrent `lccancel`
+        // can abort long launch/establish waits immediately.
+        let cancel_ev = self.ensure_cancel_event()?;
+
         self.policy = policy;
         self.launched_by_controller = true;
         self.transition(LifecyclePhase::Launching);
+
+        if self.is_event_signaled(&cancel_ev) {
+            self.clear_cancel_event();
+            self.fault("launch canceled before process spawn");
+            return Err(LifecycleError::EstablishCanceled);
+        }
 
         let mut launched = match LaunchedProcess::launch_with(self.launch_backend_arc(), launch_spec)
         {
             Ok(p) => p,
             Err(err) => {
+                self.clear_cancel_event();
                 self.fault(format!("launch failed: {err}"));
                 return Err(LifecycleError::Launch(err));
             }
@@ -1521,6 +2437,7 @@ impl LifecycleController {
             && let Err(err) = launched.resume_primary_thread()
         {
             self.cleanup_failed_launch(Some(launched));
+            self.clear_cancel_event();
             self.fault(format!("resume primary thread failed: {err}"));
             return Err(LifecycleError::Launch(err));
         }
@@ -1542,6 +2459,7 @@ impl LifecycleController {
                     Ok(dup) => self.terminate_handle = Some(dup),
                     Err(err) => {
                         self.cleanup_failed_launch(Some(launched));
+                        self.clear_cancel_event();
                         self.fault(format!("duplicate terminate handle failed: {err}"));
                         return Err(LifecycleError::Sync(err));
                     }
@@ -1553,24 +2471,28 @@ impl LifecycleController {
             Ok(h) => h,
             Err(err) => {
                 self.cleanup_failed_launch(Some(launched));
+                self.clear_cancel_event();
                 self.fault(format!("take launched process handle failed: {err}"));
                 return Err(LifecycleError::Process(err));
             }
         };
 
         let mut elapsed_ms = 0u32;
-        if let Err(err) = self.wait_for_main_image(&proc_handle, attach_timeout_ms, &mut elapsed_ms)
+        if let Err(err) =
+            self.wait_for_main_image(&proc_handle, &cancel_ev, attach_timeout_ms, &mut elapsed_ms)
         {
             drop(proc_handle);
             match err {
                 LifecycleError::TargetExitedEarly { pid, exit_code } => {
                     let _ = self.terminate_handle.take();
                     drop(launched);
+                    self.clear_cancel_event();
                     self.record_target_exit(pid, exit_code);
                     return Err(LifecycleError::TargetExitedEarly { pid, exit_code });
                 }
                 other => {
                     self.cleanup_failed_launch(Some(launched));
+                    self.clear_cancel_event();
                     self.fault(format!("establish failed: {other}"));
                     return Err(other);
                 }
@@ -1587,6 +2509,7 @@ impl LifecycleController {
             Err(SessionError::ProcessNotAlive { pid }) => {
                 let _ = self.terminate_handle.take();
                 drop(launched);
+                self.clear_cancel_event();
                 self.record_target_exit(pid, None);
                 return Err(LifecycleError::TargetExitedEarly {
                     pid,
@@ -1595,6 +2518,7 @@ impl LifecycleController {
             }
             Err(err) => {
                 self.cleanup_failed_launch(Some(launched));
+                self.clear_cancel_event();
                 self.fault(format!("session open_with_handle failed: {err}"));
                 return Err(LifecycleError::Session(err));
             }
@@ -1606,6 +2530,7 @@ impl LifecycleController {
             let _ = self.sessions.close();
             let launched_owned = self.launched.take();
             self.cleanup_failed_launch(launched_owned);
+            self.clear_cancel_event();
             self.fault(format!("exit monitor startup failed: {err}"));
             return Err(err);
         }
@@ -1621,8 +2546,9 @@ impl LifecycleController {
     }
 
     /// Attaches to an existing target process by PID or executable name, waits up to
-    /// `attach_timeout_ms` for target appearance and main image readiness, opens the session,
-    /// starts the background exit monitor, and returns a [`LifecycleSnapshot`].
+    /// `attach_timeout_ms` for target appearance and main image readiness (cancelable via
+    /// [`LifecycleCancelHandle`] / [`SharedLifecycleCancel`]), opens the session, starts the
+    /// background exit monitor, and returns a [`LifecycleSnapshot`].
     pub fn attach_and_establish(
         &mut self,
         kernel: &KernelState,
@@ -1640,6 +2566,10 @@ impl LifecycleController {
             return Err(LifecycleError::InvalidTimeout(attach_timeout_ms));
         }
 
+        // Create and publish the cancel event BEFORE polling/waiting so concurrent `lccancel`
+        // wakes long attach waits immediately.
+        let cancel_ev = self.ensure_cancel_event()?;
+
         self.policy = LifecyclePolicy::detach_on_close();
         self.launched_by_controller = false;
         self.transition(LifecyclePhase::Establishing);
@@ -1647,18 +2577,30 @@ impl LifecycleController {
         let mut elapsed_ms = 0u32;
         let pid = match target {
             AttachTarget::Pid(pid) => {
+                if self.is_event_signaled(&cancel_ev) {
+                    self.clear_cancel_event();
+                    self.fault("attach canceled during establishment");
+                    return Err(LifecycleError::EstablishCanceled);
+                }
                 if *pid == 0 {
                     let err = ProcessError::InvalidPid(0);
+                    self.clear_cancel_event();
                     self.fault(format!("attach failed: {err}"));
                     return Err(LifecycleError::Process(err));
                 }
                 *pid
             }
             AttachTarget::Name(name) => loop {
+                if self.is_event_signaled(&cancel_ev) {
+                    self.clear_cancel_event();
+                    self.fault(format!("attach canceled while waiting for process '{name}'"));
+                    return Err(LifecycleError::EstablishCanceled);
+                }
                 match find_pid_by_name(name) {
                     Ok(pid) => break pid,
                     Err(ProcessError::ProcessNotFoundByName { .. }) => {
                         if elapsed_ms >= attach_timeout_ms {
+                            self.clear_cancel_event();
                             self.fault(format!(
                                 "attach timed out waiting for process '{name}' ({attach_timeout_ms} ms)"
                             ));
@@ -1669,10 +2611,30 @@ impl LifecycleController {
                         }
                         let step =
                             DEFAULT_ESTABLISH_POLL_INTERVAL_MS.min(attach_timeout_ms - elapsed_ms);
-                        self.backend.sleep_ms(step);
-                        elapsed_ms = elapsed_ms.saturating_add(step);
+                        // Wait on `cancel_ev` instead of blind sleeping so `lccancel` wakes immediately.
+                        // SAFETY: `cancel_ev.as_raw()` is a live owned Win32 manual-reset event.
+                        match unsafe { wait_one_with(self.backend.as_ref(), cancel_ev.as_raw(), step) }
+                        {
+                            Ok(WaitOutcome::Signaled(0)) => {
+                                self.clear_cancel_event();
+                                self.fault(format!(
+                                    "attach canceled while waiting for process '{name}'"
+                                ));
+                                return Err(LifecycleError::EstablishCanceled);
+                            }
+                            Ok(WaitOutcome::Timeout)
+                            | Ok(WaitOutcome::Signaled(_))
+                            | Ok(WaitOutcome::Abandoned(_)) => {
+                                elapsed_ms = elapsed_ms.saturating_add(step);
+                            }
+                            Err(_) => {
+                                self.backend.sleep_ms(step);
+                                elapsed_ms = elapsed_ms.saturating_add(step);
+                            }
+                        }
                     }
                     Err(err) => {
+                        self.clear_cancel_event();
                         self.fault(format!("resolve process name '{name}' failed: {err}"));
                         return Err(LifecycleError::Process(err));
                     }
@@ -1683,6 +2645,7 @@ impl LifecycleController {
         let proc_handle = match OwnedProcessHandle::open_session(pid) {
             Ok(h) => h,
             Err(err) => {
+                self.clear_cancel_event();
                 self.fault(format!("open process pid={pid} failed: {err}"));
                 return Err(LifecycleError::Process(err));
             }
@@ -1690,9 +2653,11 @@ impl LifecycleController {
 
         self.pid = Some(pid);
 
-        if let Err(err) = self.wait_for_main_image(&proc_handle, attach_timeout_ms, &mut elapsed_ms)
+        if let Err(err) =
+            self.wait_for_main_image(&proc_handle, &cancel_ev, attach_timeout_ms, &mut elapsed_ms)
         {
             drop(proc_handle);
+            self.clear_cancel_event();
             match err {
                 LifecycleError::TargetExitedEarly { pid, exit_code } => {
                     self.record_target_exit(pid, exit_code);
@@ -1709,6 +2674,7 @@ impl LifecycleController {
             Ok(ts) => ts,
             Err(err) => {
                 drop(proc_handle);
+                self.clear_cancel_event();
                 self.fault(format!("query creation_time pid={pid} failed: {err}"));
                 return Err(LifecycleError::Process(err));
             }
@@ -1723,6 +2689,7 @@ impl LifecycleController {
         ) {
             Ok(st) => st,
             Err(SessionError::ProcessNotAlive { pid }) => {
+                self.clear_cancel_event();
                 self.record_target_exit(pid, None);
                 return Err(LifecycleError::TargetExitedEarly {
                     pid,
@@ -1730,6 +2697,7 @@ impl LifecycleController {
                 });
             }
             Err(err) => {
+                self.clear_cancel_event();
                 self.fault(format!("session open_with_handle failed: {err}"));
                 return Err(LifecycleError::Session(err));
             }
@@ -1737,6 +2705,7 @@ impl LifecycleController {
 
         if let Err(err) = self.start_exit_monitor_and_cancel(pid) {
             let _ = self.sessions.close();
+            self.clear_cancel_event();
             self.fault(format!("exit monitor startup failed: {err}"));
             return Err(err);
         }
@@ -1755,10 +2724,15 @@ impl LifecycleController {
     // Module pre-validation, load, and ready-event handshake
     // ------------------------------------------------------------------------
 
-    /// Pre-validates the local module file (path, PE32+ x64 headers, optional SHA-256), creates
-    /// named manual-reset ready and stop events, loads the DLL through the active session, waits
-    /// on `[ready_event, target_process, cancel_event]` with `spec.ready_timeout_ms`, and
-    /// transitions to [`LifecyclePhase::Active`].
+    /// Pre-validates the local module file (path, PE32+ x64 headers, optional SHA-256), loads the
+    /// DLL through the active session, and (when `spec.wait_for_ready` is `true`) waits on
+    /// `[ready_event, target_process, cancel_event]` with `spec.ready_timeout_ms` before
+    /// transitioning to [`LifecyclePhase::Active`].
+    ///
+    /// When `spec.wait_for_ready` is `false` (`--no-ready-wait`), skips creating/waiting on a
+    /// ready event and transitions directly from [`LifecyclePhase::LoadingModule`] to
+    /// [`LifecyclePhase::Active`] upon `LoadLibraryW` success while keeping PE64/SHA-256
+    /// validation and clean LIFO teardown.
     ///
     /// If `LoadLibraryW` times out without context restoration, the ready wait times out, or
     /// the ready wait is canceled after loading, the session is marked **tainted** and the phase
@@ -1787,7 +2761,7 @@ impl LifecycleController {
         if spec.load_timeout_ms == INFINITE {
             return Err(LifecycleError::InvalidTimeout(spec.load_timeout_ms));
         }
-        if spec.ready_timeout_ms == INFINITE {
+        if spec.wait_for_ready && spec.ready_timeout_ms == INFINITE {
             return Err(LifecycleError::InvalidTimeout(spec.ready_timeout_ms));
         }
 
@@ -1816,23 +2790,31 @@ impl LifecycleController {
             .pid
             .ok_or(LifecycleError::Session(SessionError::NoActiveSession))?;
 
-        // 2. Create named manual-reset ready and stop events before loading the DLL so the DLL's
-        //    init thread can open them immediately upon `LoadLibraryW`.
-        let nonce = EVENT_NAME_NONCE.fetch_add(1, Ordering::Relaxed);
-        let ready_name = spec
-            .ready_event_name
-            .clone()
-            .unwrap_or_else(|| format!("Local\\palepale_ready_{pid}_{nonce}"));
-        let stop_name = spec
-            .stop_event_name
-            .clone()
-            .unwrap_or_else(|| format!("Local\\palepale_stop_{pid}_{nonce}"));
-
+        // 2. Create named manual-reset events before loading the DLL so the DLL's init thread
+        //    can open them immediately upon `LoadLibraryW`. When `wait_for_ready == false`, no
+        //    ready event is created and a stop event is created only if explicitly requested.
         let sync_arc = self.sync_backend_arc();
-        let ready_event =
-            OwnedEvent::create_manual_reset_with(Arc::clone(&sync_arc), Some(&ready_name), false)?;
-        let stop_event =
-            OwnedEvent::create_manual_reset_with(sync_arc, Some(&stop_name), false)?;
+        let (ready_name, ready_event, stop_name, stop_event) = if spec.wait_for_ready {
+            let nonce = EVENT_NAME_NONCE.fetch_add(1, Ordering::Relaxed);
+            let r_name = spec
+                .ready_event_name
+                .clone()
+                .unwrap_or_else(|| format!("Local\\palepale_ready_{pid}_{nonce}"));
+            let s_name = spec
+                .stop_event_name
+                .clone()
+                .unwrap_or_else(|| format!("Local\\palepale_stop_{pid}_{nonce}"));
+            let r_ev =
+                OwnedEvent::create_manual_reset_with(Arc::clone(&sync_arc), Some(&r_name), false)?;
+            let s_ev = OwnedEvent::create_manual_reset_with(sync_arc, Some(&s_name), false)?;
+            (r_name, Some(r_ev), s_name, Some(s_ev))
+        } else if let Some(ref explicit_stop) = spec.stop_event_name {
+            let s_ev =
+                OwnedEvent::create_manual_reset_with(sync_arc, Some(explicit_stop), false)?;
+            (String::new(), None, explicit_stop.clone(), Some(s_ev))
+        } else {
+            (String::new(), None, String::new(), None)
+        };
 
         // 3. Load module through the active session.
         self.transition(LifecyclePhase::LoadingModule);
@@ -1874,6 +2856,26 @@ impl LifecycleController {
             }
         };
 
+        // 3b. `--no-ready-wait`: transition LoadingModule -> Active immediately without WaitingReady.
+        let Some(ready_event) = ready_event else {
+            if let Some(s_ev) = stop_event {
+                self.stop_events.push(s_ev);
+            }
+            self.transition(LifecyclePhase::Active);
+            self.push_event(LifecycleEvent::ModuleReady {
+                name: record.name.clone(),
+                handle: record.handle,
+                ready_event: String::new(),
+                stop_event: stop_name.clone(),
+            });
+            return Ok(LoadedModuleReady {
+                record,
+                ready_event_name: String::new(),
+                stop_event_name: stop_name,
+                sha256: actual_sha256,
+            });
+        };
+
         // 4. Wait on [ready_event, target_process_handle, cancel_event] with bounded timeout.
         self.transition(LifecyclePhase::WaitingReady);
         let proc_raw = self
@@ -1891,12 +2893,15 @@ impl LifecycleController {
         let wait_handles = [ready_event.as_raw(), proc_raw, cancel_raw];
         // SAFETY: All three handles (`ready_event`, `proc_raw`, `cancel_event`) remain owned and
         // live for the entire duration of `wait_any_with`.
-        let wait_res = unsafe { wait_any_with(self.backend.as_ref(), &wait_handles, spec.ready_timeout_ms) };
+        let wait_res =
+            unsafe { wait_any_with(self.backend.as_ref(), &wait_handles, spec.ready_timeout_ms) };
 
         // Store the created events so teardown can signal `stop_event` (when untainted) and close
         // both handles deterministically.
         self.ready_events.push(ready_event);
-        self.stop_events.push(stop_event);
+        if let Some(s_ev) = stop_event {
+            self.stop_events.push(s_ev);
+        }
 
         match wait_res {
             Ok(WaitOutcome::Signaled(0)) => {
@@ -2100,7 +3105,7 @@ impl LifecycleController {
         // 5. Release local Win32 event handles.
         self.stop_events.clear();
         self.ready_events.clear();
-        self.cancel_event = None;
+        self.clear_cancel_event();
 
         // 6. If we launched the process and policy requests terminate-on-close, terminate or close job.
         if self.launched_by_controller && self.policy.terminate_on_close {
@@ -2248,18 +3253,19 @@ pub(crate) mod test_backend {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::io;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::path::Path;
     use std::rc::Rc;
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use shared::hypercall::{HcMemStatus, MemOpResponse};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, FILETIME, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0,
-        WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
+        STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{MODULEENTRY32W, PROCESSENTRY32W};
     use windows_sys::Win32::System::Memory::{
@@ -2269,20 +3275,23 @@ mod tests {
 
     use crate::arch::PAGE_SIZE;
     use crate::hypercall::{MemOpError, MemOpErrorKind};
-    use crate::nt::launch::{CreatedProcessInfo, LaunchBackend, LaunchSpec};
-    use crate::nt::process::{ProcessBackend, ProcessError, ProcessModule};
+    use crate::nt::launch::{CreatedProcessInfo, LaunchBackend, LaunchError, LaunchSpec};
+    use crate::nt::process::{
+        ProcessAccessHint, ProcessArchitecture, ProcessBackend, ProcessError, ProcessModule,
+        TARGET_QUERY_ACCESS,
+    };
     use crate::nt::remote_alloc::{RemoteAllocBackend, RemoteMemoryInfo};
     use crate::nt::sync::{INFINITE, SyncBackend, WaitOutcome};
     use crate::nt::thread::{AlignedContext, ThreadBackend};
     use crate::sys::kernel::KernelState;
     use crate::sys::process::{ProcessResolveError, ResolvedProcess};
-    use crate::sys::session::{SessionBackend, active_session_pid};
+    use crate::sys::session::{SessionBackend, SessionError, active_session_pid};
 
     use super::test_backend::{ABSENT_BACKEND_PANIC, retain_native_backend, with_backends};
     use super::{
-        AttachTarget, LifecycleBackend, LifecycleController, LifecycleError, LifecycleEvent,
-        LifecyclePhase, LifecyclePolicy, ModuleLoadSpec, format_sha256_hex, parse_sha256_hex,
-        sha256,
+        AttachTarget, CancelTrigger, LifecycleBackend, LifecycleController, LifecycleError,
+        LifecycleErrorMeta, LifecycleEvent, LifecyclePhase, LifecyclePolicy, ModuleLoadSpec,
+        SharedLifecycleCancel, format_sha256_hex, parse_sha256_hex, sha256,
     };
 
     const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
@@ -2385,9 +3394,27 @@ mod tests {
         img
     }
 
+    /// Builds a valid 32-bit PE32 (x86 / WOW64) image (`Machine = 0x014C`, `Magic = 0x010B`).
+    fn build_pe32_x86() -> Vec<u8> {
+        let mut img = vec![0u8; 0x1000];
+        write_u16_le(&mut img, 0x00, 0x5A4D);
+        let lfanew = 0x80usize;
+        write_i32_le(&mut img, 0x3C, lfanew as i32);
+        write_u32_le(&mut img, lfanew, 0x0000_4550);
+        write_u16_le(&mut img, lfanew + 0x04, 0x014C);
+        write_u16_le(&mut img, lfanew + 0x06, 1);
+        write_u16_le(&mut img, lfanew + 0x14, 0x00E0);
+        write_u16_le(&mut img, lfanew + 0x16, 0x0102);
+        let opt = lfanew + 0x18;
+        write_u16_le(&mut img, opt, 0x010B);
+        write_u32_le(&mut img, opt + 0x38, 0x1000);
+        img
+    }
+
     fn test_kernel() -> KernelState {
         let mut kernel = KernelState::new();
-        kernel.curr_cr3 = WRITER_CR3;
+        kernel.user_cr3 = WRITER_CR3;
+        kernel.kernel_cr3 = WRITER_CR3;
         kernel
     }
 
@@ -2465,6 +3492,12 @@ mod tests {
         exit_on_primary_resume: Option<u32>,
         /// Track how many times `wait_for_multiple_objects` was called (to prove zero busy polling).
         wait_multiple_calls: usize,
+        /// Optional per-PID overrides for `dry_run_attach` / process inspection tests.
+        missing_pids: HashSet<u32>,
+        denied_session_pids: HashSet<u32>,
+        denied_all_pids: HashSet<u32>,
+        wow64_pids: HashSet<u32>,
+        handle_pids: HashMap<usize, u32>,
         ops: Vec<MockOp>,
     }
 
@@ -2545,6 +3578,11 @@ mod tests {
                     on_load_action: OnLoadAction::SignalReadyImmediate,
                     exit_on_primary_resume: None,
                     wait_multiple_calls: 0,
+                    missing_pids: HashSet::new(),
+                    denied_session_pids: HashSet::new(),
+                    denied_all_pids: HashSet::new(),
+                    wow64_pids: HashSet::new(),
+                    handle_pids: HashMap::new(),
                     ops: Vec::new(),
                 }),
                 cv: Condvar::new(),
@@ -2898,10 +3936,26 @@ mod tests {
     }
 
     impl ProcessBackend for UnifiedBackendHandle {
-        fn open_process(&self, _desired_access: u32, _inherit_handle: bool, pid: u32) -> HANDLE {
+        fn open_process(&self, desired_access: u32, _inherit_handle: bool, pid: u32) -> HANDLE {
             let mut st = self.0.inner.lock().expect("lock");
             st.ops.push(MockOp::OpenProcess { pid });
-            FAKE_ATTACH_PROC
+            if st.missing_pids.contains(&pid) {
+                st.last_error = ERROR_INVALID_PARAMETER;
+                return core::ptr::null_mut();
+            }
+            if st.denied_all_pids.contains(&pid)
+                || (st.denied_session_pids.contains(&pid) && desired_access != TARGET_QUERY_ACCESS)
+            {
+                st.last_error = ERROR_ACCESS_DENIED;
+                return core::ptr::null_mut();
+            }
+            let h = if pid == st.pid {
+                FAKE_ATTACH_PROC
+            } else {
+                core::ptr::without_provenance_mut(0x1_0000 + pid as usize)
+            };
+            st.handle_pids.insert(h.addr(), pid);
+            h
         }
 
         unsafe fn close_handle(&self, handle: HANDLE) -> BOOL {
@@ -2948,8 +4002,13 @@ mod tests {
             1
         }
 
-        unsafe fn is_wow64_process(&self, _handle: HANDLE, is_wow64: &mut BOOL) -> BOOL {
-            *is_wow64 = 0;
+        unsafe fn is_wow64_process(&self, handle: HANDLE, is_wow64: &mut BOOL) -> BOOL {
+            let st = self.0.inner.lock().expect("lock");
+            let is_w = st
+                .handle_pids
+                .get(&handle.addr())
+                .is_some_and(|pid| st.wow64_pids.contains(pid));
+            *is_wow64 = i32::from(is_w);
             1
         }
 
@@ -4136,5 +5195,558 @@ mod tests {
 
         #[cfg(not(miri))]
         retain_native_backend();
+    }
+
+    #[test]
+    fn dry_run_launch_attach_and_load_validate_read_only_without_spawning_or_mutating() {
+        let mock = UnifiedMock::new();
+        {
+            let mut st = mock.inner.lock().expect("lock");
+            st.local_files
+                .insert(r"C:\Apps\TargetApp.exe".to_owned(), build_pe64(0x8664, &[]));
+            st.local_files
+                .insert(r"C:\Apps\Wow64App.exe".to_owned(), build_pe32_x86());
+            st.local_files
+                .insert(r"C:\Apps\Arm64App.exe".to_owned(), build_pe64(0xAA64, &[]));
+            st.local_files
+                .insert(r"C:\Apps\Corrupt.exe".to_owned(), b"not a pe image".to_vec());
+            st.local_files
+                .insert(r"C:\mods\wow64.dll".to_owned(), build_pe32_x86());
+            st.local_files
+                .insert(r"C:\mods\corrupt.dll".to_owned(), b"bad!".to_vec());
+            st.process_list = vec![
+                (TARGET_PID, "TargetApp.exe".to_owned()),
+                (7001, "WowApp.exe".to_owned()),
+                (7002, "ProtectedX64.exe".to_owned()),
+                (7003, "ProtectedWow.exe".to_owned()),
+                (8001, "DupApp.exe".to_owned()),
+                (8002, "DupApp.exe".to_owned()),
+            ];
+            st.wow64_pids.insert(7001);
+            st.wow64_pids.insert(7003);
+            st.denied_session_pids.insert(7002);
+            st.denied_session_pids.insert(7003);
+            st.missing_pids.insert(9999);
+        }
+
+        let agent_sha = sha256(
+            mock.inner
+                .lock()
+                .expect("lock")
+                .local_files
+                .get(r"C:\mods\agent.dll")
+                .expect("agent"),
+        );
+
+        run_with_unified(&mock, || {
+            let ctrl = LifecycleController::new();
+            assert_eq!(ctrl.phase(), LifecyclePhase::Idle);
+
+            // 1. `dry_run_launch`: valid x64 PE32+ executable succeeds with zero process/job ops.
+            let launch_plan = ctrl
+                .dry_run_launch(
+                    &LaunchSpec::new(r"C:\Apps\TargetApp.exe").with_kill_on_close_job(true),
+                    LifecyclePolicy::terminate_on_close(),
+                    1500,
+                )
+                .expect("dry_run_launch x64");
+            assert_eq!(launch_plan.executable, r"C:\Apps\TargetApp.exe");
+            assert_eq!(launch_plan.arch, ProcessArchitecture::X64);
+            assert_eq!(launch_plan.file_size, 0x3000);
+            assert!(launch_plan.kill_on_close_job);
+            assert_eq!(launch_plan.current_phase, LifecyclePhase::Idle);
+            assert!(mock.ops().is_empty(), "dry_run_launch must perform zero OS mutating ops");
+
+            // 32-bit WOW64, ARM64, corrupt, and missing launch executables are rejected read-only.
+            let err_wow = ctrl
+                .dry_run_launch(
+                    &LaunchSpec::new(r"C:\Apps\Wow64App.exe"),
+                    LifecyclePolicy::terminate_on_close(),
+                    500,
+                )
+                .unwrap_err();
+            assert_eq!(err_wow.error_meta().code, "unsupported_architecture");
+            let err_arm = ctrl
+                .dry_run_launch(
+                    &LaunchSpec::new(r"C:\Apps\Arm64App.exe"),
+                    LifecyclePolicy::terminate_on_close(),
+                    500,
+                )
+                .unwrap_err();
+            assert_eq!(err_arm.error_meta().code, "unsupported_architecture");
+            let err_corrupt = ctrl
+                .dry_run_launch(
+                    &LaunchSpec::new(r"C:\Apps\Corrupt.exe"),
+                    LifecyclePolicy::terminate_on_close(),
+                    500,
+                )
+                .unwrap_err();
+            assert_eq!(err_corrupt.error_meta().code, "invalid_pe_image");
+            let err_missing = ctrl
+                .dry_run_launch(
+                    &LaunchSpec::new(r"C:\Apps\Missing.exe"),
+                    LifecyclePolicy::terminate_on_close(),
+                    500,
+                )
+                .unwrap_err();
+            assert_eq!(err_missing.error_meta().code, "target_not_found");
+            assert!(mock.ops().is_empty());
+
+            // 2. `dry_run_attach`: resolves PID/name, probes and immediately closes temporary handle.
+            let attach_plan = ctrl
+                .dry_run_attach(&AttachTarget::Name("TargetApp".to_owned()), 1000)
+                .expect("dry_run_attach by name");
+            assert_eq!(attach_plan.pid, TARGET_PID);
+            assert_eq!(attach_plan.name.as_deref(), Some("TargetApp.exe"));
+            assert_eq!(attach_plan.arch, ProcessArchitecture::X64);
+            assert_eq!(attach_plan.access, ProcessAccessHint::Ok);
+            assert_eq!(attach_plan.current_phase, LifecyclePhase::Idle);
+            let ops = mock.ops();
+            assert!(ops.contains(&MockOp::OpenProcess { pid: TARGET_PID }));
+            assert!(ops.contains(&MockOp::CloseProcessHandle(FAKE_ATTACH_PROC.addr())));
+            assert!(!ops.iter().any(|o| matches!(
+                o,
+                MockOp::CreateProcess { .. }
+                    | MockOp::CreateJob
+                    | MockOp::CreateNamedEvent(_)
+                    | MockOp::LoadLibrary(_)
+            )));
+            assert_eq!(active_session_pid(), None);
+
+            // WOW64, access-denied x64, access-denied WOW64, missing PID, and ambiguous name errors.
+            assert_eq!(
+                ctrl.dry_run_attach(&AttachTarget::Pid(7001), 500)
+                    .unwrap_err()
+                    .error_meta()
+                    .code,
+                "unsupported_architecture"
+            );
+            let denied_meta = ctrl
+                .dry_run_attach(&AttachTarget::Pid(7002), 500)
+                .unwrap_err()
+                .error_meta();
+            assert_eq!(denied_meta.code, "access_denied");
+            assert_eq!(denied_meta.win32_error, Some(ERROR_ACCESS_DENIED));
+            assert_eq!(
+                ctrl.dry_run_attach(&AttachTarget::Pid(7003), 500)
+                    .unwrap_err()
+                    .error_meta()
+                    .code,
+                "unsupported_architecture"
+            );
+            let missing_pid_meta = ctrl
+                .dry_run_attach(&AttachTarget::Pid(9999), 500)
+                .unwrap_err()
+                .error_meta();
+            assert_eq!(missing_pid_meta.code, "process_not_found");
+            assert_eq!(missing_pid_meta.win32_error, Some(ERROR_INVALID_PARAMETER));
+            let ambig_meta = ctrl
+                .dry_run_attach(&AttachTarget::Name("DupApp.exe".to_owned()), 500)
+                .unwrap_err()
+                .error_meta();
+            assert_eq!(ambig_meta.code, "ambiguous_process_name");
+            assert_eq!(ambig_meta.pids, vec![8001, 8002]);
+
+            // 3. `dry_run_load`: validates PE32+ x64 + SHA-256 without creating events or loading.
+            mock.inner.lock().expect("lock").ops.clear();
+            let load_spec = ModuleLoadSpec::new(r"C:\mods\agent.dll")
+                .with_expected_sha256(agent_sha)
+                .with_wait_for_ready(false);
+            let load_plan = ctrl.dry_run_load(&load_spec).expect("dry_run_load");
+            assert_eq!(load_plan.name, "agent.dll");
+            assert_eq!(load_plan.arch, ProcessArchitecture::X64);
+            assert_eq!(load_plan.sha256, agent_sha);
+            assert!(load_plan.sha256_verified);
+            assert!(!load_plan.wait_for_ready);
+            assert_eq!(load_plan.current_phase, LifecyclePhase::Idle);
+            assert!(mock.ops().is_empty());
+
+            // Hash mismatch, WOW64 DLL, corrupt DLL, and missing DLL errors.
+            assert_eq!(
+                ctrl.dry_run_load(
+                    &ModuleLoadSpec::new(r"C:\mods\agent.dll").with_expected_sha256([0xEE; 32])
+                )
+                .unwrap_err()
+                .error_meta()
+                .code,
+                "sha256_mismatch"
+            );
+            assert_eq!(
+                ctrl.dry_run_load(&ModuleLoadSpec::new(r"C:\mods\wow64.dll"))
+                    .unwrap_err()
+                    .error_meta()
+                    .code,
+                "unsupported_architecture"
+            );
+            assert_eq!(
+                ctrl.dry_run_load(&ModuleLoadSpec::new(r"C:\mods\corrupt.dll"))
+                    .unwrap_err()
+                    .error_meta()
+                    .code,
+                "invalid_pe_image"
+            );
+            assert_eq!(
+                ctrl.dry_run_load(&ModuleLoadSpec::new(r"C:\mods\missing.dll"))
+                    .unwrap_err()
+                    .error_meta()
+                    .code,
+                "module_not_found"
+            );
+            assert!(mock.ops().is_empty());
+            assert_eq!(ctrl.phase(), LifecyclePhase::Idle);
+            assert!(ctrl.poll_events().is_empty());
+        });
+    }
+
+    #[test]
+    fn load_and_await_ready_no_ready_wait_skips_ready_event_and_tears_down_cleanly() {
+        let kernel = test_kernel();
+        let mock = UnifiedMock::new();
+        {
+            let mut st = mock.inner.lock().expect("lock");
+            st.on_load_action = OnLoadAction::NeverSignalReady;
+            st.local_files
+                .insert(r"C:\mods\bad.dll".to_owned(), b"not-pe".to_vec());
+        }
+        let agent_sha = sha256(
+            mock.inner
+                .lock()
+                .expect("lock")
+                .local_files
+                .get(r"C:\mods\agent.dll")
+                .expect("agent"),
+        );
+
+        run_with_unified(&mock, || {
+            let mut ctrl = LifecycleController::new();
+            let _ = ctrl
+                .attach_and_establish(&kernel, &AttachTarget::Pid(TARGET_PID), 500)
+                .expect("attach");
+            let _ = ctrl.poll_events();
+
+            // Local PE64 & SHA-256 pre-validation still executes when `wait_for_ready == false`.
+            assert_eq!(
+                ctrl.load_and_await_ready(
+                    &ModuleLoadSpec::new(r"C:\mods\bad.dll").with_wait_for_ready(false)
+                )
+                .unwrap_err()
+                .error_meta()
+                .code,
+                "invalid_pe_image"
+            );
+            assert_eq!(
+                ctrl.load_and_await_ready(
+                    &ModuleLoadSpec::new(r"C:\mods\agent.dll")
+                        .with_expected_sha256([0xAA; 32])
+                        .with_wait_for_ready(false)
+                )
+                .unwrap_err()
+                .error_meta()
+                .code,
+                "sha256_mismatch"
+            );
+            assert_eq!(ctrl.phase(), LifecyclePhase::SessionReady);
+
+            // Load first module with `--no-ready-wait` and no explicit stop event:
+            // transitions LoadingModule -> Active without creating any named events or waiting.
+            mock.inner.lock().expect("lock").ops.clear();
+            let ready1 = ctrl
+                .load_and_await_ready(
+                    &ModuleLoadSpec::new(r"C:\mods\agent.dll")
+                        .with_expected_sha256(agent_sha)
+                        .with_wait_for_ready(false),
+                )
+                .expect("load without ready wait");
+            assert_eq!(ctrl.phase(), LifecyclePhase::Active);
+            assert!(!ctrl.is_tainted());
+            assert!(ready1.ready_event_name.is_empty());
+            assert!(ready1.stop_event_name.is_empty());
+            assert_eq!(ready1.sha256, agent_sha);
+
+            let ops1 = mock.ops();
+            assert!(!ops1.iter().any(|op| matches!(op, MockOp::CreateNamedEvent(_))));
+            assert!(ops1.contains(&MockOp::LoadLibrary(r"C:\mods\agent.dll".to_owned())));
+
+            let events = ctrl.poll_events();
+            assert!(events.contains(&LifecycleEvent::PhaseChanged {
+                from: LifecyclePhase::SessionReady,
+                to: LifecyclePhase::LoadingModule,
+            }));
+            assert!(events.contains(&LifecycleEvent::PhaseChanged {
+                from: LifecyclePhase::LoadingModule,
+                to: LifecyclePhase::Active,
+            }));
+            assert!(!events.iter().any(|ev| matches!(
+                ev,
+                LifecycleEvent::PhaseChanged {
+                    to: LifecyclePhase::WaitingReady,
+                    ..
+                }
+            )));
+
+            // Load second module with `--no-ready-wait` + explicit `--stop-event`:
+            // creates ONLY the explicit stop event and still skips `WaitingReady`.
+            mock.inner.lock().expect("lock").ops.clear();
+            let ready2 = ctrl
+                .load_and_await_ready(
+                    &ModuleLoadSpec::new(r"C:\mods\mod_a.dll")
+                        .with_wait_for_ready(false)
+                        .with_stop_event_name("Local\\explicit_stop_only"),
+                )
+                .expect("load second module without ready wait");
+            assert!(ready2.ready_event_name.is_empty());
+            assert_eq!(ready2.stop_event_name, "Local\\explicit_stop_only");
+            let ops2 = mock.ops();
+            assert_eq!(
+                ops2.iter()
+                    .filter(|op| matches!(op, MockOp::CreateNamedEvent(_)))
+                    .count(),
+                1
+            );
+            assert!(ops2.contains(&MockOp::CreateNamedEvent(
+                "Local\\explicit_stop_only".to_owned()
+            )));
+
+            // Teardown signals the explicit stop event and unloads both DLLs LIFO.
+            mock.inner.lock().expect("lock").ops.clear();
+            let report = ctrl.teardown();
+            assert!(report.monitor_joined);
+            assert!(report.stop_signaled);
+            let sess = report.session_report.expect("session report");
+            assert_eq!(sess.unloaded_modules.len(), 2);
+            let td_ops = mock.ops();
+            let i_stop = td_ops
+                .iter()
+                .position(|o| o == &MockOp::SetEvent("Local\\explicit_stop_only".to_owned()))
+                .expect("stop event signaled");
+            let i_free_2 = td_ops
+                .iter()
+                .position(|o| o == &MockOp::FreeLibrary(ready2.record.handle))
+                .expect("free mod_a");
+            let i_free_1 = td_ops
+                .iter()
+                .position(|o| o == &MockOp::FreeLibrary(ready1.record.handle))
+                .expect("free agent");
+            assert!(i_stop < i_free_2 && i_free_2 < i_free_1);
+        });
+    }
+
+    #[test]
+    fn shared_cancel_interrupts_launch_and_attach_waits_promptly_without_taint() {
+        let kernel = test_kernel();
+
+        // 1. Cancel during `attach_and_establish` by name while waiting for process to appear.
+        let mock_name = UnifiedMock::new();
+        mock_name.inner.lock().expect("lock").process_list.clear();
+        run_with_unified(&mock_name, || {
+            let mut ctrl = LifecycleController::new();
+            let shared_cancel = ctrl.shared_cancel();
+            let cancel_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                let trigger = shared_cancel.cancel_or_arm().expect("cancel attach name");
+                assert!(matches!(trigger, CancelTrigger::Signaled | CancelTrigger::Armed(_)));
+            });
+
+            let start = Instant::now();
+            let err = ctrl
+                .attach_and_establish(&kernel, &AttachTarget::Name("NeverAppears.exe".to_owned()), 30_000)
+                .unwrap_err();
+            let elapsed = start.elapsed();
+            cancel_thread.join().expect("join cancel thread");
+
+            assert_eq!(err, LifecycleError::EstablishCanceled);
+            assert_eq!(err.error_meta(), LifecycleErrorMeta::new("canceled"));
+            assert!(!ctrl.is_tainted(), "establish cancel must NOT taint the controller");
+            assert_eq!(ctrl.phase(), LifecyclePhase::Faulted);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "attach-by-name wait must wake promptly on cancel (took {elapsed:?})"
+            );
+            assert!(!mock_name.ops().iter().any(|op| matches!(
+                op,
+                MockOp::TerminateProcess { .. } | MockOp::TerminateJob { .. }
+            )));
+            let _ = ctrl.teardown();
+        });
+
+        // 2. Cancel during `attach_and_establish` by PID while waiting for main module image.
+        let mock_pid = UnifiedMock::new();
+        mock_pid
+            .inner
+            .lock()
+            .expect("lock")
+            .empty_module_snapshots_remaining = usize::MAX;
+        run_with_unified(&mock_pid, || {
+            let mut ctrl = LifecycleController::new();
+            let shared_cancel = ctrl.shared_cancel();
+            let cancel_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = shared_cancel.cancel_or_arm().expect("cancel attach pid");
+            });
+
+            let start = Instant::now();
+            let err = ctrl
+                .attach_and_establish(&kernel, &AttachTarget::Pid(TARGET_PID), 30_000)
+                .unwrap_err();
+            let elapsed = start.elapsed();
+            cancel_thread.join().expect("join cancel thread");
+
+            assert_eq!(err, LifecycleError::EstablishCanceled);
+            assert!(!ctrl.is_tainted());
+            assert_eq!(ctrl.phase(), LifecyclePhase::Faulted);
+            assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+            assert!(!mock_pid.ops().iter().any(|op| matches!(
+                op,
+                MockOp::TerminateProcess { .. } | MockOp::TerminateJob { .. }
+            )));
+            let _ = ctrl.teardown();
+        });
+
+        // 3. Cancel during `launch_and_establish` while waiting for main module image:
+        //    terminates and closes the kill-on-close job cleanly without taint.
+        let mock_launch = UnifiedMock::new();
+        mock_launch
+            .inner
+            .lock()
+            .expect("lock")
+            .empty_module_snapshots_remaining = usize::MAX;
+        run_with_unified(&mock_launch, || {
+            let mut ctrl = LifecycleController::new();
+            let shared_cancel = ctrl.shared_cancel();
+            let cancel_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = shared_cancel.cancel_or_arm().expect("cancel launch");
+            });
+
+            let start = Instant::now();
+            let err = ctrl
+                .launch_and_establish(
+                    &kernel,
+                    &LaunchSpec::new(r"C:\Apps\TargetApp.exe").with_kill_on_close_job(true),
+                    LifecyclePolicy::terminate_on_close(),
+                    30_000,
+                )
+                .unwrap_err();
+            let elapsed = start.elapsed();
+            cancel_thread.join().expect("join cancel thread");
+
+            assert_eq!(err, LifecycleError::EstablishCanceled);
+            assert!(!ctrl.is_tainted());
+            assert_eq!(ctrl.phase(), LifecyclePhase::Faulted);
+            assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+            let ops = mock_launch.ops();
+            assert!(ops.iter().any(|op| matches!(op, MockOp::TerminateJob { .. })));
+            assert!(ops.iter().any(|op| matches!(op, MockOp::CloseJob(_))));
+            let _ = ctrl.teardown();
+        });
+    }
+
+    #[test]
+    fn shared_cancel_arm_and_clear_pending_semantics() {
+        let kernel = test_kernel();
+        let mock = UnifiedMock::new();
+        run_with_unified(&mock, || {
+            let mut ctrl = LifecycleController::new();
+            let shared = ctrl.shared_cancel();
+
+            // Arming before any cancel event exists returns `Armed` and fires on install.
+            let armed_flag = match shared.cancel_or_arm().expect("arm") {
+                CancelTrigger::Armed(flag) => flag,
+                CancelTrigger::Signaled => panic!("expected Armed before install"),
+            };
+            assert!(!armed_flag.load(Ordering::Acquire));
+
+            let err = ctrl
+                .launch_and_establish(
+                    &kernel,
+                    &LaunchSpec::new(r"C:\Apps\TargetApp.exe"),
+                    LifecyclePolicy::terminate_on_close(),
+                    500,
+                )
+                .unwrap_err();
+            assert_eq!(err, LifecycleError::EstablishCanceled);
+            assert!(armed_flag.load(Ordering::Acquire));
+            assert!(
+                !mock.ops().iter().any(|op| matches!(op, MockOp::CreateProcess { .. })),
+                "pre-armed cancel must abort before CreateProcess"
+            );
+
+            // Clearing pending arm prevents leaking a cancel into a later cycle.
+            let _ = ctrl.teardown();
+            assert!(ctrl.reset_if_closed());
+            let stale = match shared.cancel_or_arm().expect("arm stale") {
+                CancelTrigger::Armed(flag) => flag,
+                CancelTrigger::Signaled => panic!("expected Armed after teardown"),
+            };
+            shared.clear_pending();
+            assert!(!stale.load(Ordering::Acquire));
+            assert!(!shared.cancel_active().expect("cancel_active when idle"));
+
+            let snap = ctrl
+                .attach_and_establish(&kernel, &AttachTarget::Pid(TARGET_PID), 500)
+                .expect("attach succeeds after clear_pending");
+            assert_eq!(snap.phase, LifecyclePhase::SessionReady);
+            let _ = ctrl.teardown();
+        });
+
+        let fresh = SharedLifecycleCancel::new();
+        assert!(!fresh.cancel_active().expect("idle cancel_active"));
+    }
+
+    #[test]
+    fn lifecycle_error_meta_formats_codes_taint_pids_and_win32() {
+        let ambig = LifecycleError::Process(ProcessError::AmbiguousProcessName {
+            name: "dup.exe".to_owned(),
+            pids: vec![100, 200, 300],
+        });
+        assert_eq!(
+            ambig.error_meta().format_line(),
+            "err_code=ambiguous_process_name pids=100,200,300"
+        );
+
+        let denied = LifecycleError::Process(ProcessError::OpenFailed {
+            pid: 42,
+            access: 0x1F0FFF,
+            win32_error: ERROR_ACCESS_DENIED,
+        });
+        assert_eq!(
+            denied.error_meta().format_line(),
+            "err_code=access_denied win32=5"
+        );
+
+        let ready_cancel = LifecycleError::Canceled;
+        assert_eq!(
+            ready_cancel.error_meta().format_line(),
+            "err_code=canceled tainted=true"
+        );
+
+        let est_cancel = LifecycleError::EstablishCanceled;
+        assert_eq!(est_cancel.error_meta().format_line(), "err_code=canceled");
+
+        let ready_to = LifecycleError::ReadyTimeout {
+            module: "agent.dll".to_owned(),
+            timeout_ms: 5000,
+        };
+        assert_eq!(
+            ready_to.error_meta().format_line(),
+            "err_code=ready_timeout tainted=true"
+        );
+
+        let launch_missing = LifecycleError::Launch(LaunchError::CreateProcessFailed {
+            executable: r"C:\missing.exe".to_owned(),
+            win32_error: 2,
+        });
+        assert_eq!(
+            launch_missing.error_meta().format_line(),
+            "err_code=target_not_found win32=2"
+        );
+
+        let session_active = LifecycleError::Session(SessionError::SessionAlreadyActive {
+            active_pid: 4242,
+        });
+        assert_eq!(
+            session_active.error_meta().format_line(),
+            "err_code=session_already_active pids=4242"
+        );
     }
 }

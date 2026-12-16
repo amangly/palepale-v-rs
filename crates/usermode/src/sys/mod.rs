@@ -95,7 +95,8 @@ mod tests {
             &mut kernel,
             |k| {
                 events.borrow_mut().push("kernel_init");
-                k.curr_cr3 = 0;
+                k.user_cr3 = 0;
+                k.kernel_cr3 = 0;
                 false
             },
             |_| {
@@ -129,7 +130,8 @@ mod tests {
             &mut kernel,
             |k| {
                 events.borrow_mut().push("kernel_init");
-                k.curr_cr3 = 0x0000_0000_001A_D000;
+                k.user_cr3 = 0x0000_0000_001A_D000;
+                k.kernel_cr3 = 0x0000_0000_001A_D000;
                 k.modules_list.insert(
                     b"ntoskrnl.exe".to_vec(),
                     KernelModule {
@@ -142,7 +144,8 @@ mod tests {
             },
             |k| {
                 events.borrow_mut().push("hook_init");
-                assert_eq!(k.curr_cr3, 0x0000_0000_001A_D000);
+                assert_eq!(k.user_cr3, 0x0000_0000_001A_D000);
+                assert_eq!(k.kernel_cr3, 0x0000_0000_001A_D000);
                 assert!(k.nt().is_some());
                 false
             },
@@ -160,11 +163,13 @@ mod tests {
         assert!(init_with(
             &mut kernel_pub,
             |k| {
-                k.curr_cr3 = 0x0000_0000_002B_E000;
+                k.user_cr3 = 0x0000_0000_002B_E000;
+                k.kernel_cr3 = 0x0000_0000_002B_E000;
                 true
             },
             |k| {
-                assert_eq!(k.curr_cr3, 0x0000_0000_002B_E000);
+                assert_eq!(k.user_cr3, 0x0000_0000_002B_E000);
+                assert_eq!(k.kernel_cr3, 0x0000_0000_002B_E000);
                 false
             },
         ));
@@ -179,12 +184,14 @@ mod tests {
             &mut kernel,
             |k| {
                 events.borrow_mut().push("kernel_init");
-                k.curr_cr3 = 0x0000_0000_003C_F000;
+                k.user_cr3 = 0x0000_0000_003C_F000;
+                k.kernel_cr3 = 0x0000_0000_003C_F000;
                 true
             },
             |k| {
                 events.borrow_mut().push("hook_init");
-                assert_eq!(k.curr_cr3, 0x0000_0000_003C_F000);
+                assert_eq!(k.user_cr3, 0x0000_0000_003C_F000);
+                assert_eq!(k.kernel_cr3, 0x0000_0000_003C_F000);
                 true
             },
             |_| {

@@ -1,20 +1,21 @@
 use iced_x86::{Decoder, DecoderOptions, MemorySize, Mnemonic, OpKind, Register};
-use shared::hypercall::{ALLOWED_KEY, HcInfo, HcType};
+use shared::hypercall::{HcInfo, HcType};
 use usermode::hook::encode::{
     ABS_JMP_SIZE, MONITOR_STUB_SIZE, encode_abs_jmp, encode_monitor_stub,
 };
 
+const TEST_BOOT_KEY: u64 = 0x0000_B4E1_92D3_47A5;
 const CONST_ABS_JMP_MIXED: [u8; ABS_JMP_SIZE] = encode_abs_jmp(0x0123_4567_89AB_CDEF);
 const CONST_ABS_JMP_KERNEL: [u8; ABS_JMP_SIZE] = encode_abs_jmp(0xFFFF_F801_8000_1234);
 const CONST_ABS_JMP_LOW_SIGN_ONLY: [u8; ABS_JMP_SIZE] = encode_abs_jmp(0x0000_0000_8000_0000);
-const CONST_MONITOR_STUB: [u8; MONITOR_STUB_SIZE] = encode_monitor_stub();
+const CONST_MONITOR_STUB: [u8; MONITOR_STUB_SIZE] = encode_monitor_stub(TEST_BOOT_KEY);
 
 #[test]
 fn size_constants_and_output_lengths() {
     assert_eq!(ABS_JMP_SIZE, 14);
     assert_eq!(MONITOR_STUB_SIZE, 14);
     assert_eq!(encode_abs_jmp(0).len(), 14);
-    assert_eq!(encode_monitor_stub().len(), 14);
+    assert_eq!(encode_monitor_stub(TEST_BOOT_KEY).len(), 14);
 }
 
 #[test]
@@ -127,33 +128,44 @@ fn abs_jmp_independent_high_half_variation() {
 
 #[test]
 fn monitor_stub_golden_exact_bytes() {
-    // Literal golden independent of `HcInfo::new`, `HcType::AddLog`, and `ALLOWED_KEY`:
+    // Literal golden for `TEST_BOOT_KEY = 0xB4E1_92D3_47A5`:
     //   push rcx                              -> 51
-    //   mov rcx, 0x08A3_B55C_7927_0009        -> 48 B9 09 00 27 79 5C B5 A3 08
+    //   mov rcx, 0xB4E1_92D3_47A5_0009        -> 48 B9 09 00 A5 47 D3 92 E1 B4
     //     type (AddLog = 9)                   -> 09 00
-    //     key  (0x08A3_B55C_7927)             -> 27 79 5C B5 A3 08
+    //     key  (0xB4E1_92D3_47A5)             -> A5 47 D3 92 E1 B4
     //   cpuid                                 -> 0F A2
     //   pop rcx                               -> 59
     let expected: [u8; 14] = [
-        0x51, 0x48, 0xB9, 0x09, 0x00, 0x27, 0x79, 0x5C, 0xB5, 0xA3, 0x08, 0x0F, 0xA2, 0x59,
+        0x51, 0x48, 0xB9, 0x09, 0x00, 0xA5, 0x47, 0xD3, 0x92, 0xE1, 0xB4, 0x0F, 0xA2, 0x59,
     ];
-    let stub = encode_monitor_stub();
+    let stub = encode_monitor_stub(TEST_BOOT_KEY);
     assert_eq!(stub, expected);
 
     // Explicit byte-slice assertions for the type and 48-bit key fields.
     assert_eq!(&stub[3..5], &[0x09, 0x00]);
-    assert_eq!(&stub[5..11], &[0x27, 0x79, 0x5C, 0xB5, 0xA3, 0x08]);
+    assert_eq!(&stub[5..11], &[0xA5, 0x47, 0xD3, 0x92, 0xE1, 0xB4]);
 
     // Cross-check decoded immediate against `shared::hypercall`.
     let imm_bytes: [u8; 8] = stub[3..11].try_into().unwrap();
     let imm = u64::from_le_bytes(imm_bytes);
-    assert_eq!(imm, 0x08A3_B55C_7927_0009);
+    assert_eq!(imm, 0xB4E1_92D3_47A5_0009);
 
     let info = HcInfo::from_raw(imm);
-    assert_eq!(info, HcInfo::new(HcType::AddLog, ALLOWED_KEY));
+    assert_eq!(info, HcInfo::new(HcType::AddLog, TEST_BOOT_KEY));
     assert_eq!(info.hc_type(), Some(HcType::AddLog));
-    assert_eq!(info.key(), 0x08A3_B55C_7927);
-    assert!(info.is_valid_key());
+    assert_eq!(info.key(), TEST_BOOT_KEY);
+    assert!(info.matches_key(TEST_BOOT_KEY));
+    assert!(!info.matches_key(TEST_BOOT_KEY ^ 1));
+
+    // Upper 16 bits of key argument are masked to 48 bits, and distinct keys produce distinct stubs.
+    let truncated = encode_monitor_stub(0xDEAD_0000_0000_0000 | TEST_BOOT_KEY);
+    assert_eq!(truncated, stub);
+    let other = encode_monitor_stub(0x0000_1234_5678_9ABC);
+    assert_ne!(other, stub);
+    assert_eq!(
+        &other[5..11],
+        &[0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12]
+    );
 }
 
 #[test]
@@ -168,7 +180,7 @@ fn const_evaluation_matches_literal_goldens() {
         0x68, 0x00, 0x00, 0x00, 0x80, 0xC7, 0x44, 0x24, 0x04, 0x00, 0x00, 0x00, 0x00, 0xC3,
     ];
     let expected_monitor: [u8; 14] = [
-        0x51, 0x48, 0xB9, 0x09, 0x00, 0x27, 0x79, 0x5C, 0xB5, 0xA3, 0x08, 0x0F, 0xA2, 0x59,
+        0x51, 0x48, 0xB9, 0x09, 0x00, 0xA5, 0x47, 0xD3, 0x92, 0xE1, 0xB4, 0x0F, 0xA2, 0x59,
     ];
 
     assert_eq!(CONST_ABS_JMP_MIXED, expected_mixed);
@@ -261,7 +273,7 @@ fn iced_x86_decode_abs_jmp_shape_and_stack_effect() {
 
 #[test]
 fn iced_x86_decode_monitor_stub_shape_and_offsets() {
-    let bytes = encode_monitor_stub();
+    let bytes = encode_monitor_stub(TEST_BOOT_KEY);
     let base_ip = 0xFFFF_F800_0000_2000u64;
     let mut decoder = Decoder::with_ip(64, &bytes, base_ip, DecoderOptions::NONE);
 
@@ -280,7 +292,7 @@ fn iced_x86_decode_monitor_stub_shape_and_offsets() {
     assert_eq!(insn1.op0_kind(), OpKind::Register);
     assert_eq!(insn1.op0_register(), Register::RCX);
     assert_eq!(insn1.op1_kind(), OpKind::Immediate64);
-    assert_eq!(insn1.immediate64(), 0x08A3_B55C_7927_0009);
+    assert_eq!(insn1.immediate64(), 0xB4E1_92D3_47A5_0009);
     assert!(off1.has_immediate());
     assert_eq!(off1.immediate_offset(), 2);
     assert_eq!(off1.immediate_size(), 8);

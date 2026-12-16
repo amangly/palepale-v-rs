@@ -10,7 +10,7 @@
 //! - [`HookList::new`], [`HookState::new`], and [`HOOKS`] are `const`-initialized in empty state,
 //!   requiring zero `.CRT$XCU` static initializers and zero allocations before first use.
 //! - [`HOOKS`] sits at **Lock Level 2** (`RwSpinLock<HookState>`). Node allocation and deallocation
-//!   in [`HookList`] acquire `slab::BUCKETS[1]` (**Lock Level 4**) and, on slab page refill,
+//!   in [`HookList`] acquire `slab::BUCKETS[2]` (**Lock Level 4**) and, on slab page refill,
 //!   `page::PAGE_MTX` (**Lock Level 5**). All [`HOOKS`] and [`HookList`] mutating operations are
 //!   strictly **non-NMI-safe**.
 //! - Never upgrade a [`HOOKS`] read guard to a write guard in place (doing so deadlocks); drop any
@@ -35,15 +35,19 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-/// Single SLAT shadow-hook record mapping a guest physical address to its original and shadow HPAs.
+/// Single SLAT shadow-hook record mapping a guest physical address to its original and shadow HPAs,
+/// plus ownership tracking for Ring -1 hidden-heap shadow backing pages.
 ///
-/// Mirrors `slat::hook::info` in `reference-hyper-reV/hyperv-attachment/src/slat/hook/info.hpp`.
+/// Mirrors `slat::hook::info` in `reference-hyper-reV/hyperv-attachment/src/slat/hook/info.hpp`,
+/// extended with `shadow_owned` so Ring -1 reclaims superseded/removed hidden-heap shadow pages
+/// strictly through the epoch-acknowledged retired-page queue.
 /// Raw addresses (including `0` and unaligned values) are stored verbatim as plain data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::slat) struct HookInfo {
     pub(in crate::slat) gpa: PhysAddr,
     pub(in crate::slat) original_hpa: PhysAddr,
     pub(in crate::slat) shadow_hpa: PhysAddr,
+    pub(in crate::slat) shadow_owned: bool,
 }
 
 /// Tracked cross-page split-instruction execute grant in `slat::cr3::SHADOW`.
@@ -57,6 +61,128 @@ pub(in crate::slat) struct SplitExecGrant {
     pub(in crate::slat) page_gpa: PhysAddr,
 }
 
+/// Fixed capacity of [`RetiredPtQueue`] inside [`HookState`].
+///
+/// Holds up to `64` unlinked 4 KiB Ring -1 heap pages (both SLAT page-table pages unlinked by
+/// 2 MiB merges and Ring -1-owned shadow pages superseded by `HookSwap`/`HookSwapPair` or unlinked
+/// by `HookRemove`; `1024` bytes inline, keeping `HookState` well below the 4 KiB Ring -1
+/// stack-frame threshold).
+pub(in crate::slat) const RETIRED_PT_QUEUE_CAP: usize = 64;
+
+/// A 4 KiB Ring -1 heap page (either a SLAT page-table frame unlinked by a 2 MiB merge or a
+/// Ring -1-owned shadow backing page superseded by `HookSwap`/`HookSwapPair` or removed by
+/// `HookRemove`), queued until every initialized vCPU has acknowledged at least `retire_epoch`
+/// before returning the page to `mem::alloc::page::free`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::slat) struct RetiredPt {
+    pub(in crate::slat) pt_phys: PhysAddr,
+    pub(in crate::slat) retire_epoch: u64,
+}
+
+/// Fixed-size, const-initialized FIFO queue of retired 4 KiB SLAT page-table frames awaiting
+/// epoch-based deferred reclamation (zero heap allocations, zero `.CRT$XCU`).
+pub(in crate::slat) struct RetiredPtQueue {
+    entries: [RetiredPt; RETIRED_PT_QUEUE_CAP],
+    len: usize,
+}
+
+impl Default for RetiredPtQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RetiredPtQueue {
+    /// Creates an empty [`RetiredPtQueue`] with zero allocations.
+    #[must_use]
+    pub(in crate::slat) const fn new() -> Self {
+        Self {
+            entries: [RetiredPt {
+                pt_phys: 0,
+                retire_epoch: 0,
+            }; RETIRED_PT_QUEUE_CAP],
+            len: 0,
+        }
+    }
+
+    /// Returns the number of queued retired PT frames.
+    #[must_use]
+    pub(in crate::slat) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no retired PT frames are queued.
+    #[must_use]
+    pub(in crate::slat) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns `true` if the queue has reached [`RETIRED_PT_QUEUE_CAP`].
+    #[must_use]
+    pub(in crate::slat) const fn is_full(&self) -> bool {
+        self.len == RETIRED_PT_QUEUE_CAP
+    }
+
+    /// Returns the fixed maximum number of entries supported by this queue.
+    #[must_use]
+    pub(in crate::slat) const fn capacity(&self) -> usize {
+        RETIRED_PT_QUEUE_CAP
+    }
+
+    /// Appends `entry` to the fixed-size queue, deduplicating by `pt_phys` (keeping the maximum
+    /// `retire_epoch` so the same physical page can never be freed twice).
+    ///
+    /// Returns `Err(entry)` without mutating existing entries if the queue is already full.
+    pub(in crate::slat) fn push(&mut self, entry: RetiredPt) -> Result<(), RetiredPt> {
+        for existing in &mut self.entries[..self.len] {
+            if existing.pt_phys == entry.pt_phys {
+                if entry.retire_epoch > existing.retire_epoch {
+                    existing.retire_epoch = entry.retire_epoch;
+                }
+                return Ok(());
+            }
+        }
+        if self.len == RETIRED_PT_QUEUE_CAP {
+            return Err(entry);
+        }
+        self.entries[self.len] = entry;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Reclaims every queued PT entry whose `retire_epoch <= min_acked_epoch` (and
+    /// `retire_epoch > 0`), invoking `free_pt(pt_phys)` in FIFO order strictly **after** removing
+    /// the entry from the queue so unwinds can never cause a double-free.
+    ///
+    /// Returns the number of reclaimed entries.
+    pub(in crate::slat) fn reclaim_eligible<F>(
+        &mut self,
+        min_acked_epoch: u64,
+        mut free_pt: F,
+    ) -> usize
+    where
+        F: FnMut(PhysAddr),
+    {
+        if min_acked_epoch == 0 || self.len == 0 {
+            return 0;
+        }
+        let mut idx = 0usize;
+        let mut reclaimed = 0usize;
+        while idx < self.len {
+            let entry = self.entries[idx];
+            if entry.retire_epoch > 0 && entry.retire_epoch <= min_acked_epoch {
+                self.entries.copy_within((idx + 1)..self.len, idx);
+                self.len -= 1;
+                reclaimed += 1;
+                free_pt(entry.pt_phys);
+            } else {
+                idx += 1;
+            }
+        }
+        reclaimed
+    }
+}
+
 #[repr(C)]
 struct Node {
     next: Option<NonNull<Node>>,
@@ -64,16 +190,20 @@ struct Node {
 }
 
 const _: () = {
-    assert!(size_of::<HookInfo>() == 24);
+    assert!(size_of::<HookInfo>() == 32);
     assert!(align_of::<HookInfo>() == 8);
     assert!(size_of::<SplitExecGrant>() == 16);
     assert!(align_of::<SplitExecGrant>() == 8);
-    assert!(size_of::<Node>() == 32);
+    assert!(size_of::<RetiredPt>() == 16);
+    assert!(align_of::<RetiredPt>() == 8);
+    assert!(RETIRED_PT_QUEUE_CAP == 64);
+    assert!(size_of::<HookState>() < 4096);
+    assert!(size_of::<Node>() == 40);
     assert!(align_of::<Node>() == 8);
     assert!(offset_of!(Node, next) == 0);
     assert!(offset_of!(Node, value) == 8);
-    assert!(size_of::<Node>() == slab::SIZE_CLASSES[1]);
-    assert!(slab::SIZE_CLASSES[1] % align_of::<Node>() == 0);
+    assert!(size_of::<Node>() <= slab::SIZE_CLASSES[2]);
+    assert!(slab::SIZE_CLASSES[2] % align_of::<Node>() == 0);
 
     let empty_list = HookList::new();
     let list_head_none = matches!(empty_list.head, None);
@@ -96,6 +226,10 @@ const _: () = {
     let state_split_len = empty_state.split_exec_grants.len();
     let state_split_cap = empty_state.split_exec_grants.capacity();
     let state_split_empty = empty_state.split_exec_grants.is_empty();
+    let state_retired_len = empty_state.retired_pts.len();
+    let state_retired_cap = empty_state.retired_pts.capacity();
+    let state_retired_empty = empty_state.retired_pts.is_empty();
+    let state_retired_full = empty_state.retired_pts.is_full();
     core::mem::forget(empty_state);
     assert!(state_list_len == 0);
     assert!(state_list_empty);
@@ -108,6 +242,10 @@ const _: () = {
     assert!(state_split_len == 0);
     assert!(state_split_cap == 0);
     assert!(state_split_empty);
+    assert!(state_retired_len == 0);
+    assert!(state_retired_cap == RETIRED_PT_QUEUE_CAP);
+    assert!(state_retired_empty);
+    assert!(!state_retired_full);
 };
 
 /// Const-empty, slab-owned singly-linked list specialized for [`HookInfo`] entries.
@@ -164,7 +302,7 @@ impl HookList {
     /// Preserves `value` verbatim (including zero or unaligned GPAs and duplicate GPAs).
     /// On slab allocation failure, returns `Err(value)` and leaves the list completely unchanged.
     ///
-    /// Acquires `slab::BUCKETS[1]` (Lock Level 4) and, on refill, `page::PAGE_MTX` (Lock Level 5);
+    /// Acquires `slab::BUCKETS[2]` (Lock Level 4) and, on refill, `page::PAGE_MTX` (Lock Level 5);
     /// not NMI-safe.
     pub(in crate::slat) fn push_front(&mut self, value: HookInfo) -> Result<(), HookInfo> {
         let Some(raw) = slab::alloc(size_of::<Node>()) else {
@@ -173,7 +311,7 @@ impl HookList {
         let node_ptr = raw.cast::<Node>();
         debug_assert_eq!(node_ptr.as_ptr().addr() % align_of::<Node>(), 0);
         // SAFETY: `slab::alloc(size_of::<Node>())` returns an exclusively owned, non-null
-        // 32-byte slot aligned to 32 bytes (`>= align_of::<Node>()`). Writing the full `Node`
+        // 64-byte slot aligned to 64 bytes (`>= align_of::<Node>()`). Writing the full `Node`
         // initializes every byte (overwriting any dirty slab free-list header or prior slot bytes)
         // without reading uninitialized memory.
         unsafe {
@@ -197,6 +335,32 @@ impl HookList {
         }
     }
 
+    /// Returns a mutable reference to the first [`HookInfo`] matching `pred` in LIFO
+    /// (front-to-back) order, or `None` if no entry matches.
+    #[must_use]
+    pub(in crate::slat) fn find_mut<F>(&mut self, mut pred: F) -> Option<&mut HookInfo>
+    where
+        F: FnMut(&HookInfo) -> bool,
+    {
+        let mut current = self.head;
+        while let Some(node_ptr) = current {
+            // SAFETY: `node_ptr` is a live, initialized slab-owned `Node` in this list and
+            // `&mut self` guarantees exclusive access for the borrow lifetime.
+            let matched = {
+                let info = unsafe { &(*node_ptr.as_ptr()).value };
+                pred(info)
+            };
+            if matched {
+                // SAFETY: `node_ptr` remains live and exclusively owned by `self`; returning
+                // `&mut (*node_ptr.as_ptr()).value` ties its lifetime to `&mut self`.
+                return Some(unsafe { &mut (*node_ptr.as_ptr()).value });
+            }
+            // SAFETY: `node_ptr` remains live and exclusively owned by `self`.
+            current = unsafe { (*node_ptr.as_ptr()).next };
+        }
+        None
+    }
+
     /// Removes and frees every entry for which `pred(&entry)` returns `true`, visiting all nodes
     /// in LIFO (front-to-back) order, and returns the count of removed entries.
     ///
@@ -205,7 +369,7 @@ impl HookList {
     /// freed once, while the panicking node and all subsequent nodes remain intact and linked so
     /// the list stays valid for reuse or unwind drop.
     ///
-    /// Acquires `slab::BUCKETS[1]` (Lock Level 4) for each removed node; not NMI-safe.
+    /// Acquires `slab::BUCKETS[2]` (Lock Level 4) for each removed node; not NMI-safe.
     pub(in crate::slat) fn remove_if<F>(&mut self, mut pred: F) -> usize
     where
         F: FnMut(&HookInfo) -> bool,
@@ -257,7 +421,7 @@ impl HookList {
     /// Iteratively removes and frees every node in the list (`O(1)` stack space).
     ///
     /// A no-op on an empty list (acquires no locks). For non-empty lists, acquires
-    /// `slab::BUCKETS[1]` (Lock Level 4) per node; not NMI-safe.
+    /// `slab::BUCKETS[2]` (Lock Level 4) per node; not NMI-safe.
     pub(in crate::slat) fn clear(&mut self) {
         let mut current = self.head.take();
         self.len = 0;
@@ -342,6 +506,7 @@ pub(in crate::slat) struct HookState {
     pub(in crate::slat) heap_pages: usize,
     pub(in crate::slat) hidden_pages: SlabVec<u64>,
     pub(in crate::slat) split_exec_grants: SlabVec<SplitExecGrant>,
+    pub(in crate::slat) retired_pts: RetiredPtQueue,
 }
 
 impl Default for HookState {
@@ -361,16 +526,18 @@ impl HookState {
             heap_pages: 0,
             hidden_pages: SlabVec::new(),
             split_exec_grants: SlabVec::new(),
+            retired_pts: RetiredPtQueue::new(),
         }
     }
 }
 
-/// Exclusive write guard for [`HooksLock`] that synchronizes the lock-free `active_hooks` counter
-/// with `HookState.list.len()` before releasing the underlying [`RwSpinLock`].
+/// Exclusive write guard for [`HooksLock`] that synchronizes the lock-free `active_hooks` and
+/// `retired_pts` counters with [`HookState`] before releasing the underlying [`RwSpinLock`].
 #[must_use = "dropping the guard releases exclusive ownership"]
 pub(in crate::slat) struct HooksWriteGuard<'a> {
     guard: WriteGuard<'a, HookState>,
     active_hooks: &'a AtomicUsize,
+    retired_pts: &'a AtomicUsize,
 }
 
 impl HooksWriteGuard<'_> {
@@ -403,18 +570,21 @@ impl DerefMut for HooksWriteGuard<'_> {
 impl Drop for HooksWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        // Store the current hook count strictly before `self.guard` drops and releases the
+        // Store current counts strictly before `self.guard` drops and releases the
         // `RwSpinLock`, guaranteeing serialized writer updates and Release/Acquire visibility.
         self.active_hooks
             .store(self.guard.list.len(), Ordering::Release);
+        self.retired_pts
+            .store(self.guard.retired_pts.len(), Ordering::Release);
     }
 }
 
-/// Lock-protected SLAT hook state (**Lock Level 2**) paired with a synchronized lock-free
-/// active-hook count fast path (`active_hook_count`).
+/// Lock-protected SLAT hook state (**Lock Level 2**) paired with synchronized lock-free
+/// active-hook and retired-PT count fast paths (`active_hook_count`, `retired_pt_count`).
 pub(in crate::slat) struct HooksLock {
     inner: RwSpinLock<HookState>,
     active_hooks: AtomicUsize,
+    retired_pts: AtomicUsize,
 }
 
 impl HooksLock {
@@ -424,6 +594,7 @@ impl HooksLock {
         Self {
             inner: RwSpinLock::new(HookState::new()),
             active_hooks: AtomicUsize::new(0),
+            retired_pts: AtomicUsize::new(0),
         }
     }
 
@@ -432,6 +603,14 @@ impl HooksLock {
     #[inline]
     pub(in crate::slat) fn active_hook_count(&self) -> usize {
         self.active_hooks.load(Ordering::Acquire)
+    }
+
+    /// Lock-free `Ordering::Acquire` snapshot of queued retired PT frames
+    /// (`HookState.retired_pts.len()`).
+    #[must_use]
+    #[inline]
+    pub(in crate::slat) fn retired_pt_count(&self) -> usize {
+        self.retired_pts.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -450,15 +629,16 @@ impl HooksLock {
         HooksWriteGuard {
             guard: self.inner.write(),
             active_hooks: &self.active_hooks,
+            retired_pts: &self.retired_pts,
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub(in crate::slat) fn try_write(&self) -> Option<HooksWriteGuard<'_>> {
         self.inner.try_write().map(|guard| HooksWriteGuard {
             guard,
             active_hooks: &self.active_hooks,
+            retired_pts: &self.retired_pts,
         })
     }
 }
@@ -489,7 +669,8 @@ mod tests {
         vec::Vec,
     };
 
-    const SLOTS_PER_NODE_PAGE: usize = PAGE_SIZE / size_of::<Node>();
+    const NODE_SLOT_SIZE: usize = slab::SIZE_CLASSES[2];
+    const SLOTS_PER_NODE_PAGE: usize = PAGE_SIZE / NODE_SLOT_SIZE;
     #[cfg(miri)]
     const MAX_WAIT_YIELDS: usize = 20_000;
     #[cfg(not(miri))]
@@ -501,6 +682,7 @@ mod tests {
             gpa: (id + 1) * 0x1000,
             original_hpa: 0x10_0000 + id * 0x1000,
             shadow_hpa: 0x20_0000 + id * 0x1000,
+            shadow_owned: true,
         }
     }
 
@@ -527,8 +709,8 @@ mod tests {
         let mut slots = Vec::with_capacity(expected_total);
         let mut addrs = Vec::with_capacity(expected_total);
         for _ in 0..expected_total {
-            let ptr = slab::alloc(size_of::<Node>()).expect("expected free 32-byte slab slot");
-            assert_eq!(ptr.as_ptr().addr() % size_of::<Node>(), 0);
+            let ptr = slab::alloc(size_of::<Node>()).expect("expected free 64-byte slab slot");
+            assert_eq!(ptr.as_ptr().addr() % NODE_SLOT_SIZE, 0);
             addrs.push(ptr.as_ptr().addr());
             slots.push(ptr);
         }
@@ -570,8 +752,11 @@ mod tests {
         assert_eq!(state.hidden_pages.capacity(), 0);
         assert!(state.split_exec_grants.is_empty());
         assert_eq!(state.split_exec_grants.capacity(), 0);
+        assert!(state.retired_pts.is_empty());
+        assert_eq!(state.retired_pts.len(), 0);
         drop(state);
         assert_eq!(HOOKS.active_hook_count(), 0);
+        assert_eq!(HOOKS.retired_pt_count(), 0);
     }
 
     struct HooksResetGuard;
@@ -652,6 +837,7 @@ mod tests {
             gpa: 0x0008_0000 + generation * 0x1000,
             original_hpa: orig,
             shadow_hpa: orig ^ 0x1000_0000,
+            shadow_owned: (generation & 1) != 0,
         }
     }
 
@@ -708,20 +894,21 @@ mod tests {
 
     #[test]
     fn const_empty_layout_and_default_state() {
-        assert_eq!(size_of::<HookInfo>(), 24);
+        assert_eq!(size_of::<HookInfo>(), 32);
         assert_eq!(align_of::<HookInfo>(), 8);
-        assert_eq!(size_of::<Node>(), 32);
+        assert_eq!(size_of::<Node>(), 40);
         assert_eq!(align_of::<Node>(), 8);
         assert_eq!(offset_of!(Node, next), 0);
         assert_eq!(offset_of!(Node, value), 8);
-        assert_eq!(slab::bucket_for(size_of::<Node>()), Some(1));
-        assert_eq!(SLOTS_PER_NODE_PAGE, 128);
+        assert_eq!(slab::bucket_for(size_of::<Node>()), Some(2));
+        assert_eq!(SLOTS_PER_NODE_PAGE, 64);
         assert_eq!(
             HookInfo::default(),
             HookInfo {
                 gpa: 0,
                 original_hpa: 0,
                 shadow_hpa: 0,
+                shadow_owned: false,
             }
         );
 
@@ -770,6 +957,8 @@ mod tests {
                 assert_eq!(state.hidden_pages.capacity(), 0);
                 assert!(state.split_exec_grants.is_empty());
                 assert_eq!(state.split_exec_grants.capacity(), 0);
+                assert!(state.retired_pts.is_empty());
+                assert_eq!(state.retired_pts.capacity(), RETIRED_PT_QUEUE_CAP);
                 drop(state);
             }
 
@@ -836,36 +1025,43 @@ mod tests {
                 gpa: 0,
                 original_hpa: 0,
                 shadow_hpa: 0,
+                shadow_owned: false,
             };
             let e1 = HookInfo {
                 gpa: 0x0000_1234_5678_9ab7,
                 original_hpa: 0x0000_2000_0000_0003,
                 shadow_hpa: 0x0000_3000_0000_0fff,
+                shadow_owned: true,
             };
             let e2 = HookInfo {
                 gpa: u64::MAX,
                 original_hpa: 0xFFFF_FFFF_FFFF_F000,
                 shadow_hpa: 0x8000_0000_0000_0001,
+                shadow_owned: true,
             };
             let e3 = HookInfo {
                 gpa: 0x4000,
                 original_hpa: 0x0010_0000,
                 shadow_hpa: 0x0020_0000,
+                shadow_owned: false,
             };
             let e4 = HookInfo {
                 gpa: 0x5000,
                 original_hpa: 0x0011_0000,
                 shadow_hpa: 0x0021_0000,
+                shadow_owned: true,
             };
             let e5 = HookInfo {
                 gpa: 0x4000,
                 original_hpa: 0x0030_0000,
                 shadow_hpa: 0x0040_0000,
+                shadow_owned: true,
             };
             let e6 = HookInfo {
                 gpa: 0x4000,
                 original_hpa: 0x0010_0000,
                 shadow_hpa: 0x0020_0000,
+                shadow_owned: false,
             };
 
             let mut list = HookList::new();
@@ -1219,11 +1415,13 @@ mod tests {
             gpa: 0xDEAD_0007,
             original_hpa: 0xBEEF_0001,
             shadow_hpa: 0xCAFE_0002,
+            shadow_owned: true,
         };
         let extra = HookInfo {
             gpa: 0xF00D_0009,
             original_hpa: 0x1234_0001,
             shadow_hpa: 0x5678_0002,
+            shadow_owned: true,
         };
 
         // Part A: Zero free pages — pushing into an empty list fails with Err(rejected).
@@ -1342,11 +1540,13 @@ mod tests {
                     gpa: 0,
                     original_hpa: 0,
                     shadow_hpa: 0,
+                    shadow_owned: false,
                 },
                 HookInfo {
                     gpa: 0x0000_0001_0000_0005,
                     original_hpa: 0x0000_0002_0000_0007,
                     shadow_hpa: 0x0000_0003_0000_0009,
+                    shadow_owned: true,
                 },
                 make_entry(2),
                 make_entry(3),
@@ -1357,6 +1557,7 @@ mod tests {
                     gpa: u64::MAX,
                     original_hpa: 0,
                     shadow_hpa: u64::MAX,
+                    shadow_owned: true,
                 },
             ];
 
@@ -1384,7 +1585,7 @@ mod tests {
             assert_all_node_slots_accounted(SLOTS_PER_NODE_PAGE, &poisoned_addrs);
 
             // Repeated full/partial fill + remove_if + drop cycles must leak zero slots.
-            for (cycle, count) in [SLOTS_PER_NODE_PAGE, 64, SLOTS_PER_NODE_PAGE]
+            for (cycle, count) in [SLOTS_PER_NODE_PAGE, 32, SLOTS_PER_NODE_PAGE]
                 .into_iter()
                 .enumerate()
             {
@@ -1570,6 +1771,7 @@ mod tests {
                     gpa: 0x0001_0000,
                     original_hpa: 0x0050_0000,
                     shadow_hpa: 0x0050_0000 ^ 0x1000_0000,
+                    shadow_owned: true,
                 };
 
                 let aborted = AtomicBool::new(false);

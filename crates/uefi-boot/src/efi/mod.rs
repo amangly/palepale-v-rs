@@ -6,6 +6,7 @@
 //! - EDK2 `vendor/visual-uefi/edk2/MdePkg/Include/Base.h` (`VOID`)
 
 pub mod boot;
+pub mod boot_key;
 pub mod file;
 pub mod file_info;
 pub mod image;
@@ -642,6 +643,7 @@ pub(crate) mod test_sync {
             unsafe {
                 super::reset_tables_for_test();
                 super::boot::reset_for_test();
+                super::boot_key::reset_for_test();
             }
             Self { _lock: lock }
         }
@@ -652,6 +654,7 @@ pub(crate) mod test_sync {
             // SAFETY: `self._lock` remains held until after `Drop::drop`
             // finishes and fields are subsequently dropped.
             unsafe {
+                super::boot_key::reset_for_test();
                 super::boot::reset_for_test();
                 super::reset_tables_for_test();
             }

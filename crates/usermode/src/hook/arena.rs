@@ -7,11 +7,17 @@
 //! - Owns its [`Shadow`] page, base virtual address, and sorted non-adjacent free list inside
 //!   [`HookArena`] so `AppState` drops `HookManager` before tearing down `HookArena`.
 
+use std::collections::VecDeque;
+
 use crate::arch::PAGE_SIZE;
 use crate::hook::shadow::Shadow;
 use crate::sys::kernel::KernelState;
 
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
+
+/// Default FIFO quarantine depth (number of recently freed stub slots held back from
+/// immediate reuse to allow remote vCPUs to drain out of retired trampolines after shootdown).
+pub const DEFAULT_QUARANTINE_LEN: usize = 8;
 
 const _: () = {
     assert!(core::mem::size_of::<usize>() == 8);
@@ -53,21 +59,84 @@ pub fn find_pad_section(image: &pe::ImageRef<'_>) -> Option<(u32, u32)> {
     None
 }
 
-/// Owned first-fit allocator managing stub slots within a shadowed executable `Pad` page.
-#[derive(Debug, Default)]
+/// Owned first-fit allocator managing stub slots within a shadowed executable `Pad` page,
+/// backed by a bounded FIFO quarantine so just-freed stub slots are not immediately reused
+/// before a shootdown grace period.
+#[derive(Debug)]
 pub struct HookArena {
     pad: Shadow,
     pad_va: usize,
     pad_len: usize,
     /// Free ranges sorted ascending by `off`, mutually disjoint and never adjacent.
     holes: Vec<Hole>,
+    /// FIFO quarantine of recently freed stub ranges waiting out a shootdown grace period
+    /// before being returned to `holes` and coalesced.
+    quarantine: VecDeque<Hole>,
+    /// Maximum number of slots retained in `quarantine` before the oldest entry is evicted
+    /// back into `holes` (FIFO).
+    quarantine_cap: usize,
+}
+
+impl Default for HookArena {
+    fn default() -> Self {
+        Self {
+            pad: Shadow::default(),
+            pad_va: 0,
+            pad_len: 0,
+            holes: Vec::new(),
+            quarantine: VecDeque::new(),
+            quarantine_cap: DEFAULT_QUARANTINE_LEN,
+        }
+    }
 }
 
 impl HookArena {
-    /// Creates an uninitialized, empty [`HookArena`].
+    /// Creates an uninitialized, empty [`HookArena`] with [`DEFAULT_QUARANTINE_LEN`].
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an uninitialized, empty [`HookArena`] with an explicit FIFO quarantine depth.
+    #[inline]
+    pub fn with_quarantine_cap(quarantine_cap: usize) -> Self {
+        Self {
+            pad: Shadow::default(),
+            pad_va: 0,
+            pad_len: 0,
+            holes: Vec::new(),
+            quarantine: VecDeque::new(),
+            quarantine_cap,
+        }
+    }
+
+    /// Returns the configured FIFO quarantine capacity (in stub slots).
+    #[inline]
+    pub fn quarantine_cap(&self) -> usize {
+        self.quarantine_cap
+    }
+
+    /// Returns the number of freed stub slots currently held in FIFO quarantine.
+    #[inline]
+    pub fn quarantine_len(&self) -> usize {
+        self.quarantine.len()
+    }
+
+    /// Returns the total bytes currently held in FIFO quarantine.
+    #[inline]
+    pub fn quarantine_bytes(&self) -> usize {
+        self.quarantine.iter().map(|h| h.len).sum()
+    }
+
+    /// Releases every currently quarantined slot back to the reusable sorted free list in FIFO
+    /// order (coalescing adjacent holes) and returns the number of slots drained.
+    pub fn drain_quarantine(&mut self) -> usize {
+        let mut drained = 0usize;
+        while let Some(slot) = self.quarantine.pop_front() {
+            self.insert_hole(slot.off, slot.len);
+            drained += 1;
+        }
+        drained
     }
 
     /// Returns `true` when the arena currently owns an active shadowed padding page.
@@ -94,13 +163,14 @@ impl HookArena {
         self.pad.as_slice()
     }
 
-    /// Tears down the shadowed padding page (removing its SLAT hook before freeing backing)
-    /// and clears all arena metadata.
+    /// Tears down the shadowed padding page (removing its SLAT hook in Ring -1 for deferred
+    /// hidden-heap reclamation) and clears all arena metadata and quarantined slots.
     pub fn reset(&mut self) {
         self.pad.reset();
         self.pad_va = 0;
         self.pad_len = 0;
         self.holes.clear();
+        self.quarantine.clear();
     }
 
     /// Dumps `ntoskrnl.exe` from `kernel`, locates its executable `Pad` section, creates a
@@ -112,7 +182,7 @@ impl HookArena {
     ///
     /// # Safety
     /// - Compatible `hyperv-attachment` must be active in Ring -1.
-    /// - `kernel.curr_cr3` and `kernel.nt()` must reflect valid, live guest kernel mappings.
+    /// - `kernel.kernel_cr3` and `kernel.nt()` must reflect valid, live guest kernel mappings.
     /// - Caller must uphold the contracts of [`KernelState::read_bytes_curr`] and [`Shadow::create`].
     pub unsafe fn init(&mut self, kernel: &KernelState) -> bool {
         self.init_with(
@@ -121,9 +191,9 @@ impl HookArena {
                 // SAFETY: Forwarded to `HookArena::init` caller contract.
                 unsafe { kernel.read_bytes_curr(va, out) }
             },
-            |curr_cr3, page_va, off, patch| {
+            |kernel_cr3, page_va, off, patch| {
                 // SAFETY: Forwarded to `HookArena::init` caller contract.
-                unsafe { Shadow::create(curr_cr3, page_va, off, patch) }
+                unsafe { Shadow::create(kernel_cr3, page_va, off, patch) }
             },
         )
     }
@@ -174,7 +244,7 @@ impl HookArena {
             return false;
         };
 
-        let Some(mapped) = create_shadow(kernel.curr_cr3, va, 0, &[]) else {
+        let Some(mapped) = create_shadow(kernel.kernel_cr3, va, 0, &[]) else {
             return false;
         };
 
@@ -190,6 +260,7 @@ impl HookArena {
         } else {
             Vec::new()
         };
+        self.quarantine.clear();
         true
     }
 
@@ -222,7 +293,71 @@ impl HookArena {
         self.init_with(kernel, read_mem, create_shadow)
     }
 
-    /// Allocates a `size`-byte stub slot using first-fit search over the sorted free list.
+    /// Searches `self.holes` for the first contiguous free hole with `len >= size`.
+    #[inline]
+    fn find_hole(&self, size: usize) -> Option<usize> {
+        self.holes.iter().position(|h| h.len >= size)
+    }
+
+    /// Plans a first-fit allocation of `size` bytes without mutating `self`.
+    ///
+    /// - Fast path: if `self.holes` already contains a hole `>= size`, returns
+    ///   `Some((idx, 0, None))` leaving `self.quarantine` untouched.
+    /// - Exhaustion fallback: speculatively FIFO-evicts entries from `self.quarantine` into a
+    ///   cloned sorted hole list (coalescing adjacent holes) until a hole `>= size` becomes
+    ///   available, returning the minimal eviction count and resulting hole list.
+    /// - Returns `None` without mutating `self.holes` or `self.quarantine` if no fitting hole
+    ///   exists even after evicting the entire quarantine.
+    fn plan_alloc_hole(&self, size: usize) -> Option<(usize, usize, Option<Vec<Hole>>)> {
+        if let Some(idx) = self.find_hole(size) {
+            return Some((idx, 0, None));
+        }
+        if size > self.pad_len || self.quarantine.is_empty() {
+            return None;
+        }
+
+        let mut trial_holes = self.holes.clone();
+        for (i, &slot) in self.quarantine.iter().enumerate() {
+            Self::insert_hole_into(&mut trial_holes, slot.off, slot.len);
+            if let Some(idx) = trial_holes.iter().position(|h| h.len >= size) {
+                return Some((idx, i + 1, Some(trial_holes)));
+            }
+        }
+        None
+    }
+
+    /// Commits a planned hole allocation (applying any FIFO quarantine evictions) and carves
+    /// `size` bytes from the start of `self.holes[idx]`.
+    fn commit_alloc_hole(
+        &mut self,
+        idx: usize,
+        evicted: usize,
+        next_holes: Option<Vec<Hole>>,
+        end: usize,
+        size: usize,
+    ) {
+        if let Some(holes) = next_holes {
+            let _ = self.quarantine.drain(..evicted);
+            self.holes = holes;
+        }
+        let hole = &mut self.holes[idx];
+        hole.off = end;
+        hole.len -= size;
+        if hole.len == 0 {
+            self.holes.remove(idx);
+        }
+    }
+
+    /// Allocates a `size`-byte stub slot in the local working image using first-fit search over
+    /// the sorted free list.
+    ///
+    /// When no hole in `self.holes` fits `size`, FIFO-evicts entries from `self.quarantine` into
+    /// `self.holes` (coalescing adjacent holes) until a hole `>= size` is available, leaving both
+    /// lists untouched if no fitting hole exists even after checking the full quarantine.
+    ///
+    /// Note: because live `Pad` shadow backing resides in the Ring -1 hidden heap, callers writing
+    /// directly through [`Slot::bytes`] must publish the updated image with [`HookArena::sync_pad`]
+    /// (or prefer [`HookArena::alloc_and_publish`]) before redirecting execution into the stub.
     ///
     /// Returns `None` if `size == 0`, the arena is uninitialized, or no contiguous hole has
     /// at least `size` bytes.
@@ -231,12 +366,12 @@ impl HookArena {
             return None;
         }
 
-        let Some(idx) = self.holes.iter().position(|h| h.len >= size) else {
+        let Some((idx, evicted, next_holes)) = self.plan_alloc_hole(size) else {
             crate::log_err!("hook::arena: no slot for {} bytes", size);
             return None;
         };
 
-        let off = self.holes[idx].off;
+        let off = next_holes.as_deref().unwrap_or(&self.holes)[idx].off;
         let Some(end) = off.checked_add(size) else {
             crate::log_err!("hook::arena: no slot for {} bytes", size);
             return None;
@@ -254,12 +389,7 @@ impl HookArena {
             return None;
         }
 
-        let hole = &mut self.holes[idx];
-        hole.off = end;
-        hole.len -= size;
-        if hole.len == 0 {
-            self.holes.remove(idx);
-        }
+        self.commit_alloc_hole(idx, evicted, next_holes, end, size);
 
         let page = self.pad.as_mut_slice()?;
         Some(Slot {
@@ -268,52 +398,171 @@ impl HookArena {
         })
     }
 
-    /// Returns a previously allocated `[va, va + size)` slot to the sorted free list and
-    /// coalesces with adjacent right and left holes.
+    /// Reserves a first-fit `size`-byte stub slot, invokes `fill(stub_va, buf)` offline to encode
+    /// and relocate the trampoline, publishes the updated `Pad` page into Ring -1's hidden heap
+    /// via `HcType::HookSwap`, and commits the hole allocation strictly on success.
     ///
-    /// Safely ignores `size == 0`, uninitialized arenas, out-of-range spans, or spans that
-    /// overlap an already-free hole.
-    pub fn free(&mut self, va: usize, size: usize) {
+    /// When no hole in `self.holes` fits `size`, FIFO-evicts entries from `self.quarantine` into
+    /// `self.holes` (coalescing adjacent holes) until a hole `>= size` is available.
+    ///
+    /// Transactional on failure: if no hole fits (even after checking the full quarantine), `fill`
+    /// returns `false`, or `HookSwap` fails, leaves `self.holes`, `self.quarantine`, and the
+    /// local/Ring -1 `Pad` shadow images completely untouched and returns `None`.
+    pub fn alloc_and_publish<F>(&mut self, size: usize, fill: F) -> Option<usize>
+    where
+        F: FnOnce(usize, &mut [u8]) -> bool,
+    {
         if size == 0 || !self.is_initialized() {
-            return;
+            return None;
         }
 
-        let Some(off) = va.checked_sub(self.pad_va) else {
-            return;
+        let Some((idx, evicted, next_holes)) = self.plan_alloc_hole(size) else {
+            crate::log_err!("hook::arena: no slot for {} bytes", size);
+            return None;
         };
+
+        let off = next_holes.as_deref().unwrap_or(&self.holes)[idx].off;
         let Some(end) = off.checked_add(size) else {
-            return;
+            crate::log_err!("hook::arena: no slot for {} bytes", size);
+            return None;
         };
+        let Some(va) = self.pad_va.checked_add(off) else {
+            crate::log_err!("hook::arena: no slot for {} bytes", size);
+            return None;
+        };
+        let mut buf = {
+            let Some(page) = self.pad.as_slice() else {
+                crate::log_err!("hook::arena: no slot for {} bytes", size);
+                return None;
+            };
+            if end > self.pad_len || end > page.len() {
+                crate::log_err!("hook::arena: no slot for {} bytes", size);
+                return None;
+            }
+            page[off..end].to_vec()
+        };
+
+        if !fill(va, &mut buf) {
+            return None;
+        }
+
+        // Publish the newly assembled stub into Ring -1's hidden-heap `Pad` shadow page via
+        // `HookSwap` strictly before committing the hole removal or redirecting target code.
+        if self.pad.replace_patch(off, &buf).is_none() {
+            crate::log_err!("hook::arena: failed to publish Pad swap for stub VA {:#x}", va);
+            return None;
+        }
+
+        self.commit_alloc_hole(idx, evicted, next_holes, end, size);
+
+        Some(va)
+    }
+
+    /// Publishes the entire current local `Pad` working image to Ring -1's hidden heap via
+    /// `HcType::HookSwap`.
+    pub fn sync_pad(&mut self) -> bool {
+        let Some(snapshot) = self.pad.as_slice().map(<[u8]>::to_vec) else {
+            return false;
+        };
+        self.pad.replace_patch(0, &snapshot).is_some()
+    }
+
+    /// Validates that `[va, va + size)` is a non-empty in-bounds span disjoint from every
+    /// currently free hole AND every currently quarantined slot.
+    fn validate_free_span(&self, va: usize, size: usize) -> Option<(usize, usize)> {
+        if size == 0 || !self.is_initialized() {
+            return None;
+        }
+
+        let off = va.checked_sub(self.pad_va)?;
+        let end = off.checked_add(size)?;
         if end > self.pad_len {
-            return;
+            return None;
         }
 
         let pos = self.holes.partition_point(|h| h.off <= off);
         if pos > 0 {
             let prev = self.holes[pos - 1];
             if prev.off + prev.len > off {
-                return;
+                return None;
             }
         }
         if pos < self.holes.len() && end > self.holes[pos].off {
+            return None;
+        }
+
+        if self
+            .quarantine
+            .iter()
+            .any(|q| off < q.off + q.len && q.off < end)
+        {
+            return None;
+        }
+
+        Some((off, size))
+    }
+
+    /// Inserts a validated non-overlapping `[off, off + len)` range into `holes` and coalesces
+    /// with adjacent right and left holes.
+    fn insert_hole_into(holes: &mut Vec<Hole>, off: usize, len: usize) {
+        let pos = holes.partition_point(|h| h.off <= off);
+        holes.insert(pos, Hole { off, len });
+
+        if pos + 1 < holes.len() && holes[pos].off + holes[pos].len == holes[pos + 1].off {
+            let next_len = holes[pos + 1].len;
+            holes[pos].len += next_len;
+            holes.remove(pos + 1);
+        }
+
+        if pos > 0 && holes[pos - 1].off + holes[pos - 1].len == holes[pos].off {
+            let cur_len = holes[pos].len;
+            holes[pos - 1].len += cur_len;
+            holes.remove(pos);
+        }
+    }
+
+    /// Inserts a validated non-overlapping `[off, off + len)` range into `self.holes` and
+    /// coalesces with adjacent right and left holes.
+    fn insert_hole(&mut self, off: usize, len: usize) {
+        Self::insert_hole_into(&mut self.holes, off, len);
+    }
+
+    /// Returns a previously allocated, potentially executed `[va, va + size)` stub slot into the
+    /// bounded FIFO quarantine so it is not immediately reused before a shootdown grace period.
+    ///
+    /// Once the quarantine exceeds `quarantine_cap`, the oldest quarantined slot is evicted FIFO
+    /// into the sorted free list and coalesced with adjacent holes.
+    ///
+    /// Safely ignores `size == 0`, uninitialized arenas, out-of-range spans, or spans that
+    /// overlap an already-free hole or an already-quarantined slot.
+    pub fn free(&mut self, va: usize, size: usize) {
+        let Some((off, len)) = self.validate_free_span(va, size) else {
+            return;
+        };
+
+        if self.quarantine_cap == 0 {
+            self.insert_hole(off, len);
             return;
         }
 
-        self.holes.insert(pos, Hole { off, len: size });
-
-        if pos + 1 < self.holes.len()
-            && self.holes[pos].off + self.holes[pos].len == self.holes[pos + 1].off
-        {
-            let next_len = self.holes[pos + 1].len;
-            self.holes[pos].len += next_len;
-            self.holes.remove(pos + 1);
+        self.quarantine.push_back(Hole { off, len });
+        while self.quarantine.len() > self.quarantine_cap {
+            if let Some(oldest) = self.quarantine.pop_front() {
+                self.insert_hole(oldest.off, oldest.len);
+            }
         }
+    }
 
-        if pos > 0 && self.holes[pos - 1].off + self.holes[pos - 1].len == self.holes[pos].off {
-            let cur_len = self.holes[pos].len;
-            self.holes[pos - 1].len += cur_len;
-            self.holes.remove(pos);
-        }
+    /// Immediately returns a **never-published** `[va, va + size)` stub slot (for example on a
+    /// failed hook install before any shadow patch referenced `va`) directly to the sorted free
+    /// list without consuming quarantine capacity.
+    ///
+    /// Applies the exact same bounds and overlap guards as [`HookArena::free`].
+    pub(crate) fn free_unpublished(&mut self, va: usize, size: usize) {
+        let Some((off, len)) = self.validate_free_span(va, size) else {
+            return;
+        };
+        self.insert_hole(off, len);
     }
 
     #[cfg(test)]
@@ -332,12 +581,19 @@ impl HookArena {
             pad_va,
             pad_len: clamped,
             holes,
+            quarantine: VecDeque::new(),
+            quarantine_cap: DEFAULT_QUARANTINE_LEN,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn hole_pairs(&self) -> Vec<(usize, usize)> {
         self.holes.iter().map(|h| (h.off, h.len)).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quarantine_pairs(&self) -> Vec<(usize, usize)> {
+        self.quarantine.iter().map(|h| (h.off, h.len)).collect()
     }
 }
 
@@ -356,13 +612,13 @@ mod tests {
     use pe::{ImageRef, SectionCharacteristics};
 
     use super::{HookArena, PAGE_SIZE_USIZE, find_pad_section};
-    use crate::hook::shadow::{Shadow, TestShadowPage};
+    use crate::hook::shadow::{Shadow, TestShadowOps, TestShadowPage};
     use crate::sys::kernel::{KernelModule, KernelState};
 
     const NTOS_BASE: u64 = 0xFFFF_F801_1000_0000;
+    const TEST_USER_CR3: u64 = 0x0000_0001_1111_0000;
     const TEST_CR3: u64 = 0x0000_0001_AABB_0000;
     const PAD_GPA: u64 = 0x0000_0000_4444_1000;
-    const SHADOW_GPA: u64 = 0x0000_0000_5555_2000;
 
     #[derive(Clone, Copy)]
     struct TestSection {
@@ -415,7 +671,8 @@ mod tests {
 
     fn make_kernel_with_ntos(base: u64, size: u32) -> KernelState {
         KernelState {
-            curr_cr3: TEST_CR3,
+            user_cr3: TEST_USER_CR3,
+            kernel_cr3: TEST_CR3,
             modules_list: HashMap::from([(
                 b"ntoskrnl.exe".to_vec(),
                 KernelModule {
@@ -427,14 +684,16 @@ mod tests {
         }
     }
 
-    fn make_test_shadow(
+    fn make_test_shadow_with_swap(
         page_va: u64,
         gpa: u64,
         events: Option<&Rc<RefCell<Vec<(&'static str, u64)>>>>,
+        swap_ok: Option<&Rc<Cell<bool>>>,
+        published_pad: Option<&Rc<RefCell<Vec<u8>>>>,
     ) -> Shadow {
         let ev_free = events.map(Rc::clone);
         let ev_rem = events.map(Rc::clone);
-        Shadow::create_with(
+        let mut shadow = Shadow::create_with(
             TEST_CR3,
             page_va,
             0,
@@ -442,7 +701,7 @@ mod tests {
             move |size| {
                 let on_free = ev_free.map(|log| -> Box<dyn FnOnce(*mut u8)> {
                     Box::new(move |ptr| {
-                        log.borrow_mut().push(("virtual_free", ptr.addr() as u64));
+                        log.borrow_mut().push(("free_staging", ptr.addr() as u64));
                     })
                 });
                 TestShadowPage::new(size, None, on_free)
@@ -451,8 +710,11 @@ mod tests {
                 dst.fill(0xCC);
                 true
             },
-            |_cr3, va| if va == page_va { gpa } else { SHADOW_GPA },
-            |_t, _s| true,
+            |_cr3, va| {
+                assert_eq!(va, page_va);
+                gpa
+            },
+            |_t, _va, _len| true,
             Some(Box::new(move |removed_gpa| {
                 if let Some(log) = ev_rem {
                     log.borrow_mut().push(("hook_remove", removed_gpa));
@@ -460,7 +722,48 @@ mod tests {
                 true
             })),
         )
-        .expect("synthetic test shadow must succeed")
+        .expect("synthetic test shadow must succeed");
+
+        let ev_alloc = events.map(Rc::clone);
+        let ev_swap = events.map(Rc::clone);
+        let ok_flag = swap_ok.map(Rc::clone);
+        let pub_buf = published_pad.map(Rc::clone);
+        shadow.set_test_ops(TestShadowOps {
+            alloc_staging: Box::new(move |size| {
+                let on_free = ev_alloc.as_ref().map(|log| -> Box<dyn FnOnce(*mut u8)> {
+                    let log = Rc::clone(log);
+                    Box::new(move |ptr| {
+                        log.borrow_mut().push(("free_staging", ptr.addr() as u64));
+                    })
+                });
+                TestShadowPage::new(size, None, on_free)
+            }),
+            hook_swap: Box::new(move |target_gpa, staging_va, staging_len| {
+                assert_eq!(staging_len, PAGE_SIZE_USIZE as u64);
+                if let Some(log) = &ev_swap {
+                    log.borrow_mut().push(("hook_swap", target_gpa));
+                }
+                let ok = ok_flag.as_ref().is_none_or(|f| f.get());
+                if ok && let Some(dst) = &pub_buf {
+                    let ptr = core::ptr::with_exposed_provenance::<u8>(staging_va as usize);
+                    // SAFETY: `staging_va` points to the live 4 KiB staging page during swap.
+                    let copied =
+                        unsafe { core::slice::from_raw_parts(ptr, PAGE_SIZE_USIZE).to_vec() };
+                    *dst.borrow_mut() = copied;
+                }
+                ok
+            }),
+            hook_swap_pair: None,
+        });
+        shadow
+    }
+
+    fn make_test_shadow(
+        page_va: u64,
+        gpa: u64,
+        events: Option<&Rc<RefCell<Vec<(&'static str, u64)>>>>,
+    ) -> Shadow {
+        make_test_shadow_with_swap(page_va, gpa, events, None, None)
     }
 
     #[test]
@@ -808,9 +1111,20 @@ mod tests {
         assert!(arena.hole_pairs().is_empty());
         assert!(arena.alloc(1).is_none());
 
-        // Free A [0..64) and C [96..160).
+        // Free A [0..64) and C [96..160): held in quarantine until drained or exhausted.
         arena.free(a_va, 64);
         arena.free(c_va, 64);
+        assert!(arena.hole_pairs().is_empty());
+        assert_eq!(arena.quarantine_pairs(), vec![(0, 64), (96, 64)]);
+        // Even checking both disjoint 64-byte quarantined slots cannot satisfy 65 contiguous bytes,
+        // so the unsatisfiable allocation fails without needlessly emptying quarantine.
+        assert!(arena.alloc(65).is_none());
+        assert!(arena.hole_pairs().is_empty());
+        assert_eq!(arena.quarantine_pairs(), vec![(0, 64), (96, 64)]);
+
+        // After grace-period drain, holes become reusable in sorted order.
+        assert_eq!(arena.drain_quarantine(), 2);
+        assert_eq!(arena.quarantine_len(), 0);
         assert_eq!(arena.hole_pairs(), vec![(0, 64), (96, 64)]);
 
         // First-fit must select the earlier [0..64) hole for 16 bytes -> [0..16), leaving [16..64).
@@ -861,22 +1175,28 @@ mod tests {
 
         // Isolated hole at [32..64).
         arena.free(b, 32);
+        assert_eq!(arena.quarantine_len(), 1);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(32, 32)]);
 
         // Right-coalesce: freeing A [0..32) merges with next hole [32..64) -> [0..64).
         arena.free(a, 32);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(0, 64)]);
 
         // Non-adjacent hole at [96..128).
         arena.free(d, 32);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(0, 64), (96, 32)]);
 
         // Left-coalesce: freeing E [128..160) merges with previous hole [96..128) -> [96..160).
         arena.free(e, 32);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(0, 64), (96, 64)]);
 
         // Both-sides bridge coalesce: freeing C [64..96) merges [0..64) + [64..96) + [96..160) -> [0..160).
         arena.free(c, 32);
+        assert_eq!(arena.drain_quarantine(), 1);
         assert_eq!(arena.hole_pairs(), vec![(0, 160)]);
 
         // Proves full 160-byte slot is now allocatable contiguously.
@@ -915,20 +1235,29 @@ mod tests {
         arena.free(base + 48, 32);
         assert_eq!(arena.hole_pairs(), vec![(64, 64)]);
 
-        // Valid frees still succeed normally afterwards.
+        // Valid frees enter quarantine; double-free/overlap against quarantined slots is ignored.
         arena.free(b, 32);
+        arena.free(b, 32);
+        arena.free(base + 16, 32);
         arena.free(a, 32);
+        arena.free(a, 16);
+        assert_eq!(arena.quarantine_pairs(), vec![(32, 32), (0, 32)]);
+        assert_eq!(arena.drain_quarantine(), 2);
         assert_eq!(arena.hole_pairs(), vec![(0, 128)]);
     }
 
     #[test]
-    fn drop_and_reset_remove_pad_shadow_hook_before_freeing_page() {
+    fn drop_and_reset_remove_pad_shadow_hook_without_virtual_freeing_live_backing() {
         let base = (NTOS_BASE + 0x8000) as usize;
 
-        // Explicit `reset()` removes pad hook before freeing page, and subsequent `Drop` is no-op.
+        // Explicit `reset()` removes pad hook with ZERO `VirtualFree` of live backing (transient
+        // staging was already freed during `Shadow::create`), and subsequent `Drop` is no-op.
         let events = Rc::new(RefCell::new(Vec::new()));
         let pad = make_test_shadow(base as u64, PAD_GPA, Some(&events));
-        let pad_ptr = pad.as_ptr().addr() as u64;
+        assert_eq!(events.borrow().len(), 1);
+        assert_eq!(events.borrow()[0].0, "free_staging");
+        events.borrow_mut().clear();
+
         let mut arena = HookArena::from_test_shadow(pad, base, 512);
         assert!(arena.is_initialized());
 
@@ -938,26 +1267,88 @@ mod tests {
         assert_eq!(arena.capacity(), 0);
         assert!(arena.shadow_bytes().is_none());
         assert!(arena.hole_pairs().is_empty());
-        assert_eq!(
-            *events.borrow(),
-            vec![("hook_remove", PAD_GPA), ("virtual_free", pad_ptr)]
-        );
+        assert_eq!(*events.borrow(), vec![("hook_remove", PAD_GPA)]);
         drop(arena);
-        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(events.borrow().len(), 1);
 
-        // Direct `Drop` without prior `reset()` removes pad hook strictly before freeing page.
+        // Direct `Drop` without prior `reset()` removes pad hook with ZERO `VirtualFree`.
         let drop_events = Rc::new(RefCell::new(Vec::new()));
         let pad2 = make_test_shadow(base as u64, PAD_GPA + 0x1000, Some(&drop_events));
-        let pad2_ptr = pad2.as_ptr().addr() as u64;
+        drop_events.borrow_mut().clear();
         let arena2 = HookArena::from_test_shadow(pad2, base, 512);
         drop(arena2);
-        assert_eq!(
-            *drop_events.borrow(),
-            vec![
-                ("hook_remove", PAD_GPA + 0x1000),
-                ("virtual_free", pad2_ptr)
-            ]
+        assert_eq!(*drop_events.borrow(), vec![("hook_remove", PAD_GPA + 0x1000)]);
+    }
+
+    #[test]
+    fn alloc_and_publish_swaps_pad_in_ring1_and_rolls_back_on_fill_or_swap_failure() {
+        let base = (NTOS_BASE + 0x9000) as usize;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let swap_ok = Rc::new(Cell::new(true));
+        let published = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let pad = make_test_shadow_with_swap(
+            base as u64,
+            PAD_GPA,
+            Some(&events),
+            Some(&swap_ok),
+            Some(&published),
         );
+        events.borrow_mut().clear();
+        let mut arena = HookArena::from_test_shadow(pad, base, 256);
+
+        // 1. Happy path: encodes stub offline, publishes via HookSwap(PAD_GPA), frees transient
+        //    staging immediately, and updates both Ring -1 published bytes and local holes.
+        let stub_va = arena
+            .alloc_and_publish(16, |va, buf| {
+                assert_eq!(va, base);
+                assert_eq!(buf.len(), 16);
+                buf.fill(0x90);
+                buf[15] = 0xC3;
+                true
+            })
+            .expect("alloc_and_publish must succeed");
+        assert_eq!(stub_va, base);
+        assert_eq!(arena.hole_pairs(), vec![(16, 240)]);
+        assert_eq!(&arena.shadow_bytes().unwrap()[..16], &published.borrow()[..16]);
+        assert_eq!(published.borrow()[0], 0x90);
+        assert_eq!(published.borrow()[15], 0xC3);
+        assert_eq!(published.borrow()[16], 0xCC);
+        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(events.borrow()[0], ("hook_swap", PAD_GPA));
+        assert_eq!(events.borrow()[1].0, "free_staging");
+
+        // 2. `fill` failure aborts before `HookSwap`, leaving holes and bytes untouched.
+        events.borrow_mut().clear();
+        let bytes_before = arena.shadow_bytes().unwrap().to_vec();
+        assert!(arena.alloc_and_publish(32, |_va, buf| {
+            buf.fill(0x55);
+            false
+        }).is_none());
+        assert!(events.borrow().is_empty());
+        assert_eq!(arena.hole_pairs(), vec![(16, 240)]);
+        assert_eq!(arena.shadow_bytes().unwrap(), bytes_before.as_slice());
+
+        // 3. `HookSwap` failure frees transient staging and leaves holes & working image intact.
+        swap_ok.set(false);
+        assert!(arena.alloc_and_publish(32, |_va, buf| {
+            buf.fill(0xAA);
+            true
+        }).is_none());
+        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(events.borrow()[0], ("hook_swap", PAD_GPA));
+        assert_eq!(events.borrow()[1].0, "free_staging");
+        assert_eq!(arena.hole_pairs(), vec![(16, 240)]);
+        assert_eq!(arena.shadow_bytes().unwrap(), bytes_before.as_slice());
+
+        // 4. `sync_pad()` publishes direct local working-image mutations cleanly.
+        swap_ok.set(true);
+        events.borrow_mut().clear();
+        {
+            let slot = arena.alloc(8).expect("local alloc");
+            slot.bytes.fill(0x42);
+        }
+        assert!(arena.sync_pad());
+        assert_eq!(&published.borrow()[16..24], &[0x42; 8]);
     }
 
     #[test]
@@ -994,7 +1385,10 @@ mod tests {
             },
         ));
         assert!(arena.is_initialized());
-        assert_eq!(*events.borrow(), vec![("hook_add", PAD_GPA)]);
+        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(events.borrow()[0], ("hook_add", PAD_GPA));
+        assert_eq!(events.borrow()[1].0, "free_staging");
+        events.borrow_mut().clear();
 
         let orig_va = arena.base_va();
         let orig_cap = arena.capacity();
@@ -1010,7 +1404,7 @@ mod tests {
 
         // Re-calling `init_with` on an already-initialized arena MUST return `false` without
         // reading memory, creating a duplicate Shadow (`hook_add`), or dropping the live Shadow
-        // (`hook_remove` / `virtual_free`).
+        // (`hook_remove`).
         let read_called = Cell::new(false);
         let shadow_called = Cell::new(false);
         assert!(!arena.init_with(
@@ -1033,24 +1427,16 @@ mod tests {
         let bytes = arena.shadow_bytes().expect("live shadow bytes preserved");
         assert_eq!(bytes.as_ptr().addr(), orig_ptr);
         assert!(bytes[0..32].iter().all(|&b| b == 0x90));
-        assert_eq!(
-            *events.borrow(),
-            vec![("hook_add", PAD_GPA)],
-            "re-init must not trigger duplicate hook_add, hook_remove, or virtual_free"
+        assert!(
+            events.borrow().is_empty(),
+            "re-init must not trigger duplicate hook_add or hook_remove"
         );
 
-        // After an explicit `reset()`, tearing down cleanly removes the hook before freeing,
+        // After an explicit `reset()`, tearing down cleanly removes the hook (ZERO VirtualFree),
         // and a subsequent `init_with` is permitted again.
         arena.reset();
         assert!(!arena.is_initialized());
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                ("hook_add", PAD_GPA),
-                ("hook_remove", PAD_GPA),
-                ("virtual_free", orig_ptr as u64),
-            ]
-        );
+        assert_eq!(*events.borrow(), vec![("hook_remove", PAD_GPA)]);
 
         let ev_reinit = Rc::clone(&events);
         assert!(arena.init_with(
@@ -1067,6 +1453,288 @@ mod tests {
             },
         ));
         assert!(arena.is_initialized());
-        assert_eq!(events.borrow().len(), 4);
+        assert_eq!(events.borrow().len(), 3);
+        assert_eq!(events.borrow()[1], ("hook_add", PAD_GPA));
+        assert_eq!(events.borrow()[2].0, "free_staging");
+    }
+
+    #[test]
+    fn fifo_quarantine_defers_slot_reuse_evicts_oldest_first_and_clears_on_reset() {
+        let base = (NTOS_BASE + 0xA000) as usize;
+        let mut arena = HookArena::from_test_shadow(
+            make_test_shadow(base as u64, PAD_GPA, None),
+            base,
+            1024,
+        );
+        assert_eq!(arena.quarantine_cap(), super::DEFAULT_QUARANTINE_LEN);
+        assert_eq!(arena.quarantine_len(), 0);
+        assert_eq!(arena.quarantine_bytes(), 0);
+
+        // Allocate a stub slot at [0..32) and free it: the VERY NEXT alloc must NOT reuse [0..32).
+        let s0 = arena.alloc(32).expect("slot 0").va;
+        assert_eq!(s0, base);
+        arena.free(s0, 32);
+        assert_eq!(arena.quarantine_len(), 1);
+        assert_eq!(arena.quarantine_bytes(), 32);
+        assert_eq!(arena.quarantine_pairs(), vec![(0, 32)]);
+
+        let s1 = arena.alloc(32).expect("slot 1").va;
+        assert_ne!(
+            s1, s0,
+            "just-freed stub slot must stay quarantined and not be immediately reused"
+        );
+        assert_eq!(s1, base + 32);
+
+        // Fill remaining quarantine slots (2..=DEFAULT_QUARANTINE_LEN): none of s0..s7 return to
+        // `holes` yet, so every new allocation continues advancing into fresh unused space.
+        let mut vas = vec![s0, s1];
+        for i in 1..super::DEFAULT_QUARANTINE_LEN {
+            let va = vas[i];
+            arena.free(va, 32);
+            assert_eq!(arena.quarantine_len(), i + 1);
+            assert_eq!(arena.hole_pairs(), vec![((i + 1) * 32, 1024 - (i + 1) * 32)]);
+
+            let next = arena.alloc(32).expect("fresh slot").va;
+            assert_eq!(next, base + (i + 1) * 32);
+            vas.push(next);
+        }
+        assert_eq!(arena.quarantine_len(), super::DEFAULT_QUARANTINE_LEN);
+        assert_eq!(
+            arena.quarantine_bytes(),
+            super::DEFAULT_QUARANTINE_LEN * 32
+        );
+
+        // Freeing one more slot (exceeding DEFAULT_QUARANTINE_LEN) evicts strictly the OLDEST
+        // quarantined slot (`s0 = [0..32)`) back into `holes` (FIFO) while newer slots stay
+        // quarantined!
+        let last_va = *vas.last().unwrap();
+        arena.free(last_va, 32);
+        assert_eq!(arena.quarantine_len(), super::DEFAULT_QUARANTINE_LEN);
+        assert_eq!(arena.quarantine_pairs()[0], (32, 32));
+        assert_eq!(
+            arena.quarantine_pairs().last().copied(),
+            Some((super::DEFAULT_QUARANTINE_LEN * 32, 32))
+        );
+        assert_eq!(arena.hole_pairs()[0], (0, 32));
+
+        // Now `alloc(32)` first-fits the aged-out oldest slot `s0` (`base`), while `s1..s8`
+        // remain quarantined and untouched!
+        let reused = arena.alloc(32).expect("reused oldest slot").va;
+        assert_eq!(reused, s0);
+        assert_eq!(arena.quarantine_len(), super::DEFAULT_QUARANTINE_LEN);
+
+        // `reset()` clears both holes and quarantine cleanly.
+        arena.reset();
+        assert!(!arena.is_initialized());
+        assert_eq!(arena.quarantine_len(), 0);
+        assert_eq!(arena.quarantine_bytes(), 0);
+        assert!(arena.hole_pairs().is_empty());
+        assert!(arena.quarantine_pairs().is_empty());
+    }
+
+    #[test]
+    fn alloc_evicts_quarantine_fifo_and_coalesces_on_exhaustion() {
+        // 1. <= DEFAULT_QUARANTINE_LEN freed slots locking ALL 4096 bytes of a full Pad page
+        //    must NOT wedge subsequent allocations: `alloc` FIFO-evicts only as many entries as
+        //    needed (coalescing adjacent holes) while keeping younger entries quarantined.
+        let base = (NTOS_BASE + 0xB000) as usize;
+        let mut full_pad = HookArena::from_test_shadow(
+            make_test_shadow(base as u64, PAD_GPA, None),
+            base,
+            PAGE_SIZE_USIZE,
+        );
+
+        // Allocate and free 4 x 1024-byte slots (4 < DEFAULT_QUARANTINE_LEN = 8), locking 4096B.
+        let mut slots = Vec::new();
+        for i in 0..4 {
+            let va = full_pad.alloc(1024).expect("1024B slot").va;
+            assert_eq!(va, base + i * 1024);
+            slots.push(va);
+        }
+        assert!(full_pad.hole_pairs().is_empty());
+        // Free out of address order: [0..1024), [2048..3072), [1024..2048), [3072..4096).
+        full_pad.free(slots[0], 1024);
+        full_pad.free(slots[2], 1024);
+        full_pad.free(slots[1], 1024);
+        full_pad.free(slots[3], 1024);
+        assert!(full_pad.hole_pairs().is_empty());
+        assert_eq!(full_pad.quarantine_len(), 4);
+
+        // Requesting 512 bytes FIFO-evicts ONLY the oldest entry `[0..1024)` -> allocates `[0..512)`,
+        // leaves `[512..1024)` in `holes`, and preserves the other 3 younger slots in quarantine.
+        let s_a = full_pad.alloc(512).expect("evict oldest 1024B slot").va;
+        assert_eq!(s_a, base);
+        assert_eq!(full_pad.hole_pairs(), vec![(512, 512)]);
+        assert_eq!(
+            full_pad.quarantine_pairs(),
+            vec![(2048, 1024), (1024, 1024), (3072, 1024)]
+        );
+
+        // Requesting 2048 bytes cannot fit in `[512..1024)` (512B).
+        // FIFO-evicting `[2048..3072)` yields holes `[512..1024), [2048..3072)` (max 1024 < 2048).
+        // FIFO-evicting `[1024..2048)` bridges `[512..1024) + [1024..2048) + [2048..3072)` into
+        // `[512..3072)` (2560B >= 2048B)! The newest slot `[3072..4096)` remains quarantined!
+        let s_b = full_pad
+            .alloc(2048)
+            .expect("FIFO eviction + bridge coalescing must satisfy 2048B")
+            .va;
+        assert_eq!(s_b, base + 512);
+        assert_eq!(full_pad.hole_pairs(), vec![(2560, 512)]);
+        assert_eq!(full_pad.quarantine_pairs(), vec![(3072, 1024)]);
+
+        // Requesting 1536 bytes coalesces `[2560..3072)` (512B) with the final quarantined
+        // `[3072..4096)` (1024B) -> `[2560..4096)` (1536B).
+        let s_c = full_pad
+            .alloc(1536)
+            .expect("coalesce hole + last quarantined slot")
+            .va;
+        assert_eq!(s_c, base + 2560);
+        assert!(full_pad.hole_pairs().is_empty());
+        assert!(full_pad.quarantine_pairs().is_empty());
+
+        // 2. Repeated alloc+free of 8 x 512-byte slots (exact DEFAULT_QUARANTINE_LEN locking all
+        //    4096B) must sustain arbitrary churn without ever getting stuck.
+        full_pad.free(s_a, 512);
+        full_pad.free(s_b, 2048);
+        full_pad.free(s_c, 1536);
+        assert_eq!(full_pad.drain_quarantine(), 3);
+        assert_eq!(full_pad.hole_pairs(), vec![(0, PAGE_SIZE_USIZE)]);
+
+        for cycle in 0..3 {
+            let mut batch = Vec::new();
+            for _ in 0..super::DEFAULT_QUARANTINE_LEN {
+                let va = full_pad
+                    .alloc(512)
+                    .unwrap_or_else(|| panic!("cycle {cycle} must not wedge on quarantine"))
+                    .va;
+                batch.push(va);
+            }
+            for va in batch {
+                full_pad.free(va, 512);
+            }
+            assert_eq!(full_pad.quarantine_len(), super::DEFAULT_QUARANTINE_LEN);
+        }
+
+        // 3. Unsatisfiable request (disjoint quarantined holes cannot coalesce to requested size)
+        //    must return `None` without mutating `holes` or `quarantine`.
+        let small_base = (NTOS_BASE + 0xC000) as usize;
+        let mut frag = HookArena::from_test_shadow(
+            make_test_shadow(small_base as u64, PAD_GPA, None),
+            small_base,
+            192,
+        );
+        let p0 = frag.alloc(64).expect("p0").va;
+        let _p1_live = frag.alloc(64).expect("p1").va;
+        let p2 = frag.alloc(64).expect("p2").va;
+        frag.free(p0, 64);
+        frag.free(p2, 64);
+        assert!(frag.hole_pairs().is_empty());
+        assert_eq!(frag.quarantine_pairs(), vec![(0, 64), (128, 64)]);
+
+        assert!(frag.alloc(65).is_none());
+        assert!(frag.hole_pairs().is_empty());
+        assert_eq!(frag.quarantine_pairs(), vec![(0, 64), (128, 64)]);
+
+        // A 64-byte request still succeeds via FIFO eviction of `p0` while keeping `p2` quarantined.
+        let reused = frag.alloc(64).expect("64B request succeeds").va;
+        assert_eq!(reused, p0);
+        assert!(frag.hole_pairs().is_empty());
+        assert_eq!(frag.quarantine_pairs(), vec![(128, 64)]);
+    }
+
+    #[test]
+    fn alloc_and_publish_evicts_quarantine_fifo_on_exhaustion_and_stays_transactional_on_failure() {
+        let base = (NTOS_BASE + 0xD000) as usize;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let swap_ok = Rc::new(Cell::new(true));
+        let published = Rc::new(RefCell::new(Vec::<u8>::new()));
+        let pad = make_test_shadow_with_swap(
+            base as u64,
+            PAD_GPA,
+            Some(&events),
+            Some(&swap_ok),
+            Some(&published),
+        );
+        let mut arena = HookArena::from_test_shadow(pad, base, 256);
+
+        // Exhaust all 256 bytes with 4 x 64-byte slots (< DEFAULT_QUARANTINE_LEN) and free them
+        // out of address order into quarantine: [0..64), [128..192), [64..128), [192..256).
+        let s0 = arena.alloc_and_publish(64, |_, b| { b.fill(0x11); true }).expect("s0");
+        let s1 = arena.alloc_and_publish(64, |_, b| { b.fill(0x22); true }).expect("s1");
+        let s2 = arena.alloc_and_publish(64, |_, b| { b.fill(0x33); true }).expect("s2");
+        let s3 = arena.alloc_and_publish(64, |_, b| { b.fill(0x44); true }).expect("s3");
+        arena.free(s0, 64);
+        arena.free(s2, 64);
+        arena.free(s1, 64);
+        arena.free(s3, 64);
+        assert!(arena.hole_pairs().is_empty());
+        assert_eq!(
+            arena.quarantine_pairs(),
+            vec![(0, 64), (128, 64), (64, 64), (192, 64)]
+        );
+        events.borrow_mut().clear();
+
+        // 1. If `fill` fails during an exhaustion-triggered eviction, neither `holes` nor
+        //    `quarantine` nor Ring -1 `Pad` is mutated.
+        let bytes_before = arena.shadow_bytes().unwrap().to_vec();
+        assert!(
+            arena
+                .alloc_and_publish(128, |va, buf| {
+                    assert_eq!(va, base);
+                    assert_eq!(buf.len(), 128);
+                    buf.fill(0xAA);
+                    false
+                })
+                .is_none()
+        );
+        assert!(events.borrow().is_empty());
+        assert!(arena.hole_pairs().is_empty());
+        assert_eq!(
+            arena.quarantine_pairs(),
+            vec![(0, 64), (128, 64), (64, 64), (192, 64)]
+        );
+        assert_eq!(arena.shadow_bytes().unwrap(), bytes_before.as_slice());
+
+        // 2. If `HookSwap` fails during an exhaustion-triggered eviction, `holes`, `quarantine`,
+        //    and `working_image` remain completely untouched.
+        swap_ok.set(false);
+        assert!(
+            arena
+                .alloc_and_publish(128, |va, buf| {
+                    assert_eq!(va, base);
+                    buf.fill(0xBB);
+                    true
+                })
+                .is_none()
+        );
+        assert_eq!(events.borrow().len(), 2);
+        assert_eq!(events.borrow()[0], ("hook_swap", PAD_GPA));
+        assert_eq!(events.borrow()[1].0, "free_staging");
+        assert!(arena.hole_pairs().is_empty());
+        assert_eq!(
+            arena.quarantine_pairs(),
+            vec![(0, 64), (128, 64), (64, 64), (192, 64)]
+        );
+        assert_eq!(arena.shadow_bytes().unwrap(), bytes_before.as_slice());
+
+        // 3. On `HookSwap` success for 128 bytes: FIFO-evicts the first 3 quarantined entries
+        //    `[0..64), [128..192), [64..128)` -> coalesces `[0..192)` -> allocates `[0..128)` ->
+        //    leaves `[128..192)` in `holes` and preserves newest `[192..256)` in `quarantine`.
+        swap_ok.set(true);
+        events.borrow_mut().clear();
+        let pub_va = arena
+            .alloc_and_publish(128, |va, buf| {
+                assert_eq!(va, base);
+                buf.fill(0x90);
+                buf[127] = 0xC3;
+                true
+            })
+            .expect("exhaustion eviction + publish must succeed");
+        assert_eq!(pub_va, base);
+        assert_eq!(arena.hole_pairs(), vec![(128, 64)]);
+        assert_eq!(arena.quarantine_pairs(), vec![(192, 64)]);
+        assert!(published.borrow()[..127].iter().all(|&b| b == 0x90));
+        assert_eq!(published.borrow()[127], 0xC3);
+        assert_eq!(&arena.shadow_bytes().unwrap()[..128], &published.borrow()[..128]);
     }
 }

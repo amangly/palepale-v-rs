@@ -90,10 +90,11 @@ pub use idt::{
 pub use paging::{Pde2Mb64, Pde64, Pdpte1Gb64, Pdpte64, Pml4e64, Pte64};
 pub use vmx::{
     InveptDescriptor, InveptType, InterruptionType, VMCS_CTRL_EPT_POINTER, VMCS_EXIT_QUALIFICATION,
-    VMCS_EXIT_REASON, VMCS_GUEST_CR3, VMCS_GUEST_PHYSICAL_ADDRESS, VMCS_GUEST_RIP, VMCS_GUEST_RSP,
-    VMCS_VMEXIT_INSTRUCTION_LENGTH, VMCS_VMEXIT_INTERRUPTION_INFORMATION,
-    VMX_EXIT_REASON_EPT_VIOLATION, VMX_EXIT_REASON_EXCEPTION_OR_NMI, VMX_EXIT_REASON_EXECUTE_CPUID,
-    VmexitInterruptInformation, VmxExitQualificationEptViolation,
+    VMCS_EXIT_REASON, VMCS_GUEST_CR3, VMCS_GUEST_CS_SELECTOR, VMCS_GUEST_PHYSICAL_ADDRESS,
+    VMCS_GUEST_RIP, VMCS_GUEST_RSP, VMCS_GUEST_SS_ACCESS_RIGHTS, VMCS_VMEXIT_INSTRUCTION_LENGTH,
+    VMCS_VMEXIT_INTERRUPTION_INFORMATION, VMX_EXIT_REASON_EPT_VIOLATION,
+    VMX_EXIT_REASON_EXCEPTION_OR_NMI, VMX_EXIT_REASON_EXECUTE_CPUID, VmexitInterruptInformation,
+    VmxExitQualificationEptViolation,
 };
 
 #[cfg(test)]
@@ -150,11 +151,13 @@ mod tests {
     fn all_13_constants_exact_hex() {
         assert_eq!(SEGMENT_DESCRIPTOR_TYPE_INTERRUPT_GATE, 0x0E);
 
+        assert_eq!(VMCS_GUEST_CS_SELECTOR, 0x0802);
         assert_eq!(VMCS_CTRL_EPT_POINTER, 0x201A);
         assert_eq!(VMCS_GUEST_PHYSICAL_ADDRESS, 0x2400);
         assert_eq!(VMCS_EXIT_REASON, 0x4402);
         assert_eq!(VMCS_VMEXIT_INTERRUPTION_INFORMATION, 0x4404);
         assert_eq!(VMCS_VMEXIT_INSTRUCTION_LENGTH, 0x440C);
+        assert_eq!(VMCS_GUEST_SS_ACCESS_RIGHTS, 0x4818);
         assert_eq!(VMCS_EXIT_QUALIFICATION, 0x6400);
         assert_eq!(VMCS_GUEST_CR3, 0x6802);
         assert_eq!(VMCS_GUEST_RSP, 0x681C);
@@ -250,6 +253,12 @@ mod tests {
         // Overflowing input must be masked to 36 bits so reserved/LAM bits stay intact.
         cr3.set_address_of_page_directory(u64::MAX);
         assert_eq!(cr3.raw(), 0x0000_FFFF_FFFF_F000);
+        assert_eq!(cr3.page_directory_phys(), Cr3::PAGE_DIRECTORY_MASK);
+        // Bits [51:48] and low PCID/flags [11:0] are excluded from the 48-bit physical address.
+        let with_upper_bits = Cr3::from_raw(0xFFFF_0001_2345_6789);
+        assert_eq!(with_upper_bits.address_of_page_directory(), 0x0000_0001_2345_6);
+        assert_eq!(with_upper_bits.page_directory_phys(), 0x0000_0001_2345_6000);
+        assert_eq!(Cr3::from_raw(0x000F_0000_0000_0018).page_directory_phys(), 0);
 
         cr3.set_pwt(true);
         cr3.set_pcd(true);

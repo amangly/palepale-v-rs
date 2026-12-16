@@ -4,11 +4,93 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-pub const ALLOWED_KEY: u64 = 0x08A3_B55C_7927;
+/// Width in bits of the per-boot hypercall authentication key packed in `HcInfo[63:16]`.
+pub const HYPERCALL_KEY_BITS: u32 = 48;
+/// Bitmask for a valid 48-bit hypercall authentication key (`0x0000_FFFF_FFFF_FFFF`).
+pub const HYPERCALL_KEY_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Fixed 64-bit acknowledgement written to `regs.rax` by `HcType::BindSession` (`15`).
+///
+/// The upper 32 bits (`0x4856_4249`, ASCII `"HVBI"`) are non-zero so raw hardware `CPUID`
+/// leaf 0 (which zero-extends 32-bit `EAX` into `RAX`) can never produce a false-positive ACK.
+pub const BIND_SESSION_ACK: u64 = 0x4856_4249_4E44_0001;
+
+/// Fixed 64-bit acknowledgement written to `regs.rax` by `HcType::UnbindSession` (`16`).
+///
+/// The upper 32 bits (`0x4856_554E`, ASCII `"HVUN"`) are non-zero and distinct from
+/// [`BIND_SESSION_ACK`] so raw hardware `CPUID` leaf 0 can never produce a false-positive ACK.
+pub const UNBIND_SESSION_ACK: u64 = 0x4856_554E_4244_0001;
+
+/// Bitmask extracting the 4 KiB-aligned 48-bit PML4 physical base from a guest `CR3` value
+/// (bits `[47:12]`), stripping low 12-bit PCID / PWT / PCD flags and upper bits `[63:48]`.
+///
+/// Matches `ia32::Cr3::address_of_page_directory` (`36`-bit PFN in `[47:12]`) and 4-level
+/// x86-64 physical address bounds (`< 2^48`).
+pub const CR3_PAGE_TABLE_MASK: u64 = 0x0000_FFFF_FFFF_F000;
+
+/// Normalizes a raw `CR3` register value to its 4 KiB-aligned 48-bit PML4 physical page address
+/// (`raw & CR3_PAGE_TABLE_MASK`, matching `ia32::Cr3::address_of_page_directory() << 12`).
+#[inline]
+pub const fn normalize_cr3(raw: u64) -> u64 {
+    raw & CR3_PAGE_TABLE_MASK
+}
+
+/// Returns `true` iff `key` is a non-zero 48-bit hypercall authentication key
+/// (`1 <= key <= HYPERCALL_KEY_MASK`).
+#[inline]
+pub const fn is_valid_key_value(key: u64) -> bool {
+    key != 0 && (key & !HYPERCALL_KEY_MASK) == 0
+}
+
+/// UEFI runtime variable name used to pass the volatile per-boot hypercall key from
+/// `uefi-boot` to the elevated `palepale-v-rs.exe` controller.
+pub const BOOT_KEY_VAR_NAME: &str = "PalePaleHcKey";
+
+/// NUL-terminated UTF-16LE encoding of [`BOOT_KEY_VAR_NAME`] (`L"PalePaleHcKey"`).
+pub const BOOT_KEY_VAR_NAME_UTF16: [u16; 14] = [
+    b'P' as u16,
+    b'a' as u16,
+    b'l' as u16,
+    b'e' as u16,
+    b'P' as u16,
+    b'a' as u16,
+    b'l' as u16,
+    b'e' as u16,
+    b'H' as u16,
+    b'c' as u16,
+    b'K' as u16,
+    b'e' as u16,
+    b'y' as u16,
+    0,
+];
+
+/// Vendor GUID string for [`BOOT_KEY_VAR_NAME`] in the brace-enclosed form expected by
+/// Windows `GetFirmwareEnvironmentVariableExW` (read-only at OS runtime per UEFI Spec §8.2
+/// because the variable is volatile `BS | RT` without `NV`).
+pub const BOOT_KEY_VENDOR_GUID_STR: &str = "{9B6C4A1E-73D2-4F85-A419-5E2B8C61D307}";
+
+/// Vendor GUID fields `(data1, data2, data3, data4)` matching [`BOOT_KEY_VENDOR_GUID_STR`]
+/// for UEFI `EFI_GUID` (`uefi-boot`).
+pub const BOOT_KEY_VENDOR_GUID_PARTS: (u32, u16, u16, [u8; 8]) = (
+    0x9B6C_4A1E,
+    0x73D2,
+    0x4F85,
+    [0xA4, 0x19, 0x5E, 0x2B, 0x8C, 0x61, 0xD3, 0x07],
+);
+
+/// UEFI variable attributes for [`BOOT_KEY_VAR_NAME`]:
+/// `EFI_VARIABLE_BOOTSERVICE_ACCESS (0x2) | EFI_VARIABLE_RUNTIME_ACCESS (0x4)`.
+///
+/// Explicitly **omits** `EFI_VARIABLE_NON_VOLATILE (0x1)` so the per-boot secret stays
+/// volatile in firmware runtime RAM and is never persisted to SPI flash / NVRAM.
+pub const BOOT_KEY_VAR_ATTRS: u32 = 0x0000_0002 | 0x0000_0004;
+
+/// Exact byte length of the little-endian `u64` payload stored in [`BOOT_KEY_VAR_NAME`].
+pub const BOOT_KEY_VAR_SIZE: usize = 8;
 
 const TYPE_MASK: u64 = 0xFFFF;
 const KEY_SHIFT: u32 = 16;
-const KEY_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const KEY_MASK: u64 = HYPERCALL_KEY_MASK;
 
 #[repr(u64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +108,11 @@ pub enum HcType {
     FlushLogs = 10,
     MemRead = 11,
     MemWrite = 12,
+    HookSwap = 13,
+    HookSwapPair = 14,
+    BindSession = 15,
+    UnbindSession = 16,
+    KernelCr3 = 17,
 }
 
 impl HcType {
@@ -44,6 +131,11 @@ impl HcType {
             10 => Some(Self::FlushLogs),
             11 => Some(Self::MemRead),
             12 => Some(Self::MemWrite),
+            13 => Some(Self::HookSwap),
+            14 => Some(Self::HookSwapPair),
+            15 => Some(Self::BindSession),
+            16 => Some(Self::UnbindSession),
+            17 => Some(Self::KernelCr3),
             _ => None,
         }
     }
@@ -83,8 +175,10 @@ impl HcInfo {
         self.0 >> KEY_SHIFT
     }
 
-    pub const fn is_valid_key(self) -> bool {
-        self.key() == ALLOWED_KEY
+    /// Returns `true` iff `expected_key` is a valid non-zero 48-bit key and equals `self.key()`.
+    #[inline]
+    pub const fn matches_key(self, expected_key: u64) -> bool {
+        is_valid_key_value(expected_key) && self.key() == expected_key
     }
 }
 
@@ -93,6 +187,94 @@ impl HcInfo {
 pub struct HcParams {
     pub info: HcInfo,
     pub args: [u64; 5],
+}
+
+/// Request flag for `HcType::KernelCr3` (`17`) instructing Ring -1 to clear any cached
+/// captured kernel `CR3`, bypass the caller-CR3 fast path, and arm on-demand CPL-0 capture
+/// for the supplied kernel `probe_va`.
+pub const KERNEL_CR3_FLAG_REFRESH: u64 = 1 << 0;
+/// Bitmask of all defined `HcType::KernelCr3` (`17`) flag bits.
+pub const KERNEL_CR3_FLAG_MASK: u64 = KERNEL_CR3_FLAG_REFRESH;
+
+/// Exact byte length required for Ring -1 SLAT shadow-page staging buffers (`4 KiB`).
+pub const HOOK_SHADOW_PAGE_SIZE: u64 = 4096;
+/// Bitmask of all defined `HookShadowRequest::flags` bits (none defined; non-zero fails closed).
+pub const HOOK_SHADOW_FLAG_MASK: u64 = 0;
+
+/// Register argument payload for `HcType::HookAdd` (`5`) and `HcType::HookSwap` (`13`)
+/// (`args[0..5]` / `rdx..r11`).
+///
+/// The caller provides a transient, pre-faulted, working-set-locked 4 KiB staging buffer at
+/// `staging_va` (resolved under the calling vCPU's active guest CR3). Ring -1 validates and copies
+/// the staging page into a newly allocated 4 KiB page from its own hidden heap before publishing
+/// the `SHADOW` leaf PTE.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookShadowRequest {
+    pub target_gpa: u64,
+    pub staging_va: u64,
+    pub staging_len: u64,
+    pub flags: u64,
+    pub reserved: u64,
+}
+
+impl HookShadowRequest {
+    pub const fn to_args(self) -> [u64; 5] {
+        [
+            self.target_gpa,
+            self.staging_va,
+            self.staging_len,
+            self.flags,
+            self.reserved,
+        ]
+    }
+
+    pub const fn from_args(args: [u64; 5]) -> Self {
+        Self {
+            target_gpa: args[0],
+            staging_va: args[1],
+            staging_len: args[2],
+            flags: args[3],
+            reserved: args[4],
+        }
+    }
+}
+
+/// Register argument payload for `HcType::HookSwapPair` (`14`) (`args[0..5]` / `rdx..r11`).
+///
+/// Atomically stages and publishes two distinct 4 KiB shadow pages (`target0_gpa` from
+/// `staging0_va`, `target1_gpa` from `staging1_va`, each of length `staging_len == 4096`) into
+/// Ring -1 hidden-heap pages under a single lock acquisition and single SLAT shootdown.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookSwapPairRequest {
+    pub target0_gpa: u64,
+    pub staging0_va: u64,
+    pub target1_gpa: u64,
+    pub staging1_va: u64,
+    pub staging_len: u64,
+}
+
+impl HookSwapPairRequest {
+    pub const fn to_args(self) -> [u64; 5] {
+        [
+            self.target0_gpa,
+            self.staging0_va,
+            self.target1_gpa,
+            self.staging1_va,
+            self.staging_len,
+        ]
+    }
+
+    pub const fn from_args(args: [u64; 5]) -> Self {
+        Self {
+            target0_gpa: args[0],
+            staging0_va: args[1],
+            target1_gpa: args[2],
+            staging1_va: args[3],
+            staging_len: args[4],
+        }
+    }
 }
 
 /// Maximum byte length permitted for a single `HcType::MemRead` or `HcType::MemWrite` request.
@@ -217,18 +399,56 @@ impl MemOpResponse {
     }
 }
 
-const _: () = assert!(ALLOWED_KEY == 0x08A3_B55C_7927);
-const _: () = assert!(ALLOWED_KEY <= KEY_MASK);
+const _: () = assert!(HYPERCALL_KEY_BITS == 48);
+const _: () = assert!(HYPERCALL_KEY_MASK == ((1u64 << HYPERCALL_KEY_BITS) - 1));
+const _: () = assert!(!is_valid_key_value(0));
+const _: () = assert!(is_valid_key_value(1));
+const _: () = assert!(is_valid_key_value(HYPERCALL_KEY_MASK));
+const _: () = assert!(!is_valid_key_value(HYPERCALL_KEY_MASK + 1));
+const _: () = assert!((BIND_SESSION_ACK >> 32) != 0);
+const _: () = assert!((UNBIND_SESSION_ACK >> 32) != 0);
+const _: () = assert!(UNBIND_SESSION_ACK != BIND_SESSION_ACK);
+const _: () = assert!(CR3_PAGE_TABLE_MASK == 0x0000_FFFF_FFFF_F000);
+const _: () = assert!(BOOT_KEY_VAR_ATTRS == 0x6);
+const _: () = assert!((BOOT_KEY_VAR_ATTRS & 0x1) == 0);
+const _: () = assert!(BOOT_KEY_VAR_SIZE == 8);
+const _: () = assert!(BOOT_KEY_VAR_NAME_UTF16.len() == BOOT_KEY_VAR_NAME.len() + 1);
+const _: () = assert!(BOOT_KEY_VAR_NAME_UTF16[BOOT_KEY_VAR_NAME.len()] == 0);
 const _: () = assert!(size_of::<HcType>() == 8);
 const _: () = assert!(align_of::<HcType>() == 8);
 const _: () = assert!(HcType::MemRead as u64 == 11);
 const _: () = assert!(HcType::MemWrite as u64 == 12);
+const _: () = assert!(HcType::HookSwap as u64 == 13);
+const _: () = assert!(HcType::HookSwapPair as u64 == 14);
+const _: () = assert!(HcType::BindSession as u64 == 15);
+const _: () = assert!(HcType::UnbindSession as u64 == 16);
+const _: () = assert!(HcType::KernelCr3 as u64 == 17);
+const _: () = assert!(KERNEL_CR3_FLAG_REFRESH == 1);
+const _: () = assert!(KERNEL_CR3_FLAG_MASK == KERNEL_CR3_FLAG_REFRESH);
 const _: () = assert!(size_of::<HcInfo>() == 8);
 const _: () = assert!(align_of::<HcInfo>() == 8);
 const _: () = assert!(size_of::<HcParams>() == 48);
 const _: () = assert!(align_of::<HcParams>() == 8);
 const _: () = assert!(offset_of!(HcParams, info) == 0);
 const _: () = assert!(offset_of!(HcParams, args) == 8);
+
+const _: () = assert!(HOOK_SHADOW_PAGE_SIZE == 4096);
+const _: () = assert!(HOOK_SHADOW_FLAG_MASK == 0);
+const _: () = assert!(size_of::<HookShadowRequest>() == 40);
+const _: () = assert!(align_of::<HookShadowRequest>() == 8);
+const _: () = assert!(offset_of!(HookShadowRequest, target_gpa) == 0);
+const _: () = assert!(offset_of!(HookShadowRequest, staging_va) == 8);
+const _: () = assert!(offset_of!(HookShadowRequest, staging_len) == 16);
+const _: () = assert!(offset_of!(HookShadowRequest, flags) == 24);
+const _: () = assert!(offset_of!(HookShadowRequest, reserved) == 32);
+
+const _: () = assert!(size_of::<HookSwapPairRequest>() == 40);
+const _: () = assert!(align_of::<HookSwapPairRequest>() == 8);
+const _: () = assert!(offset_of!(HookSwapPairRequest, target0_gpa) == 0);
+const _: () = assert!(offset_of!(HookSwapPairRequest, staging0_va) == 8);
+const _: () = assert!(offset_of!(HookSwapPairRequest, target1_gpa) == 16);
+const _: () = assert!(offset_of!(HookSwapPairRequest, staging1_va) == 24);
+const _: () = assert!(offset_of!(HookSwapPairRequest, staging_len) == 32);
 
 const _: () = assert!(MAX_MEM_OP_LEN == 64 * 1024);
 const _: () = assert!(MAX_MEM_OP_LEN <= u32::MAX as u64);
@@ -258,13 +478,40 @@ const _: () = assert!(size_of::<MemOpResponse>() == 8);
 const _: () = assert!(align_of::<MemOpResponse>() == 8);
 
 const _: () = {
-    let info_r = HcInfo::new(HcType::MemRead, ALLOWED_KEY);
-    assert!(info_r.is_valid_key());
+    const SAMPLE_KEY: u64 = 0xA1B2_C3D4_E5F6;
+    assert!(is_valid_key_value(SAMPLE_KEY));
+
+    let info_r = HcInfo::new(HcType::MemRead, SAMPLE_KEY);
+    assert!(info_r.matches_key(SAMPLE_KEY));
+    assert!(!info_r.matches_key(0));
     assert!(matches!(info_r.hc_type(), Some(HcType::MemRead)));
 
-    let info_w = HcInfo::new(HcType::MemWrite, ALLOWED_KEY);
-    assert!(info_w.is_valid_key());
+    let info_w = HcInfo::new(HcType::MemWrite, SAMPLE_KEY);
+    assert!(info_w.matches_key(SAMPLE_KEY));
     assert!(matches!(info_w.hc_type(), Some(HcType::MemWrite)));
+
+    let info_swap = HcInfo::new(HcType::HookSwap, SAMPLE_KEY);
+    assert!(info_swap.matches_key(SAMPLE_KEY));
+    assert!(matches!(info_swap.hc_type(), Some(HcType::HookSwap)));
+
+    let info_swap_pair = HcInfo::new(HcType::HookSwapPair, SAMPLE_KEY);
+    assert!(info_swap_pair.matches_key(SAMPLE_KEY));
+    assert!(matches!(
+        info_swap_pair.hc_type(),
+        Some(HcType::HookSwapPair)
+    ));
+
+    let info_bind = HcInfo::new(HcType::BindSession, SAMPLE_KEY);
+    assert!(info_bind.matches_key(SAMPLE_KEY));
+    assert!(matches!(info_bind.hc_type(), Some(HcType::BindSession)));
+
+    let info_unbind = HcInfo::new(HcType::UnbindSession, SAMPLE_KEY);
+    assert!(info_unbind.matches_key(SAMPLE_KEY));
+    assert!(matches!(info_unbind.hc_type(), Some(HcType::UnbindSession)));
+
+    let info_kcr3 = HcInfo::new(HcType::KernelCr3, SAMPLE_KEY);
+    assert!(info_kcr3.matches_key(SAMPLE_KEY));
+    assert!(matches!(info_kcr3.hc_type(), Some(HcType::KernelCr3)));
 
     let req = MemOpRequest {
         target_cr3: 0x1000,
@@ -297,6 +544,34 @@ const _: () = {
     let unacked = MemOpResponse::from_raw(0x20);
     assert!(!unacked.is_acknowledged());
     assert!(unacked.status().is_none());
+
+    let hreq = HookShadowRequest {
+        target_gpa: 0x0000_0001_2345_0000,
+        staging_va: 0x0000_7FF6_0001_0000,
+        staging_len: HOOK_SHADOW_PAGE_SIZE,
+        flags: 0,
+        reserved: 0,
+    };
+    let hrt = HookShadowRequest::from_args(hreq.to_args());
+    assert!(hrt.target_gpa == 0x0000_0001_2345_0000);
+    assert!(hrt.staging_va == 0x0000_7FF6_0001_0000);
+    assert!(hrt.staging_len == HOOK_SHADOW_PAGE_SIZE);
+    assert!(hrt.flags == 0);
+    assert!(hrt.reserved == 0);
+
+    let preq = HookSwapPairRequest {
+        target0_gpa: 0x0000_0001_0000_0000,
+        staging0_va: 0x0000_7FF6_0002_0000,
+        target1_gpa: 0x0000_0001_0000_1000,
+        staging1_va: 0x0000_7FF6_0003_0000,
+        staging_len: HOOK_SHADOW_PAGE_SIZE,
+    };
+    let prt = HookSwapPairRequest::from_args(preq.to_args());
+    assert!(prt.target0_gpa == 0x0000_0001_0000_0000);
+    assert!(prt.staging0_va == 0x0000_7FF6_0002_0000);
+    assert!(prt.target1_gpa == 0x0000_0001_0000_1000);
+    assert!(prt.staging1_va == 0x0000_7FF6_0003_0000);
+    assert!(prt.staging_len == HOOK_SHADOW_PAGE_SIZE);
 };
 
 #[cfg(test)]
@@ -305,7 +580,25 @@ mod tests {
 
     #[test]
     fn hypercall_layout_and_constants() {
-        assert_eq!(ALLOWED_KEY, 0x08A3_B55C_7927);
+        assert_eq!(HYPERCALL_KEY_BITS, 48);
+        assert_eq!(HYPERCALL_KEY_MASK, 0x0000_FFFF_FFFF_FFFF);
+        assert!(!is_valid_key_value(0));
+        assert!(is_valid_key_value(1));
+        assert!(is_valid_key_value(HYPERCALL_KEY_MASK));
+        assert!(!is_valid_key_value(1u64 << 48));
+        assert!(!is_valid_key_value(u64::MAX));
+        assert_eq!(BIND_SESSION_ACK, 0x4856_4249_4E44_0001);
+        assert_ne!(BIND_SESSION_ACK >> 32, 0);
+        assert_eq!(UNBIND_SESSION_ACK, 0x4856_554E_4244_0001);
+        assert_ne!(UNBIND_SESSION_ACK >> 32, 0);
+        assert_ne!(UNBIND_SESSION_ACK, BIND_SESSION_ACK);
+        assert_eq!(CR3_PAGE_TABLE_MASK, 0x0000_FFFF_FFFF_F000);
+        assert_eq!(normalize_cr3(0xFFFF_0001_2345_6789), 0x0000_0001_2345_6000);
+        assert_eq!(normalize_cr3(0x000F_0000_0000_0018), 0);
+        assert_eq!(normalize_cr3(u64::MAX), 0x0000_FFFF_FFFF_F000);
+        assert_eq!(BOOT_KEY_VAR_ATTRS, 0x6);
+        assert_eq!(BOOT_KEY_VAR_ATTRS & 0x1, 0);
+        assert_eq!(BOOT_KEY_VAR_SIZE, 8);
         assert_eq!(size_of::<HcType>(), 8);
         assert_eq!(align_of::<HcType>(), 8);
         assert_eq!(size_of::<HcInfo>(), 8);
@@ -334,6 +627,83 @@ mod tests {
         assert_eq!(align_of::<HcMemStatus>(), 2);
         assert_eq!(size_of::<MemOpResponse>(), 8);
         assert_eq!(align_of::<MemOpResponse>(), 8);
+
+        assert_eq!(HOOK_SHADOW_PAGE_SIZE, 4096);
+        assert_eq!(HOOK_SHADOW_FLAG_MASK, 0);
+        assert_eq!(KERNEL_CR3_FLAG_REFRESH, 1 << 0);
+        assert_eq!(KERNEL_CR3_FLAG_MASK, KERNEL_CR3_FLAG_REFRESH);
+        assert_eq!(KERNEL_CR3_FLAG_REFRESH & !KERNEL_CR3_FLAG_MASK, 0);
+        assert_ne!((1u64 << 1) & !KERNEL_CR3_FLAG_MASK, 0);
+        assert_eq!(size_of::<HookShadowRequest>(), 40);
+        assert_eq!(align_of::<HookShadowRequest>(), 8);
+        assert_eq!(offset_of!(HookShadowRequest, target_gpa), 0);
+        assert_eq!(offset_of!(HookShadowRequest, staging_va), 8);
+        assert_eq!(offset_of!(HookShadowRequest, staging_len), 16);
+        assert_eq!(offset_of!(HookShadowRequest, flags), 24);
+        assert_eq!(offset_of!(HookShadowRequest, reserved), 32);
+
+        assert_eq!(size_of::<HookSwapPairRequest>(), 40);
+        assert_eq!(align_of::<HookSwapPairRequest>(), 8);
+        assert_eq!(offset_of!(HookSwapPairRequest, target0_gpa), 0);
+        assert_eq!(offset_of!(HookSwapPairRequest, staging0_va), 8);
+        assert_eq!(offset_of!(HookSwapPairRequest, target1_gpa), 16);
+        assert_eq!(offset_of!(HookSwapPairRequest, staging1_va), 24);
+        assert_eq!(offset_of!(HookSwapPairRequest, staging_len), 32);
+    }
+
+    #[test]
+    fn hook_shadow_request_and_pair_args_round_trip() {
+        assert_eq!(HookShadowRequest::default().to_args(), [0; 5]);
+        assert_eq!(
+            HookShadowRequest::from_args([0; 5]),
+            HookShadowRequest::default()
+        );
+
+        let req = HookShadowRequest {
+            target_gpa: 0x0000_0001_2345_6000,
+            staging_va: 0x0000_7FF6_ABCD_0000,
+            staging_len: HOOK_SHADOW_PAGE_SIZE,
+            flags: 0,
+            reserved: 0,
+        };
+        let args = req.to_args();
+        assert_eq!(
+            args,
+            [
+                req.target_gpa,
+                req.staging_va,
+                req.staging_len,
+                req.flags,
+                req.reserved,
+            ]
+        );
+        assert_eq!(HookShadowRequest::from_args(args), req);
+
+        assert_eq!(HookSwapPairRequest::default().to_args(), [0; 5]);
+        assert_eq!(
+            HookSwapPairRequest::from_args([0; 5]),
+            HookSwapPairRequest::default()
+        );
+
+        let pair = HookSwapPairRequest {
+            target0_gpa: 0x0000_0001_1111_0000,
+            staging0_va: 0x0000_7FF6_0010_0000,
+            target1_gpa: 0x0000_0001_2222_0000,
+            staging1_va: 0x0000_7FF6_0020_0000,
+            staging_len: HOOK_SHADOW_PAGE_SIZE,
+        };
+        let pair_args = pair.to_args();
+        assert_eq!(
+            pair_args,
+            [
+                pair.target0_gpa,
+                pair.staging0_va,
+                pair.target1_gpa,
+                pair.staging1_va,
+                pair.staging_len,
+            ]
+        );
+        assert_eq!(HookSwapPairRequest::from_args(pair_args), pair);
     }
 
     #[test]
@@ -352,6 +722,11 @@ mod tests {
             (10, HcType::FlushLogs),
             (11, HcType::MemRead),
             (12, HcType::MemWrite),
+            (13, HcType::HookSwap),
+            (14, HcType::HookSwapPair),
+            (15, HcType::BindSession),
+            (16, HcType::UnbindSession),
+            (17, HcType::KernelCr3),
         ];
 
         for (raw, expected) in all {
@@ -360,47 +735,110 @@ mod tests {
             assert_eq!(HcType::try_from(raw), Ok(expected));
         }
 
-        assert_eq!(HcType::from_raw(13), None);
-        assert_eq!(HcType::try_from(13), Err(13));
+        assert_eq!(HcType::from_raw(18), None);
+        assert_eq!(HcType::try_from(18), Err(18));
         assert_eq!(HcType::try_from(0xFFFF), Err(0xFFFF));
         assert_eq!(HcType::try_from(u64::MAX), Err(u64::MAX));
     }
 
     #[test]
     fn hc_info_bitfield_round_trip() {
-        let packed = (ALLOWED_KEY << 16) | (HcType::FlushLogs as u64);
+        const TEST_KEY: u64 = 0xB4E1_92D3_47A5;
+        let packed = (TEST_KEY << 16) | (HcType::FlushLogs as u64);
         let from_raw = HcInfo::from_raw(packed);
         assert_eq!(from_raw.raw(), packed);
         assert_eq!(from_raw.hc_type(), Some(HcType::FlushLogs));
-        assert_eq!(from_raw.key(), ALLOWED_KEY);
-        assert!(from_raw.is_valid_key());
+        assert_eq!(from_raw.key(), TEST_KEY);
+        assert!(from_raw.matches_key(TEST_KEY));
+        assert!(!from_raw.matches_key(TEST_KEY ^ 1));
+        assert!(!from_raw.matches_key(0));
+        assert!(!from_raw.matches_key((1u64 << 48) | TEST_KEY));
 
-        let constructed = HcInfo::new(HcType::FlushLogs, ALLOWED_KEY);
+        let constructed = HcInfo::new(HcType::FlushLogs, TEST_KEY);
         assert_eq!(constructed, from_raw);
         assert_eq!(constructed.raw(), packed);
 
-        for hc_type in [HcType::MemRead, HcType::MemWrite] {
-            let info = HcInfo::new(hc_type, ALLOWED_KEY);
+        for hc_type in [
+            HcType::MemRead,
+            HcType::MemWrite,
+            HcType::HookSwap,
+            HcType::HookSwapPair,
+            HcType::BindSession,
+            HcType::UnbindSession,
+            HcType::KernelCr3,
+        ] {
+            let info = HcInfo::new(hc_type, TEST_KEY);
             assert_eq!(info.hc_type(), Some(hc_type));
-            assert_eq!(info.key(), ALLOWED_KEY);
-            assert!(info.is_valid_key());
+            assert_eq!(info.key(), TEST_KEY);
+            assert!(info.matches_key(TEST_KEY));
         }
 
-        let wrong_key = HcInfo::new(HcType::Test, ALLOWED_KEY ^ 1);
+        let wrong_key = HcInfo::new(HcType::Test, TEST_KEY ^ 1);
         assert_eq!(wrong_key.hc_type(), Some(HcType::Test));
-        assert_eq!(wrong_key.key(), ALLOWED_KEY ^ 1);
-        assert!(!wrong_key.is_valid_key());
+        assert_eq!(wrong_key.key(), TEST_KEY ^ 1);
+        assert!(!wrong_key.matches_key(TEST_KEY));
 
-        let invalid_type = HcInfo::from_raw((ALLOWED_KEY << 16) | 13);
+        // Zero key must fail closed even when expected key is also 0.
+        let zero_key = HcInfo::new(HcType::Test, 0);
+        assert_eq!(zero_key.key(), 0);
+        assert!(!zero_key.matches_key(0));
+        assert!(!zero_key.matches_key(TEST_KEY));
+
+        let invalid_type = HcInfo::from_raw((TEST_KEY << 16) | 18);
         assert_eq!(invalid_type.hc_type(), None);
-        assert_eq!(invalid_type.key(), ALLOWED_KEY);
-        assert!(invalid_type.is_valid_key());
+        assert_eq!(invalid_type.key(), TEST_KEY);
+        assert!(invalid_type.matches_key(TEST_KEY));
 
         // Upper 16 bits of key argument are truncated to the 48-bit key field.
-        let truncated_key = HcInfo::new(HcType::AddLog, 0xDEAD_0000_0000_0000 | ALLOWED_KEY);
-        assert_eq!(truncated_key.key(), ALLOWED_KEY);
+        let truncated_key = HcInfo::new(HcType::AddLog, 0xDEAD_0000_0000_0000 | TEST_KEY);
+        assert_eq!(truncated_key.key(), TEST_KEY);
         assert_eq!(truncated_key.hc_type(), Some(HcType::AddLog));
-        assert!(truncated_key.is_valid_key());
+        assert!(truncated_key.matches_key(TEST_KEY));
+    }
+
+    #[test]
+    fn boot_key_uefi_var_constants_are_consistent() {
+        // Verify UTF-16LE array matches ASCII `BOOT_KEY_VAR_NAME` + NUL terminator.
+        let expected_utf16: [u16; 14] = [
+            b'P' as u16,
+            b'a' as u16,
+            b'l' as u16,
+            b'e' as u16,
+            b'P' as u16,
+            b'a' as u16,
+            b'l' as u16,
+            b'e' as u16,
+            b'H' as u16,
+            b'c' as u16,
+            b'K' as u16,
+            b'e' as u16,
+            b'y' as u16,
+            0,
+        ];
+        assert_eq!(BOOT_KEY_VAR_NAME_UTF16, expected_utf16);
+        for (i, b) in BOOT_KEY_VAR_NAME.bytes().enumerate() {
+            assert_eq!(BOOT_KEY_VAR_NAME_UTF16[i], u16::from(b));
+        }
+        assert_eq!(BOOT_KEY_VAR_NAME_UTF16[BOOT_KEY_VAR_NAME.len()], 0);
+
+        extern crate std;
+        // Verify GUID string matches `BOOT_KEY_VENDOR_GUID_PARTS`.
+        let (d1, d2, d3, d4) = BOOT_KEY_VENDOR_GUID_PARTS;
+        let formatted = std::format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            d1,
+            d2,
+            d3,
+            d4[0],
+            d4[1],
+            d4[2],
+            d4[3],
+            d4[4],
+            d4[5],
+            d4[6],
+            d4[7]
+        );
+        assert_eq!(formatted, BOOT_KEY_VENDOR_GUID_STR);
     }
 
     #[test]

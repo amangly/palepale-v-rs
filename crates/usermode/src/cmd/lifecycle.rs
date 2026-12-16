@@ -1,14 +1,239 @@
-//! Pure argument parsers and output formatters for target lifecycle CLI commands.
+//! Pure argument parsers, error classifiers, and output formatters for target lifecycle CLI commands.
+
+use core::fmt;
 
 use crate::nt::launch::{CREATE_NEW_CONSOLE, LaunchSpec};
-use crate::nt::sync::{INFINITE, WaitOutcome};
+use crate::nt::process::{InspectedProcess, ProcessError};
+use crate::nt::sync::{INFINITE, SyncError, WaitOutcome};
 use crate::sys::lifecycle::{
-    AttachTarget, DEFAULT_ATTACH_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS, LifecycleEvent,
-    LifecyclePhase, LifecyclePolicy, ModuleLoadSpec, parse_sha256_hex,
+    AttachDryRunPlan, AttachTarget, DEFAULT_ATTACH_TIMEOUT_MS, DEFAULT_READY_TIMEOUT_MS,
+    LaunchDryRunPlan, LifecycleError, LifecycleErrorMeta, LifecycleEvent, LifecyclePhase,
+    LifecyclePolicy, LoadDryRunPlan, ModuleLoadSpec, format_sha256_hex, parse_sha256_hex,
+    process_error_meta, sync_error_meta,
 };
 use crate::sys::session::{DEFAULT_INVOKE_TIMEOUT_MS, InvokeMode};
 
 use super::{is_help_flag, parse_u64_radix};
+
+/// Structured lifecycle CLI error pairing human-readable text with stable machine-readable
+/// [`LifecycleErrorMeta`] (`err_code=<snake_case> [tainted=true] [pids=...] [win32=N]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleCommandError {
+    pub message: String,
+    pub meta: LifecycleErrorMeta,
+}
+
+impl LifecycleCommandError {
+    /// Creates a structured lifecycle command error with explicit metadata.
+    pub fn new(message: impl Into<String>, meta: LifecycleErrorMeta) -> Self {
+        Self {
+            message: message.into(),
+            meta,
+        }
+    }
+
+    /// Creates a structured error from plain text (used by mock backends or fallback paths).
+    pub fn from_message(message: impl Into<String>, tainted: bool) -> Self {
+        let message = message.into();
+        let meta = classify_lifecycle_error_text(&message, tainted);
+        Self { message, meta }
+    }
+
+    /// Standard error when a console Ctrl+C / close handler has begun emergency teardown.
+    pub fn terminating() -> Self {
+        Self::new(
+            "console termination in progress",
+            LifecycleErrorMeta::new("terminating"),
+        )
+    }
+
+    /// Standard error when `lccancel` is invoked without an active lifecycle cancel event.
+    pub fn no_active_lifecycle() -> Self {
+        Self::new(
+            "no active lifecycle to cancel",
+            LifecycleErrorMeta::new("no_active_lifecycle"),
+        )
+    }
+
+    /// Formats the machine-readable `err_code=...` line, merging controller taint state.
+    pub fn format_err_code_line(&self, controller_tainted: bool) -> String {
+        let mut meta = self.meta.clone();
+        if controller_tainted {
+            meta.tainted = true;
+        }
+        meta.format_line()
+    }
+}
+
+impl fmt::Display for LifecycleCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LifecycleCommandError {}
+
+impl From<LifecycleError> for LifecycleCommandError {
+    fn from(err: LifecycleError) -> Self {
+        let meta = err.error_meta();
+        Self {
+            message: err.to_string(),
+            meta,
+        }
+    }
+}
+
+impl From<ProcessError> for LifecycleCommandError {
+    fn from(err: ProcessError) -> Self {
+        let meta = process_error_meta(&err);
+        Self {
+            message: err.to_string(),
+            meta,
+        }
+    }
+}
+
+impl From<SyncError> for LifecycleCommandError {
+    fn from(err: SyncError) -> Self {
+        let meta = sync_error_meta(&err);
+        Self {
+            message: err.to_string(),
+            meta,
+        }
+    }
+}
+
+/// Extracts `win32_error=<N>` or `os error <N>` from an error message when present.
+pub fn extract_win32_error(text: &str) -> Option<u32> {
+    for needle in ["win32_error=", "os error "] {
+        if let Some(idx) = text.find(needle) {
+            let rest = &text[idx + needle.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && let Ok(code) = digits.parse::<u32>()
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_matched_pids(text: &str) -> Vec<u32> {
+    let rest = if let Some(idx) = text.find("matched pids:") {
+        &text[idx + "matched pids:".len()..]
+    } else if let Some(idx) = text.find("matched pids ") {
+        &text[idx + "matched pids ".len()..]
+    } else {
+        return Vec::new();
+    };
+    let rest = rest.trim_start_matches([' ', '[']);
+    let mut pids = Vec::new();
+    let mut cur = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if ch == ',' || ch == ' ' {
+            if !cur.is_empty() {
+                if let Ok(pid) = cur.parse::<u32>() {
+                    pids.push(pid);
+                }
+                cur.clear();
+            }
+        } else {
+            break;
+        }
+    }
+    if !cur.is_empty()
+        && let Ok(pid) = cur.parse::<u32>()
+    {
+        pids.push(pid);
+    }
+    pids
+}
+
+/// Classifies a plain lifecycle error message into stable [`LifecycleErrorMeta`].
+pub fn classify_lifecycle_error_text(msg: &str, tainted: bool) -> LifecycleErrorMeta {
+    let lower = msg.to_ascii_lowercase();
+    let win32_error = extract_win32_error(msg);
+    let pids = extract_matched_pids(msg);
+    let is_tainted = tainted || lower.contains("tainted");
+
+    let code = if lower.contains("console termination in progress") {
+        "terminating"
+    } else if lower.contains("no active lifecycle to cancel") {
+        "no_active_lifecycle"
+    } else if lower.contains("invalid lifecycle phase") {
+        "invalid_phase"
+    } else if lower.contains("ambiguous process name")
+        || (lower.contains("process name") && lower.contains("ambiguous"))
+    {
+        "ambiguous_process_name"
+    } else if lower.contains("no running process found") {
+        "process_not_found"
+    } else if lower.contains("sha-256 mismatch") {
+        "sha256_mismatch"
+    } else if lower.contains("not a native 64-bit")
+        || lower.contains("wow64")
+        || lower.contains("not x64")
+    {
+        "unsupported_architecture"
+    } else if lower.contains("pe32+ x64 validation") || lower.contains("invalid pe") {
+        "invalid_pe_image"
+    } else if lower.contains("canceled") {
+        "canceled"
+    } else if lower.contains("did not signal ready") || lower.contains("ready event timed out") {
+        "ready_timeout"
+    } else if lower.contains("module load") && lower.contains("timed out") {
+        "module_load_timeout"
+    } else if lower.contains("timed out") {
+        "attach_timeout"
+    } else if lower.contains("exited while waiting") {
+        "target_exited_during_wait"
+    } else if lower.contains("exited early") {
+        "target_exited_early"
+    } else if lower.contains("has exited") || lower.contains("is not alive") {
+        "target_exited"
+    } else if lower.contains("createprocessw") {
+        match win32_error {
+            Some(2 | 3) => "target_not_found",
+            Some(5) => "access_denied",
+            Some(740) => "elevation_required",
+            _ => "create_process_failed",
+        }
+    } else if lower.contains("openprocess") {
+        match win32_error {
+            Some(5) => "access_denied",
+            Some(87) => "process_not_found",
+            _ => "open_process_failed",
+        }
+    } else if lower.contains("failed to read target executable") {
+        match win32_error {
+            Some(2 | 3) => "target_not_found",
+            Some(5) => "access_denied",
+            _ => "target_read_failed",
+        }
+    } else if lower.contains("failed to read local module") {
+        "module_read_failed"
+    } else if lower.contains("invalid unbounded timeout") {
+        "invalid_timeout"
+    } else if lower.contains("invalid target process id") {
+        "invalid_pid"
+    } else if lower.contains("no active target session") {
+        "no_active_session"
+    } else if win32_error == Some(5) || lower.contains("access denied") {
+        "access_denied"
+    } else {
+        "lifecycle_error"
+    };
+
+    LifecycleErrorMeta {
+        code,
+        tainted: is_tainted,
+        pids,
+        win32_error,
+    }
+}
 
 /// Parsed arguments for `lclaunch` / `lifecycle launch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +241,7 @@ pub struct ParsedLcLaunch {
     pub spec: LaunchSpec,
     pub policy: LifecyclePolicy,
     pub attach_timeout_ms: u32,
+    pub dry_run: bool,
 }
 
 /// Parsed arguments for `lcattach` / `lifecycle attach`.
@@ -23,12 +249,21 @@ pub struct ParsedLcLaunch {
 pub struct ParsedLcAttach {
     pub target: AttachTarget,
     pub attach_timeout_ms: u32,
+    pub dry_run: bool,
 }
 
 /// Parsed arguments for `lcload` / `lifecycle load`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedLcLoad {
     pub spec: ModuleLoadSpec,
+    pub dry_run: bool,
+}
+
+/// Parsed arguments for `lcprocs` / `lifecycle procs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLcProcs {
+    pub filter: Option<String>,
+    pub include_all: bool,
 }
 
 fn take_opt_value<'a>(
@@ -83,6 +318,7 @@ pub(super) fn parse_lclaunch(args: &[String]) -> Result<Option<ParsedLcLaunch>, 
     let mut opt_terminate: Option<bool> = None;
     let mut no_job = false;
     let mut new_console = false;
+    let mut dry_run = false;
     let mut after_double_dash = false;
     let mut i = 0usize;
 
@@ -194,6 +430,14 @@ pub(super) fn parse_lclaunch(args: &[String]) -> Result<Option<ParsedLcLaunch>, 
                     i += 1;
                     continue;
                 }
+                if opt.eq_ignore_ascii_case("dry-run") {
+                    if inline.is_some() {
+                        return Err("lclaunch: --dry-run does not accept a value".to_string());
+                    }
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
                 return Err(format!("lclaunch: unknown option: '{tok}'"));
             }
             if tok.eq_ignore_ascii_case("-t") || tok.starts_with("-t=") || tok.starts_with("-T=") {
@@ -252,11 +496,13 @@ pub(super) fn parse_lclaunch(args: &[String]) -> Result<Option<ParsedLcLaunch>, 
         spec,
         policy,
         attach_timeout_ms: attach_timeout_ms.unwrap_or(DEFAULT_ATTACH_TIMEOUT_MS),
+        dry_run,
     }))
 }
 
-/// Parses `lcattach <pid|process_name> [--timeout <ms>]`, `lcattach --name <process_name> [--timeout <ms>]`,
-/// or `lcattach --pid <pid> [--timeout <ms>]`.
+/// Parses `lcattach <pid|process_name> [--timeout <ms>] [--dry-run]`,
+/// `lcattach --name <process_name> [--timeout <ms>] [--dry-run]`,
+/// or `lcattach --pid <pid> [--timeout <ms>] [--dry-run]`.
 ///
 /// Returns `Ok(None)` when `-h`/`--help` is encountered before `--`.
 pub(super) fn parse_lcattach(args: &[String]) -> Result<Option<ParsedLcAttach>, String> {
@@ -264,6 +510,7 @@ pub(super) fn parse_lcattach(args: &[String]) -> Result<Option<ParsedLcAttach>, 
     let mut explicit_name: Option<String> = None;
     let mut explicit_pid: Option<u32> = None;
     let mut attach_timeout_ms: Option<u32> = None;
+    let mut dry_run = false;
     let mut after_double_dash = false;
     let mut i = 0usize;
 
@@ -323,6 +570,14 @@ pub(super) fn parse_lcattach(args: &[String]) -> Result<Option<ParsedLcAttach>, 
                         Some(parse_bounded_timeout("lcattach", "--timeout", val)?);
                     continue;
                 }
+                if opt.eq_ignore_ascii_case("dry-run") {
+                    if inline.is_some() {
+                        return Err("lcattach: --dry-run does not accept a value".to_string());
+                    }
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
                 return Err(format!("lcattach: unknown option: '{tok}'"));
             }
             if tok.eq_ignore_ascii_case("-t") || tok.starts_with("-t=") || tok.starts_with("-T=") {
@@ -351,6 +606,7 @@ pub(super) fn parse_lcattach(args: &[String]) -> Result<Option<ParsedLcAttach>, 
         return Ok(Some(ParsedLcAttach {
             target: AttachTarget::Name(name),
             attach_timeout_ms: timeout,
+            dry_run,
         }));
     }
 
@@ -361,6 +617,7 @@ pub(super) fn parse_lcattach(args: &[String]) -> Result<Option<ParsedLcAttach>, 
         return Ok(Some(ParsedLcAttach {
             target: AttachTarget::Pid(pid),
             attach_timeout_ms: timeout,
+            dry_run,
         }));
     }
 
@@ -395,11 +652,13 @@ pub(super) fn parse_lcattach(args: &[String]) -> Result<Option<ParsedLcAttach>, 
     Ok(Some(ParsedLcAttach {
         target,
         attach_timeout_ms: timeout,
+        dry_run,
     }))
 }
 
 /// Parses `lcload <dll_path> [--sha256 <hex64>] [--ready-timeout <ms> | --timeout <ms>]
-/// [--load-timeout <ms>] [--ready-event <name>] [--stop-event <name>] [--hijack <tid>]`.
+/// [--load-timeout <ms>] [--ready-event <name>] [--stop-event <name>] [--hijack <tid>]
+/// [--no-ready-wait] [--dry-run]`.
 ///
 /// Returns `Ok(None)` when `-h`/`--help` is encountered before `--`.
 pub(super) fn parse_lcload(args: &[String]) -> Result<Option<ParsedLcLoad>, String> {
@@ -410,6 +669,8 @@ pub(super) fn parse_lcload(args: &[String]) -> Result<Option<ParsedLcLoad>, Stri
     let mut ready_event_name: Option<String> = None;
     let mut stop_event_name: Option<String> = None;
     let mut hijack_tid: Option<u32> = None;
+    let mut no_ready_wait = false;
+    let mut dry_run = false;
     let mut after_double_dash = false;
     let mut i = 0usize;
 
@@ -494,6 +755,22 @@ pub(super) fn parse_lcload(args: &[String]) -> Result<Option<ParsedLcLoad>, Stri
                     hijack_tid = Some(tid);
                     continue;
                 }
+                if opt.eq_ignore_ascii_case("no-ready-wait") {
+                    if inline.is_some() {
+                        return Err("lcload: --no-ready-wait does not accept a value".to_string());
+                    }
+                    no_ready_wait = true;
+                    i += 1;
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("dry-run") {
+                    if inline.is_some() {
+                        return Err("lcload: --dry-run does not accept a value".to_string());
+                    }
+                    dry_run = true;
+                    i += 1;
+                    continue;
+                }
                 return Err(format!("lcload: unknown option: '{tok}'"));
             }
             if tok.eq_ignore_ascii_case("-t") || tok.starts_with("-t=") || tok.starts_with("-T=") {
@@ -526,6 +803,10 @@ pub(super) fn parse_lcload(args: &[String]) -> Result<Option<ParsedLcLoad>, Stri
         return Err("lcload: dll_path cannot be empty".to_string());
     }
 
+    if no_ready_wait && ready_event_name.is_some() {
+        return Err("lcload: cannot combine --no-ready-wait and --ready-event".to_string());
+    }
+
     let invoke_mode = match hijack_tid {
         Some(tid) => InvokeMode::ThreadHijack { tid },
         None => InvokeMode::RemoteThread,
@@ -534,7 +815,8 @@ pub(super) fn parse_lcload(args: &[String]) -> Result<Option<ParsedLcLoad>, Stri
     let mut spec = ModuleLoadSpec::new(positionals[0])
         .with_invoke_mode(invoke_mode)
         .with_load_timeout_ms(load_timeout_ms.unwrap_or(DEFAULT_INVOKE_TIMEOUT_MS))
-        .with_ready_timeout_ms(ready_timeout_ms.unwrap_or(DEFAULT_READY_TIMEOUT_MS));
+        .with_ready_timeout_ms(ready_timeout_ms.unwrap_or(DEFAULT_READY_TIMEOUT_MS))
+        .with_wait_for_ready(!no_ready_wait);
     if let Some(digest) = expected_sha256 {
         spec = spec.with_expected_sha256(digest);
     }
@@ -545,7 +827,165 @@ pub(super) fn parse_lcload(args: &[String]) -> Result<Option<ParsedLcLoad>, Stri
         spec = spec.with_stop_event_name(name);
     }
 
-    Ok(Some(ParsedLcLoad { spec }))
+    Ok(Some(ParsedLcLoad { spec, dry_run }))
+}
+
+/// Parses `lcprocs [filter] [--filter <pattern>] [--all]`.
+///
+/// Returns `Ok(None)` when `-h`/`--help` is encountered before `--`.
+pub(super) fn parse_lcprocs(args: &[String]) -> Result<Option<ParsedLcProcs>, String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut explicit_filter: Option<String> = None;
+    let mut include_all = false;
+    let mut after_double_dash = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if is_help_flag(tok) {
+                return Ok(None);
+            }
+            if let Some(rest) = tok.strip_prefix("--") {
+                let (opt, inline) = match rest.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (rest, None),
+                };
+                if opt.eq_ignore_ascii_case("all") {
+                    if inline.is_some() {
+                        return Err("lcprocs: --all does not accept a value".to_string());
+                    }
+                    include_all = true;
+                    i += 1;
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("filter") {
+                    if explicit_filter.is_some() {
+                        return Err("lcprocs: duplicate --filter option".to_string());
+                    }
+                    let val = take_opt_value("lcprocs", "--filter", inline, args, &mut i)?;
+                    if val.is_empty() {
+                        return Err("lcprocs: --filter value cannot be empty".to_string());
+                    }
+                    explicit_filter = Some(val.to_string());
+                    continue;
+                }
+                return Err(format!("lcprocs: unknown option: '{tok}'"));
+            }
+            if is_option_like(tok) {
+                return Err(format!("lcprocs: unknown option: '{tok}'"));
+            }
+        }
+        positionals.push(tok);
+        i += 1;
+    }
+
+    if let Some(pat) = explicit_filter {
+        if let Some(extra) = positionals.first() {
+            return Err(format!("lcprocs: unexpected extra argument: '{extra}'"));
+        }
+        return Ok(Some(ParsedLcProcs {
+            filter: Some(pat),
+            include_all,
+        }));
+    }
+
+    if positionals.len() > 1 {
+        return Err(format!(
+            "lcprocs: unexpected extra argument: '{}'",
+            positionals[1]
+        ));
+    }
+
+    let filter = match positionals.first().copied() {
+        Some("") => return Err("lcprocs: filter cannot be empty".to_string()),
+        Some(f) => Some(f.to_string()),
+        None => None,
+    };
+
+    Ok(Some(ParsedLcProcs {
+        filter,
+        include_all,
+    }))
+}
+
+/// Formats a single [`InspectedProcess`] row for `lcprocs`.
+pub fn format_inspected_process(proc: &InspectedProcess) -> String {
+    match proc.access.win32_error() {
+        Some(code) => format!(
+            "  pid={} ppid={} arch={} access={} win32={} name='{}'",
+            proc.pid,
+            proc.parent_pid,
+            proc.arch.as_str(),
+            proc.access.as_str(),
+            code,
+            proc.name
+        ),
+        None => format!(
+            "  pid={} ppid={} arch={} access={} name='{}'",
+            proc.pid,
+            proc.parent_pid,
+            proc.arch.as_str(),
+            proc.access.as_str(),
+            proc.name
+        ),
+    }
+}
+
+/// Formats a compact single-line dry-run plan for `lclaunch --dry-run`.
+pub fn format_launch_dry_run_plan(plan: &LaunchDryRunPlan) -> String {
+    format!(
+        "dry-run lclaunch: ok exe='{}' arch={} size={} terminate_on_close={} job={} timeout_ms={} phase={}",
+        plan.executable,
+        plan.arch.as_str(),
+        plan.file_size,
+        plan.policy.terminate_on_close,
+        plan.kill_on_close_job,
+        plan.attach_timeout_ms,
+        format_lifecycle_phase(plan.current_phase)
+    )
+}
+
+/// Formats a compact single-line dry-run plan for `lcattach --dry-run`.
+pub fn format_attach_dry_run_plan(plan: &AttachDryRunPlan) -> String {
+    let name = plan.name.as_deref().unwrap_or("<unknown>");
+    format!(
+        "dry-run lcattach: ok pid={} name='{}' arch={} access={} timeout_ms={} phase={}",
+        plan.pid,
+        name,
+        plan.arch.as_str(),
+        plan.access.as_str(),
+        plan.attach_timeout_ms,
+        format_lifecycle_phase(plan.current_phase)
+    )
+}
+
+/// Formats a compact single-line dry-run plan for `lcload --dry-run`.
+pub fn format_load_dry_run_plan(plan: &LoadDryRunPlan) -> String {
+    let sha = format_sha256_hex(&plan.sha256);
+    let invoke = match plan.invoke_mode {
+        InvokeMode::RemoteThread => "remote_thread".to_string(),
+        InvokeMode::ThreadHijack { tid } => format!("hijack:{tid}"),
+    };
+    let pid_desc = plan
+        .pid
+        .map_or_else(|| "none".to_string(), |p| p.to_string());
+    format!(
+        "dry-run lcload: ok module='{}' arch={} size={} sha256={sha} sha256_verified={} ready_wait={} invoke={invoke} load_timeout_ms={} ready_timeout_ms={} phase={} pid={pid_desc}",
+        plan.name,
+        plan.arch.as_str(),
+        plan.file_size,
+        plan.sha256_verified,
+        plan.wait_for_ready,
+        plan.load_timeout_ms,
+        plan.ready_timeout_ms,
+        format_lifecycle_phase(plan.current_phase)
+    )
 }
 
 /// Formats a [`LifecyclePhase`] as a stable PascalCase label.

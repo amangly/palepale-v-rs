@@ -10,6 +10,8 @@ use core::cell::Cell;
 use core::mem::{align_of, size_of};
 use std::io::{self, Write};
 
+use shared::hypercall::normalize_cr3;
+
 use crate::nt::kernel_module::KernelModules;
 
 use super::diagnose_output;
@@ -46,35 +48,57 @@ impl Write for StdoutWriter {
     }
 }
 
-/// Runs the read-only attachment diagnostic sequence against injected callbacks and
-/// writes exact diagnostic lines to `out`.
+/// Runs the read-only attachment diagnostic sequence against split-CR3-aware injected callbacks
+/// and writes formatted diagnostic lines to `out`.
+///
+/// - Reports `user CR3` (CPL-3 `curr_cr3`), `KvaShadowEnabled` (`NtQuerySystemInformation(196)`),
+///   and `kernel CR3` (`HcType::KernelCr3`).
+/// - Keeps self-translation and self virtual-copy strictly on `user_cr3`.
+/// - Routes kernel-module translation and header reads strictly to `kernel_cr3`.
 ///
 /// Exit codes match `reference-hyper-reV/usermode/src/sys/diagnose.hpp:12-63`:
 /// - `2`: presence probe != `0x1337`
-/// - `3`: `curr_cr3 == 0`
-/// - `4`: self virtual-copy mismatch, missing valid `ntoskrnl.exe` `MZ` header within
-///   the first 3 queried modules, `kernel.init_with(...)` failure, or empty
-///   `ntoskrnl.exe` export table
+/// - `3`: `user_cr3` normalizes to `0`
+/// - `4`: self virtual-copy mismatch, unavailable `kernel_cr3`, missing valid `ntoskrnl.exe`
+///   `MZ` header within the first 3 queried modules, `kernel.init_with_split(...)` failure, or
+///   empty `ntoskrnl.exe` export table
 /// - `0`: all diagnostic checks succeeded
 #[allow(clippy::too_many_arguments)]
-pub fn run_with<W, FTest, FCr3, FTranslate, FCopy, FSnap, FRead>(
+pub fn run_with_split<
+    W,
+    FTest,
+    FKva,
+    FUserCr3,
+    FKernelCr3,
+    FTranslate,
+    FCopy,
+    FSnap,
+    FRead,
+    FResolveSelf,
+>(
     kernel: &mut KernelState,
     out: &mut W,
     probe_test: FTest,
-    mut get_cr3: FCr3,
+    query_kva_shadow: FKva,
+    mut get_user_cr3: FUserCr3,
+    mut acquire_kernel_cr3: FKernelCr3,
     mut translate_va: FTranslate,
     mut self_virt_copy: FCopy,
     mut snapshot_modules: FSnap,
     mut read_virt: FRead,
+    mut resolve_self_cr3: FResolveSelf,
 ) -> i32
 where
     W: Write + ?Sized,
     FTest: FnOnce() -> u64,
-    FCr3: FnMut() -> u64,
+    FKva: FnOnce() -> Option<bool>,
+    FUserCr3: FnMut() -> u64,
+    FKernelCr3: FnMut(u64, bool) -> Option<u64>,
     FTranslate: FnMut(u64, u64) -> u64,
     FCopy: FnMut(u64, u64, u64, u64, u64) -> bool,
     FSnap: FnMut() -> KernelModules,
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, u64, &mut [u8]) -> bool,
+    FResolveSelf: FnMut(&KernelState) -> Option<u64>,
 {
     let probe = probe_test();
     let _ = out.write_all(&diagnose_output::format_presence_probe(probe));
@@ -82,29 +106,35 @@ where
         return 2;
     }
 
-    kernel.curr_cr3 = get_cr3();
-    let _ = out.write_all(&diagnose_output::format_current_cr3(kernel.curr_cr3));
-    if kernel.curr_cr3 == 0 {
+    kernel.user_cr3 = get_user_cr3();
+    kernel.kernel_cr3 = 0;
+    let _ = out.write_all(&diagnose_output::format_user_cr3(kernel.user_cr3));
+    let norm_user = normalize_cr3(kernel.user_cr3);
+    if norm_user == 0 {
         return 3;
     }
-    let cr3 = kernel.curr_cr3;
+    let user_cr3 = kernel.user_cr3;
 
+    let kva_enabled = query_kva_shadow();
+    let _ = out.write_all(&diagnose_output::format_kva_shadow(kva_enabled));
+
+    // Self-copy check stays strictly on `user_cr3` (usermode stack buffers).
     let source = PageBuf([SELF_COPY_FILL; 4096]);
     let mut destination = PageBuf([0u8; 4096]);
     let source_va = source.0.as_ptr().expose_provenance() as u64;
     let destination_va = destination.0.as_mut_ptr().expose_provenance() as u64;
-    let source_gpa = translate_va(cr3, source_va);
+    let source_gpa = translate_va(user_cr3, source_va);
     let _ = out.write_all(&diagnose_output::format_self_source(source_va, source_gpa));
-    let destination_gpa = translate_va(cr3, destination_va);
+    let destination_gpa = translate_va(user_cr3, destination_va);
     let _ = out.write_all(&diagnose_output::format_self_destination(
         destination_va,
         destination_gpa,
     ));
 
     let copied = self_virt_copy(
-        cr3,
+        user_cr3,
         source_va,
-        cr3,
+        user_cr3,
         destination_va,
         size_of::<PageBuf>() as u64,
     );
@@ -119,12 +149,34 @@ where
         modules.count(),
     ));
 
+    let nt_base = modules
+        .iter()
+        .find(|m| m.is_valid() && m.name_bytes == NTOSKRNL_NAME)
+        .map(|m| m.base as u64);
+    let kernel_cr3 = nt_base
+        .and_then(|base| acquire_kernel_cr3(base, false))
+        .map(normalize_cr3)
+        .filter(|&c| c != 0)
+        .map(|c| if c == norm_user { user_cr3 } else { c })
+        .unwrap_or(0);
+    kernel.kernel_cr3 = kernel_cr3;
+    let _ = out.write_all(&diagnose_output::format_kernel_cr3(kernel_cr3));
+
+    // Kernel-module checks stay strictly on `kernel_cr3`.
     let mut kernel_header_ok = false;
     for module in modules.iter().take(MAX_DIAGNOSE_MODULES) {
         destination.0.fill(0);
         let base = module.base as u64;
-        let gpa = translate_va(cr3, base);
-        let read = read_virt(base, &mut destination.0);
+        let gpa = if kernel_cr3 != 0 {
+            translate_va(kernel_cr3, base)
+        } else {
+            0
+        };
+        let read = if kernel_cr3 != 0 {
+            read_virt(kernel_cr3, base, &mut destination.0)
+        } else {
+            false
+        };
         let header = [destination.0[0], destination.0[1]];
         let mz = header[0] == b'M' && header[1] == b'Z';
         let _ = out.write_all(&diagnose_output::format_module(
@@ -144,7 +196,13 @@ where
         return 4;
     }
 
-    if !kernel.init_with(&mut get_cr3, &mut snapshot_modules, &mut read_virt) {
+    if !kernel.init_with_split(
+        &mut get_user_cr3,
+        &mut acquire_kernel_cr3,
+        &mut snapshot_modules,
+        &mut read_virt,
+        &mut resolve_self_cr3,
+    ) {
         return 4;
     }
 
@@ -158,6 +216,48 @@ where
     if nt.exports.is_empty() { 4 } else { 0 }
 }
 
+/// Runs the read-only attachment diagnostic sequence against unified-CR3 (non-KVA) injected
+/// callbacks and writes formatted diagnostic lines to `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with<W, FTest, FCr3, FTranslate, FCopy, FSnap, FRead>(
+    kernel: &mut KernelState,
+    out: &mut W,
+    probe_test: FTest,
+    mut get_cr3: FCr3,
+    translate_va: FTranslate,
+    self_virt_copy: FCopy,
+    snapshot_modules: FSnap,
+    mut read_virt: FRead,
+) -> i32
+where
+    W: Write + ?Sized,
+    FTest: FnOnce() -> u64,
+    FCr3: FnMut() -> u64,
+    FTranslate: FnMut(u64, u64) -> u64,
+    FCopy: FnMut(u64, u64, u64, u64, u64) -> bool,
+    FSnap: FnMut() -> KernelModules,
+    FRead: FnMut(u64, &mut [u8]) -> bool,
+{
+    let last_cr3 = Cell::new(0u64);
+    run_with_split(
+        kernel,
+        out,
+        probe_test,
+        || Some(false),
+        || {
+            let c = get_cr3();
+            last_cr3.set(c);
+            c
+        },
+        |_nt_base, refresh| (!refresh).then(|| last_cr3.get()),
+        translate_va,
+        self_virt_copy,
+        snapshot_modules,
+        |_cr3, va, buf| read_virt(va, buf),
+        |_| None,
+    )
+}
+
 /// Runs read-only attachment diagnostics, writing formatted lines to `stdout` and
 /// returning the process exit code (`0`, `2`, `3`, or `4`).
 ///
@@ -165,24 +265,34 @@ where
 ///
 /// # Safety
 /// Caller must uphold all preconditions of `hypercall::test`, `hypercall::curr_cr3`,
-/// `hypercall::translate_va`, `hypercall::virt_copy`, and [`KernelState::init`], and
-/// ensure that either the compatible `hyperv-attachment` handler is active in Ring -1
-/// or no attachment is loaded for the initial `hypercall::test` probe.
+/// `hypercall::acquire_kernel_cr3`, `hypercall::translate_va`, `hypercall::mem_read`,
+/// `hypercall::mem_copy_virt`, and [`KernelState::init`], and ensure that either the
+/// compatible `hyperv-attachment` handler is active in Ring -1 or no attachment is loaded
+/// for the initial `hypercall::test` probe.
 pub unsafe fn run(kernel: &mut KernelState) -> i32 {
-    let active_cr3 = Cell::new(kernel.curr_cr3);
+    let active_user_cr3 = Cell::new(kernel.user_cr3);
     let mut stdout = StdoutWriter;
-    run_with(
+    run_with_split(
         kernel,
         &mut stdout,
         || {
             // SAFETY: Forwarded to caller's `diagnose::run` contract.
             unsafe { crate::hypercall::test() }
         },
+        crate::nt::query::query_kva_shadow_enabled,
         || {
             // SAFETY: Forwarded to caller's `diagnose::run` contract.
             let cr3 = unsafe { crate::hypercall::curr_cr3() };
-            active_cr3.set(cr3);
+            active_user_cr3.set(cr3);
             cr3
+        },
+        |probe_va, refresh| {
+            // SAFETY: Forwarded to caller's `diagnose::run` contract.
+            if refresh {
+                unsafe { crate::hypercall::acquire_kernel_cr3_refresh(probe_va) }
+            } else {
+                unsafe { crate::hypercall::acquire_kernel_cr3(probe_va) }
+            }
         },
         |cr3, va| {
             // SAFETY: Forwarded to caller's `diagnose::run` contract.
@@ -190,20 +300,22 @@ pub unsafe fn run(kernel: &mut KernelState) -> i32 {
         },
         |src_cr3, src_va, dst_cr3, dst_va, size| {
             // SAFETY: Forwarded to caller's `diagnose::run` contract; both local
-            // buffers are 4096-byte aligned, initialized, and have exposed provenance.
-            unsafe { crate::hypercall::virt_copy(src_cr3, src_va, dst_cr3, dst_va, size) }
+            // buffers are 4096-byte aligned, initialized, and copied via guarded
+            // `HcType::MemRead` + `HcType::MemWrite`.
+            unsafe { crate::hypercall::mem_copy_virt(src_cr3, src_va, dst_cr3, dst_va, size) }
         },
         KernelModules::snapshot,
-        |va, buf| {
-            let cr3 = active_cr3.get();
-            if buf.is_empty() {
-                return true;
-            }
-            let size = buf.len() as u64;
-            let dst_va = buf.as_mut_ptr().expose_provenance() as u64;
-            // SAFETY: Forwarded to caller's `diagnose::run` contract; `cr3` is the
-            // active guest CR3 and `buf` is initialized with exposed writable provenance.
-            unsafe { crate::hypercall::virt_copy(cr3, va, cr3, dst_va, size) }
+        |target_cr3, va, buf| {
+            let user_cr3 = active_user_cr3.get();
+            // SAFETY: Forwarded to caller's `diagnose::run` contract; `user_cr3` is the
+            // controller's CPL-3 CR3 and `target_cr3` is the validated kernel CR3.
+            unsafe { crate::hypercall::mem_read(user_cr3, target_cr3, va, buf).is_ok() }
+        },
+        |k| {
+            // SAFETY: `k` has valid `user_cr3`, bootstrap `kernel_cr3`, and cached `nt()`.
+            unsafe { crate::sys::process::derive_offsets_and_self(k) }
+                .ok()
+                .map(|(_, self_proc)| self_proc.cr3)
         },
     )
 }
@@ -217,7 +329,7 @@ mod tests {
     use crate::nt::kernel_module::{KernelModules, RawKernelModule};
     use crate::sys::kernel::KernelState;
 
-    use super::{EXPECTED_PROBE, SELF_COPY_FILL, run_with};
+    use super::{EXPECTED_PROBE, SELF_COPY_FILL, run_with, run_with_split};
 
     const DOS_MAGIC: u16 = 0x5A4D;
     const NT_SIGNATURE: u32 = 0x0000_4550;
@@ -402,7 +514,8 @@ mod tests {
     #[test]
     fn exit_code_2_when_presence_probe_mismatch() {
         let mut kernel = KernelState::new();
-        kernel.curr_cr3 = 0x0000_0000_0077_0000;
+        kernel.user_cr3 = 0x0000_0000_0077_0000;
+        kernel.kernel_cr3 = 0x0000_0000_0077_0000;
         let mut out = Vec::new();
 
         let code = run_with(
@@ -417,7 +530,8 @@ mod tests {
         );
 
         assert_eq!(code, 2);
-        assert_eq!(kernel.curr_cr3, 0x0000_0000_0077_0000);
+        assert_eq!(kernel.user_cr3, 0x0000_0000_0077_0000);
+        assert_eq!(kernel.kernel_cr3, 0x0000_0000_0077_0000);
         assert_eq!(out, b"presence probe: 0xdead (expected 0x1337)\n");
 
         out.clear();
@@ -438,7 +552,8 @@ mod tests {
     #[test]
     fn exit_code_3_when_curr_cr3_is_zero() {
         let mut kernel = KernelState::new();
-        kernel.curr_cr3 = 0x0000_0000_0099_0000;
+        kernel.user_cr3 = 0x0000_0000_0099_0000;
+        kernel.kernel_cr3 = 0x0000_0000_0099_0000;
         let mut out = Vec::new();
 
         let code = run_with(
@@ -446,17 +561,18 @@ mod tests {
             &mut out,
             || EXPECTED_PROBE,
             || 0,
-            |_, _| panic!("translate_va must not run when curr_cr3 == 0"),
-            |_, _, _, _, _| panic!("self_virt_copy must not run when curr_cr3 == 0"),
-            || panic!("snapshot_modules must not run when curr_cr3 == 0"),
-            |_, _| panic!("read_virt must not run when curr_cr3 == 0"),
+            |_, _| panic!("translate_va must not run when user_cr3 == 0"),
+            |_, _, _, _, _| panic!("self_virt_copy must not run when user_cr3 == 0"),
+            || panic!("snapshot_modules must not run when user_cr3 == 0"),
+            |_, _| panic!("read_virt must not run when user_cr3 == 0"),
         );
 
         assert_eq!(code, 3);
-        assert_eq!(kernel.curr_cr3, 0);
+        assert_eq!(kernel.user_cr3, 0);
+        assert_eq!(kernel.kernel_cr3, 0);
         assert_eq!(
             out,
-            b"presence probe: 0x1337 (expected 0x1337)\ncurrent CR3: 0x0\n"
+            b"presence probe: 0x1337 (expected 0x1337)\nuser CR3: 0x0\n"
         );
     }
 
@@ -508,11 +624,13 @@ mod tests {
         assert!(kernel_a.modules_list.is_empty());
         let expected_a = format!(
             "presence probe: 0x1337 (expected 0x1337)\n\
-             current CR3: 0x{cr3:x}\n\
+             user CR3: 0x{cr3:x}\n\
+             KvaShadowEnabled: false\n\
              self source: VA=0x{:x} GPA=0x11110000\n\
              self destination: VA=0x{:x} GPA=0x22220000\n\
              self virtual-copy: returned=false bytes_match=false\n\
              native kernel-module query: usable=true count=1\n\
+             kernel CR3: 0x{cr3:x}\n\
              module 'ntoskrnl.exe': VA=0x{nt_base:x} size=0x2000 GPA=0x100200000 header_read=true bytes=4d 5a MZ=true\n",
             src_va_a.get(),
             dst_va_a.get()
@@ -563,11 +681,13 @@ mod tests {
         assert_eq!(snap_calls_b.get(), 1);
         let expected_b = format!(
             "presence probe: 0x1337 (expected 0x1337)\n\
-             current CR3: 0x{cr3:x}\n\
+             user CR3: 0x{cr3:x}\n\
+             KvaShadowEnabled: false\n\
              self source: VA=0x{:x} GPA=0x33330000\n\
              self destination: VA=0x{:x} GPA=0x44440000\n\
              self virtual-copy: returned=true bytes_match=false\n\
              native kernel-module query: usable=true count=1\n\
+             kernel CR3: 0x{cr3:x}\n\
              module 'ntoskrnl.exe': VA=0x{nt_base:x} size=0x2000 GPA=0x100200000 header_read=true bytes=4d 5a MZ=true\n",
             src_va_b.get(),
             dst_va_b.get()
@@ -887,17 +1007,20 @@ mod tests {
 
         assert_eq!(code, 0);
         assert_eq!(snap_calls.get(), 2);
-        assert_eq!(kernel.curr_cr3, cr3);
+        assert_eq!(kernel.user_cr3, cr3);
+        assert_eq!(kernel.kernel_cr3, cr3);
         assert_eq!(kernel.modules_list.len(), 4);
         assert_eq!(kernel.nt().expect("ntoskrnl.exe cached").exports.len(), 2);
 
         let expected = format!(
             "presence probe: 0x1337 (expected 0x1337)\n\
-             current CR3: 0x{cr3:x}\n\
+             user CR3: 0x{cr3:x}\n\
+             KvaShadowEnabled: false\n\
              self source: VA=0x{:x} GPA=0xaaaa0000\n\
              self destination: VA=0x{:x} GPA=0xbbbb0000\n\
              self virtual-copy: returned=true bytes_match=true\n\
              native kernel-module query: usable=true count=4\n\
+             kernel CR3: 0x{cr3:x}\n\
              module 'hal.dll': VA=0x{hal_base:x} size=0x2000 GPA=0x100100000 header_read=true bytes=4d 5a MZ=true\n\
              module 'ntoskrnl.exe': VA=0x{nt_base:x} size=0x2000 GPA=0x100200000 header_read=true bytes=4d 5a MZ=true\n\
              module 'acpi.sys': VA=0x{acpi_base:x} size=0x2000 GPA=0x100300000 header_read=true bytes=4d 5a MZ=true\n\
@@ -914,5 +1037,144 @@ mod tests {
             let p_run = f_run as *const ();
             assert!(!core::hint::black_box(p_run).is_null());
         }
+    }
+
+    #[test]
+    fn split_cr3_diagnose_routes_self_copy_to_user_cr3_and_modules_to_kernel_cr3() {
+        const USER_CR3: u64 = 0x0000_0001_1111_0001;
+        const BOOTSTRAP_KCR3: u64 = 0x0000_0000_001A_D000;
+        const PINNED_SELF_CR3: u64 = 0x0000_0001_4455_6000;
+
+        let hal_base = 0xFFFF_F800_0100_0000u64;
+        let nt_base = 0xFFFF_F800_0200_0000u64;
+        let hal_img = build_mapped_pe_image(&[(b"HalInit", MappedExport::Ordinary(0x1800))]);
+        let nt_img = build_mapped_pe_image(&[(b"NtClose", MappedExport::Ordinary(0x1810))]);
+
+        let mut kernel = KernelState::new();
+        let mut out = Vec::new();
+        let src_va = Cell::new(0u64);
+        let dst_va = Cell::new(0u64);
+        let translated = RefCell::new(Vec::<(u64, u64)>::new());
+        let read_cr3s = RefCell::new(Vec::<(u64, u64)>::new());
+
+        let code = run_with_split(
+            &mut kernel,
+            &mut out,
+            || EXPECTED_PROBE,
+            || Some(true),
+            || USER_CR3,
+            |probe_va, refresh| {
+                assert_eq!(probe_va, nt_base);
+                assert!(!refresh);
+                Some(BOOTSTRAP_KCR3)
+            },
+            |cr3, va| {
+                translated.borrow_mut().push((cr3, va));
+                if va == hal_base {
+                    assert_eq!(cr3, BOOTSTRAP_KCR3, "kernel module translate must use kernel_cr3");
+                    0x0000_0001_0010_0000
+                } else if va == nt_base {
+                    assert_eq!(cr3, BOOTSTRAP_KCR3, "ntoskrnl translate must use kernel_cr3");
+                    0x0000_0001_0020_0000
+                } else {
+                    assert_eq!(cr3, USER_CR3, "self buffer translate must use user_cr3");
+                    if src_va.get() == 0 {
+                        src_va.set(va);
+                        0x0000_0000_AAAA_0000
+                    } else {
+                        dst_va.set(va);
+                        0x0000_0000_BBBB_0000
+                    }
+                }
+            },
+            |sc, sv, dc, dv, sz| {
+                perform_verified_self_copy(USER_CR3, sc, sv, dc, dv, sz);
+                true
+            },
+            || {
+                build_kernel_modules(&[
+                    (b"hal.dll", hal_base, 0x2000),
+                    (b"ntoskrnl.exe", nt_base, 0x2000),
+                ])
+            },
+            |cr3, va, buf| {
+                read_cr3s.borrow_mut().push((cr3, va));
+                assert_ne!(cr3, USER_CR3, "kernel module read must never use user_cr3 under split");
+                read_from_images(
+                    &[
+                        (hal_base, hal_img.as_slice()),
+                        (nt_base, nt_img.as_slice()),
+                    ],
+                    va,
+                    buf,
+                )
+            },
+            |k| {
+                assert_eq!(k.user_cr3, USER_CR3);
+                assert_eq!(k.kernel_cr3, BOOTSTRAP_KCR3);
+                Some(PINNED_SELF_CR3)
+            },
+        );
+
+        assert_eq!(code, 0);
+        assert_eq!(kernel.user_cr3, USER_CR3);
+        assert_eq!(kernel.kernel_cr3, PINNED_SELF_CR3);
+        assert!(kernel.is_kva_split());
+        assert_eq!(kernel.modules_list.len(), 2);
+
+        // Verify diagnose module header checks ran under BOOTSTRAP_KCR3 and post-pin init read
+        // hal.dll under PINNED_SELF_CR3.
+        let reads = read_cr3s.borrow();
+        assert!(reads.iter().any(|&(c, va)| c == BOOTSTRAP_KCR3 && va == hal_base));
+        assert!(reads.iter().any(|&(c, va)| c == BOOTSTRAP_KCR3 && va == nt_base));
+        assert!(reads.iter().any(|&(c, va)| c == PINNED_SELF_CR3 && va == hal_base));
+
+        let expected = format!(
+            "presence probe: 0x1337 (expected 0x1337)\n\
+             user CR3: 0x{USER_CR3:x}\n\
+             KvaShadowEnabled: true\n\
+             self source: VA=0x{:x} GPA=0xaaaa0000\n\
+             self destination: VA=0x{:x} GPA=0xbbbb0000\n\
+             self virtual-copy: returned=true bytes_match=true\n\
+             native kernel-module query: usable=true count=2\n\
+             kernel CR3: 0x{BOOTSTRAP_KCR3:x}\n\
+             module 'hal.dll': VA=0x{hal_base:x} size=0x2000 GPA=0x100100000 header_read=true bytes=4d 5a MZ=true\n\
+             module 'ntoskrnl.exe': VA=0x{nt_base:x} size=0x2000 GPA=0x100200000 header_read=true bytes=4d 5a MZ=true\n\
+             debugger module cache: 2 modules; ntoskrnl.exe exports=1\n",
+            src_va.get(),
+            dst_va.get()
+        );
+        assert_eq!(out, expected.as_bytes());
+
+        // When acquire_kernel_cr3 returns None under KVA Shadow (and KvaShadowEnabled is unknown),
+        // diagnose prints `kernel CR3: 0x0`, skips kernel reads, and exits 4.
+        let mut fail_kernel = KernelState::new();
+        let mut fail_out = Vec::new();
+        let fail_code = run_with_split(
+            &mut fail_kernel,
+            &mut fail_out,
+            || EXPECTED_PROBE,
+            || None,
+            || USER_CR3,
+            |_, _| None,
+            |cr3, _va| {
+                assert_eq!(cr3, USER_CR3);
+                0x0000_0000_CCCC_0000
+            },
+            |sc, sv, dc, dv, sz| {
+                perform_verified_self_copy(USER_CR3, sc, sv, dc, dv, sz);
+                true
+            },
+            || build_kernel_modules(&[(b"ntoskrnl.exe", nt_base, 0x2000)]),
+            |_, _, _| panic!("read_virt must not run when kernel_cr3 == 0"),
+            |_| panic!("resolve_self_cr3 must not run when diagnose fails before init"),
+        );
+        assert_eq!(fail_code, 4);
+        assert_eq!(fail_kernel.user_cr3, USER_CR3);
+        assert_eq!(fail_kernel.kernel_cr3, 0);
+        let fail_text = String::from_utf8(fail_out).expect("ASCII");
+        assert!(fail_text.contains("KvaShadowEnabled: unknown\n"));
+        assert!(fail_text.contains("kernel CR3: 0x0\n"));
+        assert!(fail_text.contains("header_read=false bytes=00 00 MZ=false\n"));
     }
 }

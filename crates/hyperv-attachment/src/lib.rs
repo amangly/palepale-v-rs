@@ -40,7 +40,7 @@ const _: () = {
     assert!(core::mem::size_of::<*mut core::ffi::c_void>() == 8);
     assert!(core::mem::size_of::<EntryPointFn>() == 8);
     assert!(core::mem::size_of::<vmexit::HandlerFn>() == 8);
-    assert!(core::mem::size_of::<shared::boot_info::BootInfo>() == 88);
+    assert!(core::mem::size_of::<shared::boot_info::BootInfo>() == 96);
     assert!(core::mem::align_of::<shared::boot_info::BootInfo>() == 8);
 };
 
@@ -228,6 +228,7 @@ mod tests {
             cpu_count: 16,
             ram_map_phys: 0x0400_2000,
             ram_map_count: 3,
+            hypercall_key: 0x0000_1234_5678_9ABC,
         };
 
         let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
@@ -341,6 +342,7 @@ mod tests {
                 cpu_count: 8,
                 ram_map_phys: table_phys,
                 ram_map_count: expected_ram.len(),
+                hypercall_key: 0x0000_CAFE_BABE_0001,
             };
 
             let detour_fn: vmexit::HandlerFn = vmexit::detour;
