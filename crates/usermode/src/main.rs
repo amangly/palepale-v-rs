@@ -12,7 +12,7 @@
 //!   normal exit and panic unwind.
 //! - All six [`StartupMode`] dispatch paths preserve reference outputs, exit codes
 //!   (`0, 1, 2, 3, 4, 64`), binary stdio configuration, ready-banner flush, and lazy arena
-//!   initialization in bridge mode.
+//!   initialization in both interactive and bridge modes.
 
 use core::fmt;
 use std::ffi::OsString;
@@ -174,9 +174,6 @@ pub trait MainBackend {
 
     /// Initializes `kernel` (CR3 query and kernel module metadata cache).
     fn init_kernel(&mut self, kernel: &mut KernelState) -> bool;
-
-    /// Initializes the interactive subsystem (`sys::init`: kernel first, then hook arena).
-    fn init_sys(&mut self, arena: &mut HookArena, kernel: &mut KernelState) -> bool;
 
     /// Runs read-only attachment diagnostics (`--diagnose`) and returns the exit code.
     fn run_diagnose(&mut self, kernel: &mut KernelState) -> i32;
@@ -2133,17 +2130,6 @@ impl MainBackend for NativeMainBackend {
         unsafe { kernel.init() }
     }
 
-    fn init_sys(&mut self, arena: &mut HookArena, kernel: &mut KernelState) -> bool {
-        // SAFETY: Forwarded from `NativeMainBackend::new` caller contract.
-        unsafe {
-            sys::init(kernel, |k| {
-                // SAFETY: Forwarded from `NativeMainBackend::new` caller contract;
-                // `k` was initialized by `KernelState::init` inside `sys::init`.
-                init_arena_tracked(arena, k)
-            })
-        }
-    }
-
     fn run_diagnose(&mut self, kernel: &mut KernelState) -> i32 {
         // SAFETY: Forwarded from `NativeMainBackend::new` caller contract.
         unsafe { sys::diagnose::run(kernel) }
@@ -2352,7 +2338,9 @@ pub fn run_main_with<B: MainBackend + ?Sized>(args: &[&[u8]], backend: &mut B) -
                 }
                 session_bound = true;
 
-                if !backend.init_sys(&mut state.arena, &mut state.kernel) {
+                // Interactive startup intentionally leaves the hook arena untouched until an `akh`
+                // command triggers `ensure_hooks_init` (matching `--bridge`).
+                if !backend.init_kernel(&mut state.kernel) {
                     emit_log_line(backend, format_args!("sys::init failed"));
                     break 'mode 1;
                 }
@@ -2445,7 +2433,6 @@ mod tests {
         probe_response: u64,
         cr3_value: u64,
         kernel_init_ok: bool,
-        arena_init_ok: bool,
         diagnose_code: i32,
         bridge_code: i32,
         panic_on_interactive: bool,
@@ -2455,6 +2442,12 @@ mod tests {
         flushed: bool,
         stdout_at_bridge: Option<Vec<u8>>,
         flushed_before_bridge: bool,
+        arena_initialized_at_interactive: Option<bool>,
+        arena_base_va_at_interactive: Option<usize>,
+        hooks_empty_at_interactive: Option<bool>,
+        sessions_empty_at_interactive: Option<bool>,
+        lifecycle_phase_at_interactive: Option<LifecyclePhase>,
+        kernel_cr3_at_interactive: Option<u64>,
         arena_initialized_at_bridge: Option<bool>,
         hooks_empty_at_bridge: Option<bool>,
         sessions_empty_at_bridge: Option<bool>,
@@ -2472,7 +2465,6 @@ mod tests {
                 probe_response: EXPECTED_PROBE,
                 cr3_value: 0x0000_0001_ABCD_E000,
                 kernel_init_ok: true,
-                arena_init_ok: true,
                 diagnose_code: 0,
                 bridge_code: 0,
                 panic_on_interactive: false,
@@ -2482,6 +2474,12 @@ mod tests {
                 flushed: false,
                 stdout_at_bridge: None,
                 flushed_before_bridge: false,
+                arena_initialized_at_interactive: None,
+                arena_base_va_at_interactive: None,
+                hooks_empty_at_interactive: None,
+                sessions_empty_at_interactive: None,
+                lifecycle_phase_at_interactive: None,
+                kernel_cr3_at_interactive: None,
                 arena_initialized_at_bridge: None,
                 hooks_empty_at_bridge: None,
                 sessions_empty_at_bridge: None,
@@ -2536,30 +2534,6 @@ mod tests {
             true
         }
 
-        fn init_sys(&mut self, arena: &mut HookArena, kernel: &mut KernelState) -> bool {
-            self.events.push("init_sys");
-            self.events.push("init_kernel");
-            if !self.kernel_init_ok {
-                return false;
-            }
-            kernel.user_cr3 = self.cr3_value;
-            kernel.kernel_cr3 = self.cr3_value;
-            kernel.modules_list.clear();
-            for (name, module) in &self.seed_modules {
-                kernel.modules_list.insert(name.clone(), module.clone());
-            }
-
-            let _ = &arena;
-            self.events.push("init_arena");
-            if !self.arena_init_ok {
-                // Mirror `sys::init_with`'s non-fatal disabled-hook diagnostic into the mock's
-                // captured stdout buffer instead of leaking to process stdout.
-                self.stdout
-                    .extend_from_slice(b"sys::init: hook subsystem disabled\n");
-            }
-            true
-        }
-
         fn run_diagnose(&mut self, kernel: &mut KernelState) -> i32 {
             self.events.push("run_diagnose");
             self.diagnose_cr3_before = Some(kernel.user_cr3);
@@ -2568,8 +2542,14 @@ mod tests {
             self.diagnose_code
         }
 
-        fn run_interactive(&mut self, _state: &mut AppState) {
+        fn run_interactive(&mut self, state: &mut AppState) {
             self.events.push("run_interactive");
+            self.arena_initialized_at_interactive = Some(state.arena.is_initialized());
+            self.arena_base_va_at_interactive = Some(state.arena.base_va());
+            self.hooks_empty_at_interactive = Some(state.hooks.is_empty());
+            self.sessions_empty_at_interactive = Some(state.sessions.is_empty());
+            self.lifecycle_phase_at_interactive = Some(state.lifecycle.phase());
+            self.kernel_cr3_at_interactive = Some(state.kernel.kernel_cr3);
             if self.panic_on_interactive {
                 panic!("simulated interactive panic");
             }
@@ -3007,8 +2987,8 @@ mod tests {
     }
 
     #[test]
-    fn interactive_mode_sys_init_failure_degraded_hooks_and_success() {
-        // 1. Kernel init failure inside `sys::init` -> exit 1, exact error, no arena/REPL.
+    fn interactive_mode_kernel_init_failure_and_lazy_arena_startup() {
+        // 1. Kernel init failure -> exit 1, exact error, never runs interactive REPL.
         let mut backend = MockMainBackend::new();
         backend.kernel_init_ok = false;
         assert_eq!(run_main_with(&[], &mut backend), 1);
@@ -3018,49 +2998,565 @@ mod tests {
             vec![
                 "init_boot_key",
                 "bind_session",
-                "init_sys",
                 "init_kernel",
                 "write_stdout",
                 "unbind_session",
             ]
         );
 
-        // 2. Kernel init succeeds, hook arena init fails -> non-fatal in `sys::init`,
-        //    emits captured disabled diagnostic, REPL still runs, exit 0.
+        // 2. Kernel init succeeds -> interactive startup initializes kernel metadata while
+        //    leaving HookArena untouched (lazy until first `akh`, matching `--bridge`), runs
+        //    REPL, exits 0, and unbinds session cleanly.
         let mut backend = MockMainBackend::new();
-        backend.kernel_init_ok = true;
-        backend.arena_init_ok = false;
         assert_eq!(run_main_with(&[], &mut backend), 0);
-        assert_eq!(backend.stdout, b"sys::init: hook subsystem disabled\n");
+        assert!(backend.stdout.is_empty());
+        assert_eq!(backend.arena_initialized_at_interactive, Some(false));
+        assert_eq!(backend.arena_base_va_at_interactive, Some(0));
+        assert_eq!(backend.hooks_empty_at_interactive, Some(true));
+        assert_eq!(backend.sessions_empty_at_interactive, Some(true));
+        assert_eq!(
+            backend.lifecycle_phase_at_interactive,
+            Some(LifecyclePhase::Idle)
+        );
+        assert_eq!(backend.kernel_cr3_at_interactive, Some(backend.cr3_value));
         assert_eq!(
             backend.events,
             vec![
                 "init_boot_key",
                 "bind_session",
-                "init_sys",
                 "init_kernel",
-                "init_arena",
+                "run_interactive",
+                "unbind_session",
+            ]
+        );
+    }
+
+    #[test]
+    fn interactive_mode_defers_pad_hook_until_first_akh_and_preserves_session_lifecycle() {
+        use std::io::Cursor;
+        use std::path::Path;
+        use shared::log::LogEntry;
+        use usermode::nt::process::{InspectedProcess, ProcessModule};
+        use usermode::sys::lifecycle::{
+            AttachDryRunPlan, LaunchDryRunPlan, LifecycleEvent, LifecycleSnapshot,
+            LifecycleTeardownReport, LoadDryRunPlan, LoadedModuleReady,
+        };
+        use usermode::sys::session::{
+            LoadedModuleRecord, RegionSnapshot, SessionStatus, TeardownReport,
+        };
+
+        let _serial = CTRL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restore = GlobalRegistryRestoreGuard;
+
+        const NTOS_BASE: u64 = 0xFFFF_F801_1000_0000;
+        const NT_CLOSE_VA: u64 = NTOS_BASE + 0x1200;
+        const PS_GET_CURR_VA: u64 = NTOS_BASE + 0x1400;
+        const TEST_CR3: u64 = 0x0000_0001_5555_0000;
+        const PAD2_RVA: u32 = 0x3000;
+        const PAD2_VSIZE: u32 = 0x2000;
+        const PAD_GPA: u64 = 0x0000_0000_1111_0000;
+
+        fn build_ntos_pe_with_sections(sections: &[([u8; 8], u32, u32, u32, u32)]) -> [u8; 4096] {
+            let mut buf = [0u8; 4096];
+            let lfanew: usize = 0x80;
+            buf[0x00..0x02].copy_from_slice(&0x5A4Du16.to_le_bytes());
+            buf[0x3C..0x40].copy_from_slice(&(lfanew as i32).to_le_bytes());
+            buf[lfanew..lfanew + 4].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+            buf[lfanew + 0x04..lfanew + 0x06].copy_from_slice(&0x8664u16.to_le_bytes());
+            buf[lfanew + 0x06..lfanew + 0x08]
+                .copy_from_slice(&(sections.len() as u16).to_le_bytes());
+            buf[lfanew + 0x14..lfanew + 0x16].copy_from_slice(&0x00F0u16.to_le_bytes());
+            buf[lfanew + 0x16..lfanew + 0x18].copy_from_slice(&0x0022u16.to_le_bytes());
+
+            let opt = lfanew + 0x18;
+            buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            buf[opt + 0x38..opt + 0x3C].copy_from_slice(&0x6000u32.to_le_bytes());
+            buf[opt + 0x3C..opt + 0x40].copy_from_slice(&0x0400u32.to_le_bytes());
+            buf[opt + 0x6C..opt + 0x70].copy_from_slice(&16u32.to_le_bytes());
+
+            let sec_table = opt + 0x00F0;
+            for (idx, &(name, vsize, rva, raw_size, chars)) in sections.iter().enumerate() {
+                let s = sec_table + idx * 40;
+                buf[s..s + 8].copy_from_slice(&name);
+                buf[s + 0x08..s + 0x0C].copy_from_slice(&vsize.to_le_bytes());
+                buf[s + 0x0C..s + 0x10].copy_from_slice(&rva.to_le_bytes());
+                buf[s + 0x10..s + 0x14].copy_from_slice(&raw_size.to_le_bytes());
+                buf[s + 0x14..s + 0x18]
+                    .copy_from_slice(&(if raw_size > 0 { 0x0400u32 } else { 0u32 }).to_le_bytes());
+                buf[s + 0x24..s + 0x28].copy_from_slice(&chars.to_le_bytes());
+            }
+            buf
+        }
+
+        struct SyntheticInteractiveCmd<'a> {
+            state: &'a mut AppState,
+            pe_probe: [u8; 4096],
+            pad_initialized: bool,
+            pad_shadow_creates: &'a mut usize,
+            installed_hooks: Vec<usize>,
+            hook_install_calls: &'a mut usize,
+            hook_remove_calls: &'a mut usize,
+            stdout: &'a mut Vec<u8>,
+        }
+
+        impl CommandBackend for SyntheticInteractiveCmd<'_> {
+            fn curr_cr3(&mut self) -> u64 {
+                self.state.kernel.user_cr3
+            }
+            fn translate_va(&mut self, _cr3: u64, _va: u64) -> u64 {
+                0
+            }
+            fn phys_copy(&mut self, _src_phys: u64, _dest_phys: u64, _size: u64) -> bool {
+                false
+            }
+            fn virt_copy(
+                &mut self,
+                _src_cr3: u64,
+                _src_va: u64,
+                _dest_cr3: u64,
+                _dest_va: u64,
+                _size: u64,
+            ) -> bool {
+                false
+            }
+            fn hide_page(&mut self, _target_gpa: u64) -> bool {
+                false
+            }
+            fn rem_heap_size(&mut self) -> usize {
+                4096 * 16
+            }
+            fn flush_logs(&mut self, _out: &mut [LogEntry]) -> usize {
+                0
+            }
+            fn parse_modules(&mut self) {}
+            fn kernel_state(&self) -> &KernelState {
+                &self.state.kernel
+            }
+            fn ensure_hooks_init(&mut self) -> bool {
+                if self.pad_initialized {
+                    return true;
+                }
+                let probe = self.pe_probe;
+                let creates = &mut *self.pad_shadow_creates;
+                let ok = init_arena_tracked_with(
+                    &mut self.state.arena,
+                    &self.state.kernel,
+                    |va, out| {
+                        if va == NTOS_BASE {
+                            out.copy_from_slice(&probe);
+                        }
+                        true
+                    },
+                    |_cr3, _page_va, _off, _patch| {
+                        *creates += 1;
+                        Some((Shadow::default(), PAD_GPA))
+                    },
+                );
+                if ok {
+                    self.pad_initialized = true;
+                }
+                ok
+            }
+            fn hook_install(
+                &mut self,
+                target_va: usize,
+                _pre: &[u8],
+                _post: &[u8],
+                _monitor: bool,
+            ) -> bool {
+                *self.hook_install_calls += 1;
+                if !self.pad_initialized || self.installed_hooks.contains(&target_va) {
+                    return false;
+                }
+                self.installed_hooks.push(target_va);
+                true
+            }
+            fn hook_remove(&mut self, target_va: usize) -> bool {
+                *self.hook_remove_calls += 1;
+                if let Some(pos) = self.installed_hooks.iter().position(|&va| va == target_va) {
+                    self.installed_hooks.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            fn dump_to_disk(&mut self, _path: &Path, _mod_va: u64) -> bool {
+                false
+            }
+            fn script_compile(
+                &mut self,
+                src: &str,
+                aliases: &cmd::alias::AliasMap,
+            ) -> Vec<u8> {
+                usermode::script::compile(src, aliases)
+            }
+            fn script_compile_file(
+                &mut self,
+                path: &Path,
+                aliases: &cmd::alias::AliasMap,
+            ) -> Vec<u8> {
+                usermode::script::compile_file(path, aliases)
+            }
+            fn resolve_process_name(&mut self, _name: &str) -> Result<u32, String> {
+                Err("not used".to_string())
+            }
+            fn session_open(&mut self, _pid: u32) -> Result<SessionStatus, String> {
+                Err("not used".to_string())
+            }
+            fn session_close(&mut self) -> TeardownReport {
+                self.state.sessions.close()
+            }
+            fn session_status(&self) -> Option<SessionStatus> {
+                self.state.sessions.active().map(|s| s.status())
+            }
+            fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_resolve_module(&self, _name: &str) -> Result<ProcessModule, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_resolve_export(
+                &self,
+                _module: &str,
+                _symbol: &str,
+            ) -> Result<u64, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_read_memory(&self, _addr: u64, _out: &mut [u8]) -> Result<(), String> {
+                Err("no active target session".to_string())
+            }
+            fn session_write_memory(&mut self, _addr: u64, _data: &[u8]) -> Result<(), String> {
+                Err("no active target session".to_string())
+            }
+            fn session_alloc_region(
+                &mut self,
+                _preferred_base: u64,
+                _size: usize,
+                _protect: u32,
+            ) -> Result<u64, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_protect_region(
+                &mut self,
+                _base: u64,
+                _offset: usize,
+                _len: Option<usize>,
+                _new_protect: u32,
+            ) -> Result<u32, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_free_region(&mut self, _base: u64) -> Result<(), String> {
+                Err("no active target session".to_string())
+            }
+            fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_load_module(
+                &mut self,
+                _path: &str,
+                _mode: InvokeMode,
+                _timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_unload_module(
+                &mut self,
+                _name: &str,
+                _mode: InvokeMode,
+                _timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+                Err("no active target session".to_string())
+            }
+            fn lifecycle_launch(
+                &mut self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_attach(
+                &mut self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_load(
+                &mut self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadedModuleReady, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_launch(
+                &self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_attach(
+                &self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_load(
+                &self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_procs(
+                &self,
+                _filter: Option<&str>,
+                _include_all: bool,
+            ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+                Ok(Vec::new())
+            }
+            fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+                self.state.lifecycle.snapshot()
+            }
+            fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+                self.state.lifecycle.poll_events()
+            }
+            fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+                self.state.lifecycle.teardown()
+            }
+            fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn read_file_bytes(&mut self, _path: &Path) -> Result<Vec<u8>, String> {
+                Err("not used".to_string())
+            }
+            fn write_file_bytes(&mut self, _path: &Path, _data: &[u8]) -> Result<(), String> {
+                Err("not used".to_string())
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+            fn flush_all_streams(&mut self) {}
+        }
+
+        struct InteractiveHarness {
+            pe_probe: [u8; 4096],
+            repl_script: String,
+            pad_shadow_creates: usize,
+            hook_install_calls: usize,
+            hook_remove_calls: usize,
+            arena_base_va_at_entry: Option<usize>,
+            arena_base_va_at_exit: Option<usize>,
+            arena_cap_at_exit: Option<usize>,
+            registry_arena_gpa_at_entry: Option<Option<u64>>,
+            registry_arena_gpa_at_exit: Option<Option<u64>>,
+            stdout: Vec<u8>,
+            events: Vec<&'static str>,
+        }
+
+        impl InteractiveHarness {
+            fn new(pe_probe: [u8; 4096], repl_script: &str) -> Self {
+                Self {
+                    pe_probe,
+                    repl_script: repl_script.to_owned(),
+                    pad_shadow_creates: 0,
+                    hook_install_calls: 0,
+                    hook_remove_calls: 0,
+                    arena_base_va_at_entry: None,
+                    arena_base_va_at_exit: None,
+                    arena_cap_at_exit: None,
+                    registry_arena_gpa_at_entry: None,
+                    registry_arena_gpa_at_exit: None,
+                    stdout: Vec::new(),
+                    events: Vec::new(),
+                }
+            }
+        }
+
+        impl MainBackend for InteractiveHarness {
+            fn configure_binary_stdio(&mut self) -> bool {
+                true
+            }
+            fn init_boot_key(&mut self) -> Result<u64, String> {
+                self.events.push("init_boot_key");
+                Ok(0x0000_B4E1_92D3_47A5)
+            }
+            fn bind_session(&mut self) -> bool {
+                self.events.push("bind_session");
+                true
+            }
+            fn unbind_session(&mut self) -> bool {
+                self.events.push("unbind_session");
+                true
+            }
+            fn probe_test(&mut self) -> u64 {
+                EXPECTED_PROBE
+            }
+            fn curr_cr3(&mut self) -> u64 {
+                TEST_CR3
+            }
+            fn init_kernel(&mut self, kernel: &mut KernelState) -> bool {
+                self.events.push("init_kernel");
+                kernel.user_cr3 = TEST_CR3;
+                kernel.kernel_cr3 = TEST_CR3;
+                kernel.modules_list.insert(
+                    b"ntoskrnl.exe".to_vec(),
+                    KernelModule {
+                        base: NTOS_BASE,
+                        size: 0x6000,
+                        exports: HashMap::from([
+                            (b"NtClose".to_vec(), NT_CLOSE_VA),
+                            (b"PsGetCurrentProcess".to_vec(), PS_GET_CURR_VA),
+                        ]),
+                    },
+                );
+                true
+            }
+            fn run_diagnose(&mut self, _kernel: &mut KernelState) -> i32 {
+                0
+            }
+            fn run_interactive(&mut self, state: &mut AppState) {
+                self.events.push("run_interactive");
+                self.arena_base_va_at_entry = Some(state.arena.base_va());
+                self.registry_arena_gpa_at_entry = Some(lock_hook_registry().arena_gpa);
+
+                let mut cmd_backend = SyntheticInteractiveCmd {
+                    state,
+                    pe_probe: self.pe_probe,
+                    pad_initialized: false,
+                    pad_shadow_creates: &mut self.pad_shadow_creates,
+                    installed_hooks: Vec::new(),
+                    hook_install_calls: &mut self.hook_install_calls,
+                    hook_remove_calls: &mut self.hook_remove_calls,
+                    stdout: &mut self.stdout,
+                };
+                let mut cursor = Cursor::new(self.repl_script.as_bytes());
+                cmd::run_with(&mut cursor, &mut cmd_backend);
+
+                self.arena_base_va_at_exit = Some(state.arena.base_va());
+                self.arena_cap_at_exit = Some(state.arena.capacity());
+                self.registry_arena_gpa_at_exit = Some(lock_hook_registry().arena_gpa);
+            }
+            fn run_bridge(&mut self, _state: &mut AppState) -> i32 {
+                0
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+        }
+
+        let code_pad_chars = SectionCharacteristics::MEM_EXECUTE
+            | SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_CODE;
+        let real_pad2_chars = SectionCharacteristics::MEM_EXECUTE
+            | SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_UNINIT_DATA;
+
+        let pe_with_code_and_pad2 = build_ntos_pe_with_sections(&[
+            (*b"PadCode\0", 0x1000, 0x1000, 0x1000, code_pad_chars),
+            (*b"Pad2\0\0\0\0", PAD2_VSIZE, PAD2_RVA, 0, real_pad2_chars),
+        ]);
+        let pe_with_code_pad_only = build_ntos_pe_with_sections(&[(
+            *b"PadCode\0",
+            0x1000,
+            0x1000,
+            0x1000,
+            code_pad_chars,
+        )]);
+
+        // Case 1: Interactive session with NO valid `akh` (only lkm, gva, rkh, bad akh,
+        // session/lifecycle queries, exit) NEVER installs a Pad shadow hook.
+        lock_hook_registry().clear();
+        let mut no_hook = InteractiveHarness::new(
+            pe_with_code_and_pad2,
+            "lkm\ngva ntoskrnl.exe\nrkh ntoskrnl.exe!NtClose\nakh\nsstatus\nsclose\nlcphase\nlcevents\nlcteardown\nlcteardown\nexit\n",
+        );
+        assert_eq!(run_main_with(&[], &mut no_hook), 0);
+        assert_eq!(no_hook.pad_shadow_creates, 0);
+        assert_eq!(no_hook.hook_install_calls, 0);
+        assert_eq!(no_hook.hook_remove_calls, 1);
+        assert_eq!(no_hook.arena_base_va_at_entry, Some(0));
+        assert_eq!(no_hook.arena_base_va_at_exit, Some(0));
+        assert_eq!(no_hook.registry_arena_gpa_at_entry, Some(None));
+        assert_eq!(no_hook.registry_arena_gpa_at_exit, Some(None));
+        let no_hook_out = String::from_utf8_lossy(&no_hook.stdout);
+        assert!(no_hook_out.contains("session: none (closed)"), "out={no_hook_out}");
+        assert!(no_hook_out.contains("session already closed"), "out={no_hook_out}");
+        assert!(no_hook_out.contains("lifecycle: phase=Idle"), "out={no_hook_out}");
+        assert!(no_hook_out.contains("lifecycle teardown:"), "out={no_hook_out}");
+        assert!(no_hook_out.contains("lifecycle already closed"), "out={no_hook_out}");
+        assert_eq!(
+            no_hook.events,
+            vec![
+                "init_boot_key",
+                "bind_session",
+                "init_kernel",
                 "run_interactive",
                 "unbind_session",
             ]
         );
 
-        // 3. Kernel and hook arena both initialize -> REPL runs, exit 0.
-        let mut backend = MockMainBackend::new();
-        assert_eq!(run_main_with(&[], &mut backend), 0);
-        assert!(backend.stdout.is_empty());
-        assert_eq!(
-            backend.events,
-            vec![
-                "init_boot_key",
-                "bind_session",
-                "init_sys",
-                "init_kernel",
-                "init_arena",
-                "run_interactive",
-                "unbind_session",
-            ]
+        // Case 2: Interactive session starts with zero Pad hook, then first valid `akh` lazily
+        // initializes HookArena (skipping code-bearing `PadCode` and selecting `Pad2`), records
+        // `PAD_GPA` in `ACTIVE_SLAT_HOOKS`, subsequent `akh` reuses the arena without reinstalling
+        // `Pad`, and `rkh` + session/lifecycle commands continue working cleanly.
+        lock_hook_registry().clear();
+        let mut lazy_hook = InteractiveHarness::new(
+            pe_with_code_and_pad2,
+            "sstatus\nlcphase\nakh ntoskrnl.exe!NtClose\nakh ntoskrnl.exe!PsGetCurrentProcess\nrkh ntoskrnl.exe!NtClose\nsstatus\nlcphase\nexit\n",
         );
+        assert_eq!(run_main_with(&[], &mut lazy_hook), 0);
+        assert_eq!(lazy_hook.arena_base_va_at_entry, Some(0));
+        assert_eq!(lazy_hook.registry_arena_gpa_at_entry, Some(None));
+        assert_eq!(lazy_hook.pad_shadow_creates, 1);
+        assert_eq!(lazy_hook.hook_install_calls, 2);
+        assert_eq!(lazy_hook.hook_remove_calls, 1);
+        assert_eq!(
+            lazy_hook.arena_base_va_at_exit,
+            Some((NTOS_BASE + u64::from(PAD2_RVA)) as usize)
+        );
+        assert_eq!(lazy_hook.arena_cap_at_exit, Some(4096));
+        assert_eq!(lazy_hook.registry_arena_gpa_at_exit, Some(Some(PAD_GPA)));
+        let lazy_out = String::from_utf8_lossy(&lazy_hook.stdout);
+        assert_eq!(lazy_out.matches("success in hook\n").count(), 2, "out={lazy_out}");
+        assert!(lazy_out.contains("success in hook removal\n"), "out={lazy_out}");
+        assert!(lazy_out.contains("session: none (closed)"), "out={lazy_out}");
+        assert!(lazy_out.contains("lifecycle: phase=Idle"), "out={lazy_out}");
+
+        // Case 3: When `ntoskrnl.exe` only has a real-code `PadCode` section, interactive startup
+        // still succeeds, `akh` fails closed on lazy `ensure_hooks_init` without installing any
+        // shadow hook, and remaining REPL commands continue working cleanly.
+        lock_hook_registry().clear();
+        let mut rejected_pad = InteractiveHarness::new(
+            pe_with_code_pad_only,
+            "akh ntoskrnl.exe!NtClose\nlkm\nsstatus\nlcphase\nexit\n",
+        );
+        assert_eq!(run_main_with(&[], &mut rejected_pad), 0);
+        assert_eq!(rejected_pad.pad_shadow_creates, 0);
+        assert_eq!(rejected_pad.hook_install_calls, 0);
+        assert_eq!(rejected_pad.arena_base_va_at_exit, Some(0));
+        assert_eq!(rejected_pad.registry_arena_gpa_at_exit, Some(None));
+        let rejected_out = String::from_utf8_lossy(&rejected_pad.stdout);
+        assert!(
+            rejected_out.contains("akh: hook subsystem initialization failed\n"),
+            "out={rejected_out}"
+        );
+        assert!(rejected_out.contains("'ntoskrnl.exe'"), "out={rejected_out}");
+        assert!(rejected_out.contains("session: none (closed)"), "out={rejected_out}");
+        assert!(rejected_out.contains("lifecycle: phase=Idle"), "out={rejected_out}");
     }
 
     #[test]
@@ -3181,9 +3677,7 @@ mod tests {
             vec![
                 "init_boot_key",
                 "bind_session",
-                "init_sys",
                 "init_kernel",
-                "init_arena",
                 "run_interactive"
             ]
         );
@@ -4101,8 +4595,13 @@ mod tests {
         buf[sec..sec + 8].copy_from_slice(b"Pad\0\0\0\0\0");
         buf[sec + 0x08..sec + 0x0C].copy_from_slice(&pad_vsize.to_le_bytes());
         buf[sec + 0x0C..sec + 0x10].copy_from_slice(&pad_rva.to_le_bytes());
-        let exec = SectionCharacteristics::MEM_EXECUTE | SectionCharacteristics::MEM_READ;
-        buf[sec + 0x24..sec + 0x28].copy_from_slice(&exec.to_le_bytes());
+        buf[sec + 0x10..sec + 0x14].copy_from_slice(&0u32.to_le_bytes());
+        buf[sec + 0x14..sec + 0x18].copy_from_slice(&0u32.to_le_bytes());
+        let pad_chars = SectionCharacteristics::MEM_EXECUTE
+            | SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_UNINIT_DATA;
+        buf[sec + 0x24..sec + 0x28].copy_from_slice(&pad_chars.to_le_bytes());
         buf
     }
 
@@ -5337,9 +5836,6 @@ mod tests {
                 kernel.user_cr3 = cr3;
                 kernel.kernel_cr3 = cr3;
                 true
-            }
-            fn init_sys(&mut self, _arena: &mut HookArena, kernel: &mut KernelState) -> bool {
-                self.init_kernel(kernel)
             }
             fn run_diagnose(&mut self, _kernel: &mut KernelState) -> i32 {
                 0

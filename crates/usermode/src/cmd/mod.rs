@@ -10170,4 +10170,534 @@ mod tests {
             Event::TranslateVa { cr3, .. } if cr3 == USER_CR3
         )));
     }
+
+    #[test]
+    fn interactive_repl_defers_real_hook_arena_pad_shadow_until_first_akh() {
+        use core::cell::RefCell;
+        use std::rc::Rc;
+
+        use pe::SectionCharacteristics;
+
+        use crate::arch::PAGE_SIZE;
+        use crate::hook::shadow::{Shadow, TestShadowOps, TestShadowPage};
+        use crate::hook::{HookArena, HookManager};
+        use crate::sys::session::SessionManager;
+
+        const NTOS_BASE: u64 = 0xFFFF_F800_0100_0000;
+        const KERNEL_CR3: u64 = 0x0000_0001_5555_0000;
+        const PAD2_RVA: u32 = 0x3000;
+        const PAD2_VSIZE: u32 = 0x2000;
+        const PAD_GPA: u64 = 0x0000_0000_4444_0000;
+        const TARGET1_VA: u64 = NTOS_BASE + 0x1000;
+        const TARGET1_GPA: u64 = 0x0000_0000_5555_1000;
+        const TARGET2_VA: u64 = NTOS_BASE + 0x2000;
+        const TARGET2_GPA: u64 = 0x0000_0000_5555_2000;
+
+        fn build_pe_with_sections(sections: &[([u8; 8], u32, u32, u32, u32)]) -> [u8; 4096] {
+            let mut buf = [0u8; 4096];
+            let lfanew: usize = 0x80;
+            buf[0x00..0x02].copy_from_slice(&0x5A4Du16.to_le_bytes());
+            buf[0x3C..0x40].copy_from_slice(&(lfanew as i32).to_le_bytes());
+            buf[lfanew..lfanew + 4].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+            buf[lfanew + 0x04..lfanew + 0x06].copy_from_slice(&0x8664u16.to_le_bytes());
+            buf[lfanew + 0x06..lfanew + 0x08]
+                .copy_from_slice(&(sections.len() as u16).to_le_bytes());
+            buf[lfanew + 0x14..lfanew + 0x16].copy_from_slice(&0x00F0u16.to_le_bytes());
+            buf[lfanew + 0x16..lfanew + 0x18].copy_from_slice(&0x0022u16.to_le_bytes());
+
+            let opt = lfanew + 0x18;
+            buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            buf[opt + 0x38..opt + 0x3C].copy_from_slice(&0x6000u32.to_le_bytes());
+            buf[opt + 0x3C..opt + 0x40].copy_from_slice(&0x0400u32.to_le_bytes());
+            buf[opt + 0x6C..opt + 0x70].copy_from_slice(&16u32.to_le_bytes());
+
+            let sec_table = opt + 0x00F0;
+            for (idx, &(name, vsize, rva, raw_size, chars)) in sections.iter().enumerate() {
+                let s = sec_table + idx * 40;
+                buf[s..s + 8].copy_from_slice(&name);
+                buf[s + 0x08..s + 0x0C].copy_from_slice(&vsize.to_le_bytes());
+                buf[s + 0x0C..s + 0x10].copy_from_slice(&rva.to_le_bytes());
+                buf[s + 0x10..s + 0x14].copy_from_slice(&raw_size.to_le_bytes());
+                buf[s + 0x14..s + 0x18]
+                    .copy_from_slice(&(if raw_size > 0 { 0x0400u32 } else { 0u32 }).to_le_bytes());
+                buf[s + 0x24..s + 0x28].copy_from_slice(&chars.to_le_bytes());
+            }
+            buf
+        }
+
+        fn make_real_test_shadow(
+            page_va: u64,
+            gpa: u64,
+            off: usize,
+            patch: &[u8],
+            fill_byte: u8,
+            log: &Rc<RefCell<Vec<(&'static str, u64)>>>,
+        ) -> Option<Shadow> {
+            let log_add = Rc::clone(log);
+            let log_rem = Rc::clone(log);
+            let log_swap = Rc::clone(log);
+            let mut shadow = Shadow::create_with(
+                KERNEL_CR3,
+                page_va,
+                off,
+                patch,
+                |size| TestShadowPage::new(size, None, None),
+                |_cr3, _va, dst| {
+                    dst.fill(fill_byte);
+                    true
+                },
+                |_cr3, va| {
+                    assert_eq!(va, page_va);
+                    gpa
+                },
+                move |target_gpa, _staging_va, staging_len| {
+                    assert_eq!(staging_len, PAGE_SIZE);
+                    log_add.borrow_mut().push(("hook_add", target_gpa));
+                    true
+                },
+                Some(Box::new(move |removed_gpa| {
+                    log_rem.borrow_mut().push(("hook_remove", removed_gpa));
+                    true
+                })),
+            )?;
+            shadow.set_test_ops(TestShadowOps {
+                alloc_staging: Box::new(|size| TestShadowPage::new(size, None, None)),
+                hook_swap: Box::new(move |target_gpa, _staging_va, staging_len| {
+                    assert_eq!(staging_len, PAGE_SIZE);
+                    log_swap.borrow_mut().push(("hook_swap", target_gpa));
+                    true
+                }),
+                hook_swap_pair: None,
+            });
+            Some(shadow)
+        }
+
+        struct RealHookReplBackend<'a> {
+            hooks: &'a mut HookManager,
+            arena: &'a mut HookArena,
+            sessions: &'a mut SessionManager,
+            kernel: &'a mut KernelState,
+            pe_probe: [u8; 4096],
+            shadow_log: Rc<RefCell<Vec<(&'static str, u64)>>>,
+            stdout: Vec<u8>,
+        }
+
+        impl CommandBackend for RealHookReplBackend<'_> {
+            fn curr_cr3(&mut self) -> u64 {
+                self.kernel.user_cr3
+            }
+            fn translate_va(&mut self, _cr3: u64, va: u64) -> u64 {
+                match va {
+                    TARGET1_VA => TARGET1_GPA,
+                    TARGET2_VA => TARGET2_GPA,
+                    _ => 0,
+                }
+            }
+            fn phys_copy(&mut self, _src_phys: u64, _dest_phys: u64, _size: u64) -> bool {
+                false
+            }
+            fn virt_copy(
+                &mut self,
+                _src_cr3: u64,
+                _src_va: u64,
+                _dest_cr3: u64,
+                _dest_va: u64,
+                _size: u64,
+            ) -> bool {
+                false
+            }
+            fn hide_page(&mut self, _target_gpa: u64) -> bool {
+                false
+            }
+            fn rem_heap_size(&mut self) -> usize {
+                4096 * 8
+            }
+            fn flush_logs(&mut self, _out: &mut [LogEntry]) -> usize {
+                0
+            }
+            fn parse_modules(&mut self) {}
+            fn kernel_state(&self) -> &KernelState {
+                self.kernel
+            }
+            fn ensure_hooks_init(&mut self) -> bool {
+                let probe = self.pe_probe;
+                let log = Rc::clone(&self.shadow_log);
+                self.arena.ensure_init_with(
+                    self.kernel,
+                    |va, out| {
+                        if va == NTOS_BASE {
+                            out.copy_from_slice(&probe);
+                        }
+                        true
+                    },
+                    |_cr3, page_va, off, patch| {
+                        make_real_test_shadow(page_va, PAD_GPA, off, patch, 0xCC, &log)
+                    },
+                )
+            }
+            fn hook_install(
+                &mut self,
+                target_va: usize,
+                pre: &[u8],
+                post: &[u8],
+                monitor: bool,
+            ) -> bool {
+                let log = Rc::clone(&self.shadow_log);
+                self.hooks.install_with(
+                    self.arena,
+                    target_va,
+                    pre,
+                    post,
+                    monitor,
+                    |_va, out| {
+                        // Valid 1-byte `nop` instructions so orig-bytes decoder collects 14 bytes.
+                        out.fill(0x90);
+                        true
+                    },
+                    |page_va| match page_va {
+                        TARGET1_VA => TARGET1_GPA,
+                        TARGET2_VA => TARGET2_GPA,
+                        _ => 0,
+                    },
+                    |page_va, page_gpa, off, patch| {
+                        make_real_test_shadow(page_va, page_gpa, off, patch, 0x90, &log)
+                    },
+                )
+            }
+            fn hook_remove(&mut self, target_va: usize) -> bool {
+                self.hooks.remove(self.arena, target_va)
+            }
+            fn dump_to_disk(&mut self, _path: &Path, _mod_va: u64) -> bool {
+                false
+            }
+            fn script_compile(
+                &mut self,
+                src: &str,
+                aliases: &super::alias::AliasMap,
+            ) -> Vec<u8> {
+                crate::script::compile(src, aliases)
+            }
+            fn script_compile_file(
+                &mut self,
+                path: &Path,
+                aliases: &super::alias::AliasMap,
+            ) -> Vec<u8> {
+                crate::script::compile_file(path, aliases)
+            }
+            fn resolve_process_name(&mut self, _name: &str) -> Result<u32, String> {
+                Err("not used".to_string())
+            }
+            fn session_open(&mut self, _pid: u32) -> Result<SessionStatus, String> {
+                Err("not used".to_string())
+            }
+            fn session_close(&mut self) -> TeardownReport {
+                self.sessions.close()
+            }
+            fn session_status(&self) -> Option<SessionStatus> {
+                self.sessions.active().map(|s| s.status())
+            }
+            fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_resolve_module(&self, _name: &str) -> Result<ProcessModule, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_resolve_export(
+                &self,
+                _module: &str,
+                _symbol: &str,
+            ) -> Result<u64, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_read_memory(&self, _addr: u64, _out: &mut [u8]) -> Result<(), String> {
+                Err("no active target session".to_string())
+            }
+            fn session_write_memory(&mut self, _addr: u64, _data: &[u8]) -> Result<(), String> {
+                Err("no active target session".to_string())
+            }
+            fn session_alloc_region(
+                &mut self,
+                _preferred_base: u64,
+                _size: usize,
+                _protect: u32,
+            ) -> Result<u64, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_protect_region(
+                &mut self,
+                _base: u64,
+                _offset: usize,
+                _len: Option<usize>,
+                _new_protect: u32,
+            ) -> Result<u32, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_free_region(&mut self, _base: u64) -> Result<(), String> {
+                Err("no active target session".to_string())
+            }
+            fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_load_module(
+                &mut self,
+                _path: &str,
+                _mode: InvokeMode,
+                _timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_unload_module(
+                &mut self,
+                _name: &str,
+                _mode: InvokeMode,
+                _timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+                Err("no active target session".to_string())
+            }
+            fn lifecycle_launch(
+                &mut self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_attach(
+                &mut self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_load(
+                &mut self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadedModuleReady, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_launch(
+                &self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_attach(
+                &self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_load(
+                &self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_procs(
+                &self,
+                _filter: Option<&str>,
+                _include_all: bool,
+            ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+                Ok(Vec::new())
+            }
+            fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+                LifecycleSnapshot {
+                    phase: LifecyclePhase::Idle,
+                    launched_by_controller: false,
+                    pid: None,
+                    primary_tid: None,
+                    creation_time: None,
+                    session: None,
+                    tainted: false,
+                    taint_reason: None,
+                    exit_code: None,
+                    ready_events: Vec::new(),
+                    stop_events: Vec::new(),
+                }
+            }
+            fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+                Vec::new()
+            }
+            fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+                LifecycleTeardownReport {
+                    already_closed: true,
+                    ..LifecycleTeardownReport::default()
+                }
+            }
+            fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn read_file_bytes(&mut self, _path: &Path) -> Result<Vec<u8>, String> {
+                Err("not used".to_string())
+            }
+            fn write_file_bytes(&mut self, _path: &Path, _data: &[u8]) -> Result<(), String> {
+                Err("not used".to_string())
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+            fn flush_all_streams(&mut self) {}
+        }
+
+        let make_kernel = || KernelState {
+            user_cr3: KERNEL_CR3,
+            kernel_cr3: KERNEL_CR3,
+            modules_list: HashMap::from([(
+                b"ntoskrnl.exe".to_vec(),
+                KernelModule {
+                    base: NTOS_BASE,
+                    size: 0x6000,
+                    exports: HashMap::from([
+                        (b"NtClose".to_vec(), TARGET1_VA),
+                        (b"PsGetCurrentProcess".to_vec(), TARGET2_VA),
+                    ]),
+                },
+            )]),
+        };
+
+        let code_pad_chars = SectionCharacteristics::MEM_EXECUTE
+            | SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_CODE;
+        let real_pad2_chars = SectionCharacteristics::MEM_EXECUTE
+            | SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_UNINIT_DATA;
+
+        let pe_valid = build_pe_with_sections(&[
+            (*b"PadCode\0", 0x1000, 0x1000, 0x1000, code_pad_chars),
+            (*b"Pad2\0\0\0\0", PAD2_VSIZE, PAD2_RVA, 0, real_pad2_chars),
+        ]);
+        let pe_code_only = build_pe_with_sections(&[(
+            *b"PadCode\0",
+            0x1000,
+            0x1000,
+            0x1000,
+            code_pad_chars,
+        )]);
+
+        // 1. Before any `akh`, running non-hook / session / lifecycle / `rkh` / bad `akh`
+        //    commands through `cmd::run_with` leaves real `HookArena` uninitialized with ZERO
+        //    Pad `hook_add` calls. Then first valid `akh` lazily installs `Pad2` ONCE, second
+        //    `akh` reuses it, `rkh` detaches hook 1, and drop order removes hook 2 before `Pad2`.
+        let shadow_log = Rc::new(RefCell::new(Vec::<(&'static str, u64)>::new()));
+        {
+            let mut arena = HookArena::new();
+            let mut hooks = HookManager::new();
+            let mut sessions = SessionManager::new();
+            let mut kernel = make_kernel();
+
+            {
+                let mut backend = RealHookReplBackend {
+                    hooks: &mut hooks,
+                    arena: &mut arena,
+                    sessions: &mut sessions,
+                    kernel: &mut kernel,
+                    pe_probe: pe_valid,
+                    shadow_log: Rc::clone(&shadow_log),
+                    stdout: Vec::new(),
+                };
+
+                // Phase A: non-hook commands only -> zero Pad shadow installed.
+                let mut phase_a = Cursor::new(
+                    b"lkm\nkme ntoskrnl.exe\ngva ntoskrnl.exe!NtClose\nrkh ntoskrnl.exe!NtClose\nakh\nsstatus\nlcphase\nlcevents\nlcteardown\nexit\n"
+                        .as_slice(),
+                );
+                run_with(&mut phase_a, &mut backend);
+                assert!(
+                    shadow_log.borrow().is_empty(),
+                    "non-hook REPL commands must not install any shadow hook: {:?}",
+                    shadow_log.borrow()
+                );
+                assert!(!backend.arena.is_initialized());
+                assert!(backend.hooks.is_empty());
+
+                // Phase B: first valid `akh` lazily initializes Pad2 ONCE, second `akh` reuses
+                // it, `rkh` removes hook 1 cleanly while leaving hook 2 and Pad2 active.
+                backend.stdout.clear();
+                let mut phase_b = Cursor::new(
+                    b"akh ntoskrnl.exe!NtClose --asmbytes 0x90\nakh ntoskrnl.exe!PsGetCurrentProcess\nrkh ntoskrnl.exe!NtClose\nexit\n"
+                        .as_slice(),
+                );
+                run_with(&mut phase_b, &mut backend);
+                let out_b = String::from_utf8(backend.stdout.clone()).expect("UTF-8 stdout");
+                assert_eq!(out_b.matches("success in hook\n").count(), 2, "out_b={out_b}");
+                assert!(out_b.contains("success in hook removal\n"), "out_b={out_b}");
+                assert!(backend.arena.is_initialized());
+                assert_eq!(
+                    backend.arena.base_va(),
+                    (NTOS_BASE + u64::from(PAD2_RVA)) as usize
+                );
+                assert!(!backend.hooks.is_hooked(TARGET1_VA as usize));
+                assert!(backend.hooks.is_hooked(TARGET2_VA as usize));
+            }
+
+            // Verify Pad2 was added exactly once, published via HookSwap before each target
+            // HookAdd, and `rkh` removed TARGET1_GPA without touching PAD_GPA.
+            assert_eq!(
+                *shadow_log.borrow(),
+                vec![
+                    ("hook_add", PAD_GPA),
+                    ("hook_swap", PAD_GPA),
+                    ("hook_add", TARGET1_GPA),
+                    ("hook_swap", PAD_GPA),
+                    ("hook_add", TARGET2_GPA),
+                    ("hook_remove", TARGET1_GPA),
+                ]
+            );
+            // Reverse declaration order drops `hooks` strictly before `arena`.
+        }
+        assert_eq!(
+            *shadow_log.borrow(),
+            vec![
+                ("hook_add", PAD_GPA),
+                ("hook_swap", PAD_GPA),
+                ("hook_add", TARGET1_GPA),
+                ("hook_swap", PAD_GPA),
+                ("hook_add", TARGET2_GPA),
+                ("hook_remove", TARGET1_GPA),
+                ("hook_remove", TARGET2_GPA),
+                ("hook_remove", PAD_GPA),
+            ]
+        );
+
+        // 2. When `ntoskrnl.exe` only has a real-code `PadCode` section, `akh` fails closed on
+        //    lazy init with zero shadow hooks installed and subsequent REPL commands still work.
+        let rejected_log = Rc::new(RefCell::new(Vec::<(&'static str, u64)>::new()));
+        let mut arena = HookArena::new();
+        let mut hooks = HookManager::new();
+        let mut sessions = SessionManager::new();
+        let mut kernel = make_kernel();
+        let mut backend = RealHookReplBackend {
+            hooks: &mut hooks,
+            arena: &mut arena,
+            sessions: &mut sessions,
+            kernel: &mut kernel,
+            pe_probe: pe_code_only,
+            shadow_log: Rc::clone(&rejected_log),
+            stdout: Vec::new(),
+        };
+        let mut script = Cursor::new(b"akh ntoskrnl.exe!NtClose\nlkm\nsstatus\nexit\n".as_slice());
+        run_with(&mut script, &mut backend);
+        let out = String::from_utf8(backend.stdout.clone()).expect("UTF-8 stdout");
+        assert!(
+            out.contains("akh: hook subsystem initialization failed\n"),
+            "out={out}"
+        );
+        assert!(out.contains("'ntoskrnl.exe'"), "out={out}");
+        assert!(out.contains("session: none (closed)"), "out={out}");
+        assert!(rejected_log.borrow().is_empty());
+        assert!(!backend.arena.is_initialized());
+        assert!(backend.hooks.is_empty());
+    }
 }

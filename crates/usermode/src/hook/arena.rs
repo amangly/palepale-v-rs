@@ -46,13 +46,35 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Finds the first executable PE section whose NUL-trimmed short name contains the
-/// case-sensitive ASCII substring `"Pad"`.
+/// Returns `true` if `section` is a genuine executable, discardable, uninitialized padding
+/// section carrying zero raw file data and no code or initialized-data markers.
 ///
-/// Returns `(virtual_address, virtual_size)` on match, matching `arena.cpp:28-37`.
+/// Matches Windows `ntoskrnl.exe` large-page padding sections such as `Pad2`
+/// (`SizeOfRawData == 0`, `MEM_EXECUTE | CNT_UNINIT_DATA | MEM_DISCARDABLE`, and neither
+/// `CNT_CODE` nor `CNT_INIT_DATA`) while rejecting real code/data sections whose names happen
+/// to contain `"Pad"`.
+#[inline]
+fn is_valid_pad_section(section: &pe::SectionHeader) -> bool {
+    let chars = section.characteristics;
+    section.virtual_address != 0
+        && section.size_of_raw_data == 0
+        && chars.mem_execute()
+        && chars.cnt_uninit_data()
+        && chars.mem_discardable()
+        && !chars.cnt_code()
+        && !chars.cnt_init_data()
+        && contains_bytes(section.name(), b"Pad")
+}
+
+/// Finds the first genuine executable, discardable, uninitialized padding PE section
+/// (`SizeOfRawData == 0`, `MEM_EXECUTE | CNT_UNINIT_DATA | MEM_DISCARDABLE`, `!CNT_CODE`,
+/// `!CNT_INIT_DATA`, non-zero RVA) whose NUL-trimmed short name contains the case-sensitive
+/// ASCII substring `"Pad"`.
+///
+/// Returns `(virtual_address, virtual_size)` on match.
 pub fn find_pad_section(image: &pe::ImageRef<'_>) -> Option<(u32, u32)> {
     for section in image.sections() {
-        if section.characteristics.mem_execute() && contains_bytes(section.name(), b"Pad") {
+        if is_valid_pad_section(&section) {
             return Some((section.virtual_address, section.virtual_size));
         }
     }
@@ -620,12 +642,32 @@ mod tests {
     const TEST_CR3: u64 = 0x0000_0001_AABB_0000;
     const PAD_GPA: u64 = 0x0000_0000_4444_1000;
 
+    const VALID_PAD_CHARS: u32 = SectionCharacteristics::MEM_EXECUTE
+        | SectionCharacteristics::MEM_READ
+        | SectionCharacteristics::MEM_DISCARDABLE
+        | SectionCharacteristics::CNT_UNINIT_DATA;
+
     #[derive(Clone, Copy)]
     struct TestSection {
         short_name: [u8; 8],
         virtual_size: u32,
         virtual_address: u32,
+        size_of_raw_data: u32,
+        pointer_to_raw_data: u32,
         characteristics: u32,
+    }
+
+    impl TestSection {
+        const fn pad(short_name: [u8; 8], virtual_address: u32, virtual_size: u32) -> Self {
+            Self {
+                short_name,
+                virtual_size,
+                virtual_address,
+                size_of_raw_data: 0,
+                pointer_to_raw_data: 0,
+                characteristics: VALID_PAD_CHARS,
+            }
+        }
     }
 
     fn write_u16_le(buf: &mut [u8], off: usize, val: u16) {
@@ -663,6 +705,8 @@ mod tests {
             buf[slot..slot + 8].copy_from_slice(&sec.short_name);
             write_u32_le(&mut buf, slot + 0x08, sec.virtual_size);
             write_u32_le(&mut buf, slot + 0x0C, sec.virtual_address);
+            write_u32_le(&mut buf, slot + 0x10, sec.size_of_raw_data);
+            write_u32_le(&mut buf, slot + 0x14, sec.pointer_to_raw_data);
             write_u32_le(&mut buf, slot + 0x24, sec.characteristics);
         }
 
@@ -768,53 +812,40 @@ mod tests {
 
     #[test]
     fn find_pad_section_enforces_case_sensitive_substring_and_execute_flag() {
-        let exec = SectionCharacteristics::MEM_EXECUTE | SectionCharacteristics::MEM_READ;
-        let rw_no_exec = SectionCharacteristics::MEM_READ | SectionCharacteristics::MEM_WRITE;
+        let valid_pad = VALID_PAD_CHARS;
+        let rw_no_exec = SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_WRITE
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_UNINIT_DATA;
 
         // Rejected set: non-executable "Pad", lowercase "pad", uppercase "PAD", mixed "PaD",
-        // ordinary ".text", and NUL-split "Pa\0d" where `name()` stops at the first NUL.
+        // NUL-split "Pa\0d" where `name()` stops at the first NUL, and zero-RVA "Pad".
         let non_matching_probe = build_pe_probe(
             0x44,
-            0x6000,
+            0x7000,
             &[
                 TestSection {
                     short_name: *b"Pad\0\0\0\0\0",
                     virtual_size: 0x1000,
                     virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
                     characteristics: rw_no_exec,
                 },
-                TestSection {
-                    short_name: *b"pad\0\0\0\0\0",
-                    virtual_size: 0x1000,
-                    virtual_address: 0x2000,
-                    characteristics: exec,
-                },
-                TestSection {
-                    short_name: *b"PAD\0\0\0\0\0",
-                    virtual_size: 0x1000,
-                    virtual_address: 0x3000,
-                    characteristics: exec,
-                },
-                TestSection {
-                    short_name: *b"PaD\0\0\0\0\0",
-                    virtual_size: 0x1000,
-                    virtual_address: 0x4000,
-                    characteristics: exec,
-                },
-                TestSection {
-                    short_name: *b"Pa\0d\0\0\0\0",
-                    virtual_size: 0x1000,
-                    virtual_address: 0x5000,
-                    characteristics: exec,
-                },
+                TestSection::pad(*b"pad\0\0\0\0\0", 0x2000, 0x1000),
+                TestSection::pad(*b"PAD\0\0\0\0\0", 0x3000, 0x1000),
+                TestSection::pad(*b"PaD\0\0\0\0\0", 0x4000, 0x1000),
+                TestSection::pad(*b"Pa\0d\0\0\0\0", 0x5000, 0x1000),
+                TestSection::pad(*b"Pad\0\0\0\0\0", 0x0000, 0x1000),
             ],
         );
         let non_matching_img =
             ImageRef::from_bytes(&non_matching_probe).expect("valid PE probe");
         assert_eq!(find_pad_section(&non_matching_img), None);
 
-        // Positive ordering: skips non-exec "Pad" and lowercase "pad", returns FIRST exec
-        // section whose name contains exact "Pad" (even before another later matching section).
+        // Positive ordering: skips non-exec "Pad" and lowercase "pad", returns FIRST valid
+        // executable/discardable/uninitialized zero-raw section whose name contains exact "Pad"
+        // (even before another later matching section).
         let matching_probe = build_pe_probe(
             0x80,
             0x6000,
@@ -823,44 +854,283 @@ mod tests {
                     short_name: *b"Pad\0\0\0\0\0",
                     virtual_size: 0x0800,
                     virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
                     characteristics: rw_no_exec,
                 },
-                TestSection {
-                    short_name: *b".pad\0\0\0\0",
-                    virtual_size: 0x0900,
-                    virtual_address: 0x2000,
-                    characteristics: exec,
-                },
+                TestSection::pad(*b".pad\0\0\0\0", 0x2000, 0x0900),
                 TestSection {
                     short_name: *b"INITPad\0",
                     virtual_size: 0x0A00,
                     virtual_address: 0x3000,
-                    characteristics: exec,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: valid_pad,
                 },
-                TestSection {
-                    short_name: *b".Pad2\0\0\0",
-                    virtual_size: 0x0B00,
-                    virtual_address: 0x4000,
-                    characteristics: exec,
-                },
+                TestSection::pad(*b".Pad2\0\0\0", 0x4000, 0x0B00),
             ],
         );
         let matching_img = ImageRef::from_bytes(&matching_probe).expect("valid PE probe");
         assert_eq!(find_pad_section(&matching_img), Some((0x3000, 0x0A00)));
 
-        // Non-UTF8 section name bytes still match exact b"Pad" substring.
+        // Non-UTF8 section name bytes still match exact b"Pad" substring when flags/raw size match.
         let non_utf8_probe = build_pe_probe(
             0x80,
             0x3000,
-            &[TestSection {
-                short_name: *b"\xFFPad\xFE\0\0\0",
-                virtual_size: 0x0500,
-                virtual_address: 0x2000,
-                characteristics: exec,
-            }],
+            &[TestSection::pad(*b"\xFFPad\xFE\0\0\0", 0x2000, 0x0500)],
         );
         let non_utf8_img = ImageRef::from_bytes(&non_utf8_probe).expect("valid PE probe");
         assert_eq!(find_pad_section(&non_utf8_img), Some((0x2000, 0x0500)));
+    }
+
+    #[test]
+    fn find_pad_section_rejects_code_or_raw_backed_pad_and_accepts_ntoskrnl_style_pad2() {
+        let code_chars = SectionCharacteristics::MEM_EXECUTE
+            | SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::CNT_CODE;
+        let discardable_code_chars = code_chars | SectionCharacteristics::MEM_DISCARDABLE;
+        let ro_pad1_chars = SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_UNINIT_DATA;
+        let rw_pad3_chars = SectionCharacteristics::MEM_READ
+            | SectionCharacteristics::MEM_WRITE
+            | SectionCharacteristics::MEM_DISCARDABLE
+            | SectionCharacteristics::CNT_UNINIT_DATA;
+
+        // Every individual weakened/code-bearing variant MUST be rejected:
+        let rejected_cases: &[(&str, TestSection)] = &[
+            (
+                "real code section named PadCode (CNT_CODE + SizeOfRawData > 0)",
+                TestSection {
+                    short_name: *b"PadCode\0",
+                    virtual_size: 0x2000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0x2000,
+                    pointer_to_raw_data: 0x0400,
+                    characteristics: code_chars,
+                },
+            ),
+            (
+                "discardable INIT-like code section named INITPad (CNT_CODE + SizeOfRawData > 0)",
+                TestSection {
+                    short_name: *b"INITPad\0",
+                    virtual_size: 0x2000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0x2000,
+                    pointer_to_raw_data: 0x0400,
+                    characteristics: discardable_code_chars,
+                },
+            ),
+            (
+                "plain MEM_EXECUTE|MEM_READ Pad missing CNT_UNINIT_DATA and MEM_DISCARDABLE",
+                TestSection {
+                    short_name: *b"Pad\0\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: SectionCharacteristics::MEM_EXECUTE
+                        | SectionCharacteristics::MEM_READ,
+                },
+            ),
+            (
+                "uninitialized executable Pad missing MEM_DISCARDABLE",
+                TestSection {
+                    short_name: *b"Pad2\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: SectionCharacteristics::MEM_EXECUTE
+                        | SectionCharacteristics::MEM_READ
+                        | SectionCharacteristics::CNT_UNINIT_DATA,
+                },
+            ),
+            (
+                "discardable executable Pad missing CNT_UNINIT_DATA",
+                TestSection {
+                    short_name: *b"Pad2\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: SectionCharacteristics::MEM_EXECUTE
+                        | SectionCharacteristics::MEM_READ
+                        | SectionCharacteristics::MEM_DISCARDABLE,
+                },
+            ),
+            (
+                "Pad with non-zero SizeOfRawData despite valid characteristics",
+                TestSection {
+                    short_name: *b"Pad2\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0x0200,
+                    pointer_to_raw_data: 0x0400,
+                    characteristics: VALID_PAD_CHARS,
+                },
+            ),
+            (
+                "zero-raw Pad with CNT_CODE also set",
+                TestSection {
+                    short_name: *b"Pad2\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: VALID_PAD_CHARS | SectionCharacteristics::CNT_CODE,
+                },
+            ),
+            (
+                "zero-raw Pad with CNT_INIT_DATA also set",
+                TestSection {
+                    short_name: *b"Pad2\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: VALID_PAD_CHARS | SectionCharacteristics::CNT_INIT_DATA,
+                },
+            ),
+            (
+                "non-executable Pad1 (MEM_READ | MEM_DISCARDABLE | CNT_UNINIT_DATA)",
+                TestSection {
+                    short_name: *b"Pad1\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: ro_pad1_chars,
+                },
+            ),
+            (
+                "non-executable Pad3 (MEM_READ | MEM_WRITE | MEM_DISCARDABLE | CNT_UNINIT_DATA)",
+                TestSection {
+                    short_name: *b"Pad3\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: rw_pad3_chars,
+                },
+            ),
+        ];
+
+        for (label, section) in rejected_cases {
+            let probe = build_pe_probe(0x80, 0x4000, &[*section]);
+            let img = ImageRef::from_bytes(&probe).expect("valid synthetic PE");
+            assert_eq!(
+                find_pad_section(&img),
+                None,
+                "must reject synthetic section: {label}"
+            );
+        }
+
+        // Realistic Windows 11 ntoskrnl.exe section sequence: skips Pad1 (non-exec), real code
+        // `.text` and a code section containing "Pad" (`PadCode`), skips `INIT` (discardable code),
+        // and selects `Pad2` (`SizeOfRawData=0`, `Chars=0x6200_0080`), ignoring later `Pad3`.
+        let ntos_like_probe = build_pe_probe(
+            0x80,
+            0x9000,
+            &[
+                TestSection {
+                    short_name: *b"Pad1\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x1000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: ro_pad1_chars,
+                },
+                TestSection {
+                    short_name: *b".text\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x2000,
+                    size_of_raw_data: 0x1000,
+                    pointer_to_raw_data: 0x0400,
+                    characteristics: code_chars,
+                },
+                TestSection {
+                    short_name: *b"PadCode\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x3000,
+                    size_of_raw_data: 0x1000,
+                    pointer_to_raw_data: 0x1400,
+                    characteristics: discardable_code_chars,
+                },
+                TestSection {
+                    short_name: *b"INIT\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x4000,
+                    size_of_raw_data: 0x1000,
+                    pointer_to_raw_data: 0x2400,
+                    characteristics: discardable_code_chars,
+                },
+                TestSection {
+                    short_name: *b"Pad2\0\0\0\0",
+                    virtual_size: 0x2000,
+                    virtual_address: 0x5000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: 0x6200_0080,
+                },
+                TestSection {
+                    short_name: *b"Pad3\0\0\0\0",
+                    virtual_size: 0x1000,
+                    virtual_address: 0x7000,
+                    size_of_raw_data: 0,
+                    pointer_to_raw_data: 0,
+                    characteristics: rw_pad3_chars,
+                },
+            ],
+        );
+        let ntos_like_img = ImageRef::from_bytes(&ntos_like_probe).expect("valid ntos-like PE");
+        assert_eq!(find_pad_section(&ntos_like_img), Some((0x5000, 0x2000)));
+
+        // Non-paged variant (e.g., hvix64/hvax64 `Pad2` with `0x6A00_0080`) is also accepted.
+        let nonpaged_pad_probe = build_pe_probe(
+            0x80,
+            0x4000,
+            &[TestSection {
+                short_name: *b"Pad2\0\0\0\0",
+                virtual_size: 0x1000,
+                virtual_address: 0x2000,
+                size_of_raw_data: 0,
+                pointer_to_raw_data: 0,
+                characteristics: 0x6A00_0080,
+            }],
+        );
+        let nonpaged_img = ImageRef::from_bytes(&nonpaged_pad_probe).expect("valid PE");
+        assert_eq!(find_pad_section(&nonpaged_img), Some((0x2000, 0x1000)));
+
+        // End-to-end `HookArena::init_with` rejects an image whose only "Pad" section is real code
+        // without calling `create_shadow`.
+        let code_only_pad = build_pe_probe(
+            0x80,
+            0x3000,
+            &[TestSection {
+                short_name: *b"PadCode\0",
+                virtual_size: 0x1000,
+                virtual_address: 0x1000,
+                size_of_raw_data: 0x1000,
+                pointer_to_raw_data: 0x0400,
+                characteristics: discardable_code_chars,
+            }],
+        );
+        let kernel = make_kernel_with_ntos(NTOS_BASE, 0x3000);
+        let mut arena = HookArena::new();
+        assert!(!arena.init_with(
+            &kernel,
+            |va, out| {
+                if va == NTOS_BASE {
+                    out.copy_from_slice(&code_only_pad);
+                }
+                true
+            },
+            |_cr3, _va, _off, _patch| {
+                panic!("create_shadow must not run when only code-bearing Pad section exists")
+            },
+        ));
+        assert!(!arena.is_initialized());
     }
 
     #[test]
@@ -894,7 +1164,9 @@ mod tests {
                 short_name: *b".text\0\0\0",
                 virtual_size: 0x1000,
                 virtual_address: 0x1000,
-                characteristics: exec,
+                size_of_raw_data: 0x1000,
+                pointer_to_raw_data: 0x0400,
+                characteristics: exec | SectionCharacteristics::CNT_CODE,
             }],
         );
         assert!(!arena.init_with(
@@ -915,12 +1187,7 @@ mod tests {
         let big_pad = build_pe_probe(
             0x80,
             0x5000,
-            &[TestSection {
-                short_name: *b"Pad\0\0\0\0\0",
-                virtual_size: 0x2000,
-                virtual_address: 0x2000,
-                characteristics: exec,
-            }],
+            &[TestSection::pad(*b"Pad\0\0\0\0\0", 0x2000, 0x2000)],
         );
         assert!(!arena.init_with(
             &kernel,
@@ -941,12 +1208,7 @@ mod tests {
         let overflow_pad = build_pe_probe(
             0x80,
             0x1000,
-            &[TestSection {
-                short_name: *b"Pad\0\0\0\0\0",
-                virtual_size: 0,
-                virtual_address: 0x2000,
-                characteristics: exec,
-            }],
+            &[TestSection::pad(*b"Pad\0\0\0\0\0", 0x2000, 0)],
         );
         let overflow_read_called = Cell::new(false);
         assert!(!arena.init_with(
@@ -1008,12 +1270,7 @@ mod tests {
         let small_pad = build_pe_probe(
             0x80,
             0x3000,
-            &[TestSection {
-                short_name: *b"Pad\0\0\0\0\0",
-                virtual_size: 0x0180,
-                virtual_address: 0x1000,
-                characteristics: exec,
-            }],
+            &[TestSection::pad(*b"Pad\0\0\0\0\0", 0x1000, 0x0180)],
         );
         let mut small_arena = HookArena::new();
         assert!(small_arena.ensure_init_with(
@@ -1034,12 +1291,7 @@ mod tests {
         let zero_pad = build_pe_probe(
             0x80,
             0x2000,
-            &[TestSection {
-                short_name: *b"Pad\0\0\0\0\0",
-                virtual_size: 0,
-                virtual_address: 0x1000,
-                characteristics: exec,
-            }],
+            &[TestSection::pad(*b"Pad\0\0\0\0\0", 0x1000, 0)],
         );
         let mut zero_arena = HookArena::new();
         assert!(zero_arena.init_with(
@@ -1353,17 +1605,11 @@ mod tests {
 
     #[test]
     fn init_with_rejects_reinit_preserving_live_shadow_and_slots() {
-        let exec = SectionCharacteristics::MEM_EXECUTE | SectionCharacteristics::MEM_READ;
         let kernel = make_kernel_with_ntos(NTOS_BASE, 0x5000);
         let pad_img = build_pe_probe(
             0x80,
             0x5000,
-            &[TestSection {
-                short_name: *b"Pad\0\0\0\0\0",
-                virtual_size: 0x0400,
-                virtual_address: 0x2000,
-                characteristics: exec,
-            }],
+            &[TestSection::pad(*b"Pad\0\0\0\0\0", 0x2000, 0x0400)],
         );
 
         let events: Rc<RefCell<Vec<(&'static str, u64)>>> = Rc::new(RefCell::new(Vec::new()));

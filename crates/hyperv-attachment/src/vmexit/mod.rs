@@ -14,7 +14,9 @@
 //! - [`detour`] preserves reference `vmexit.cpp:41-55` ordering while gating the 16-GPR snapshot
 //!   on exit reasons that inspect or write back guest registers:
 //!   1. [`first::handle`] (3-state `Acquire`/`Release` spinning barrier, §5 #4)
-//!   2. [`crate::vcpu::mark_curr_active`] (sets per-vCPU `active` flag on first VMEXIT)
+//!   2. Resolve current vCPU once via [`crate::vcpu::try_curr`] and mark it active via
+//!      [`crate::vcpu::Vcpu::mark_active`] (sets per-vCPU `active` flag on first VMEXIT; single
+//!      `Relaxed` load once active)
 //!   3. [`first::handle_non_bsp`] (one-time global `slat::hook::hide_heap` + shootdown on first
 //!      non-BSP exit)
 //!   4. Read normalized [`ExitReason`] via [`crate::arch::exit_reason`]
@@ -28,8 +30,15 @@
 //!      [`crate::arch::set_guest_regs`] while preserving Hyper-V's RIP advance. On non-NMI exits
 //!      (`Cpuid` unhandled, `SlatViolation`, and `Unknown` only—never `Nmi`), invoke lock-free
 //!      [`hypercall::observe_cpl0_cr3_if_armed`] (fast-path single `Acquire` load when disarmed)
-//!   8. On a newly activated vCPU's first VMEXIT, call [`crate::slat::hook::cache::catch_up_curr`]
-//!      to flush and acknowledge any shootdown epoch that occurred while the vCPU was inactive
+//!   8. Post-dispatch SLAT flush catch-up / missed-NMI drain:
+//!      - If `newly_active`, call [`crate::slat::hook::cache::catch_up_curr`] to flush and
+//!        acknowledge any shootdown epoch that occurred while the vCPU was inactive.
+//!      - Otherwise, on any non-NMI VMEXIT (`Cpuid`, `SlatViolation`, `Unknown`), check the
+//!        current vCPU's `flush_needed` flag with a single read-only `Ordering::Relaxed` load
+//!        (same 64-byte cache line as `active`, zero atomic RMWs or writes on the common `false`
+//!        path) and, if `true`, call lock-free [`crate::slat::hook::cache::handle`] so AMD
+//!        host-mode NMIs dropped by `hvax64` (and any missed Intel NMI) still flush on the next
+//!        VMEXIT.
 //!   9. Return `orig_handler`'s `u64` result unchanged.
 //! - **Not host-IDT NMI-safe:** [`detour`] invokes [`first::handle`], [`first::handle_non_bsp`],
 //!   [`hypercall::handle`], and [`crate::slat::violation::handle`], which may acquire Lock Levels
@@ -42,6 +51,7 @@ pub mod hypercall;
 use crate::arch::{self, exit_reason::ExitReason};
 use crate::intr::nmi;
 use crate::slat::violation;
+use crate::vcpu::Vcpu;
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use shared::boot_info::BootInfo;
@@ -228,18 +238,27 @@ pub unsafe fn handle_vmexit(regs: &mut GuestRegs) -> bool {
     )
 }
 
-/// Injectable core of [`detour`] (`vmexit.cpp:41-55`, gated `guest_regs` snapshot).
+/// Injectable core of [`detour`] (`vmexit.cpp:41-55`, gated `guest_regs` snapshot + pending-flush
+/// drain on non-NMI exits).
 ///
 /// Reads the normalized [`ExitReason`] before calling `orig_handler` and only snapshots pre-exit
 /// guest registers on exit reasons whose handling path inspects or writes back [`GuestRegs`]
 /// (`ExitReason::Cpuid` and `ExitReason::SlatViolation`). `ExitReason::Nmi` (whose handler is
 /// register-independent and never writes back) and `ExitReason::Unknown` skip `arch::guest_regs`
 /// completely.
+///
+/// After exit dispatch:
+/// - If this VMEXIT activated the current vCPU (`newly_active`), invokes `catch_up_flush`.
+/// - Otherwise, on any non-NMI exit (`!matches!(reason, ExitReason::Nmi)`), reads the already-
+///   resolved vCPU's `flush_needed` with a single `Ordering::Relaxed` load (same 64-byte cache
+///   line as `active`; zero atomic RMWs or writes when `false`) and calls `handle_pending_flush`
+///   if `true`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn detour_with<
+    'a,
     FFirst,
-    FMarkActive,
+    FTryCurr,
     FNonBsp,
     FReason,
     FGetRegs,
@@ -250,13 +269,14 @@ fn detour_with<
     FSetRegs,
     FObserveCr3,
     FCatchUp,
+    FHandleFlush,
 >(
     a1: u64,
     a2: u64,
     a3: u64,
     a4: u64,
     first_handle: FFirst,
-    mark_vcpu_active: FMarkActive,
+    try_curr_vcpu: FTryCurr,
     first_handle_non_bsp: FNonBsp,
     read_exit_reason: FReason,
     get_guest_regs: FGetRegs,
@@ -267,10 +287,11 @@ fn detour_with<
     set_guest_regs: FSetRegs,
     observe_cpl0_cr3: FObserveCr3,
     catch_up_flush: FCatchUp,
+    handle_pending_flush: FHandleFlush,
 ) -> u64
 where
     FFirst: FnOnce(),
-    FMarkActive: FnOnce() -> bool,
+    FTryCurr: FnOnce() -> Option<&'a Vcpu>,
     FNonBsp: FnOnce(),
     FReason: FnOnce() -> ExitReason,
     FGetRegs: FnOnce(u64, u64) -> GuestRegs,
@@ -281,12 +302,16 @@ where
     FSetRegs: FnOnce(u64, u64, &GuestRegs),
     FObserveCr3: FnOnce(),
     FCatchUp: FnOnce(),
+    FHandleFlush: FnOnce(),
 {
     first_handle();
-    let newly_active = mark_vcpu_active();
+    let curr_cpu = try_curr_vcpu();
+    let newly_active = curr_cpu.is_some_and(Vcpu::mark_active);
     first_handle_non_bsp();
 
-    let ret = match read_exit_reason() {
+    let reason = read_exit_reason();
+    let is_nmi = matches!(reason, ExitReason::Nmi);
+    let ret = match reason {
         ExitReason::Cpuid => {
             let mut regs = get_guest_regs(a1, a2);
             let ret = orig_handler(a1, a2, a3, a4);
@@ -320,6 +345,8 @@ where
 
     if newly_active {
         catch_up_flush();
+    } else if !is_nmi && curr_cpu.is_some_and(|cpu| cpu.flush_needed.load(Ordering::Relaxed)) {
+        handle_pending_flush();
     }
 
     ret
@@ -328,8 +355,9 @@ where
 /// Primary Ring -1 VMEXIT detour installed by `uefi-boot` in place of Hyper-V's VMEXIT handler.
 ///
 /// Mirrors `vmexit::detour` in `reference-hyper-reV/hyperv-attachment/src/vmexit/vmexit.cpp` with
-/// exit-reason-gated register snapshots:
-/// 1. Runs [`first::handle`] and [`first::handle_non_bsp`].
+/// exit-reason-gated register snapshots and missed-NMI SLAT flush draining:
+/// 1. Runs [`first::handle`], resolves the current vCPU once via [`crate::vcpu::try_curr`] to
+///    mark it active (`Vcpu::mark_active`), and runs [`first::handle_non_bsp`].
 /// 2. Reads normalized [`ExitReason`] (`arch::exit_reason()`).
 /// 3. On [`ExitReason::Cpuid`] and [`ExitReason::SlatViolation`], snapshots pre-exit guest GPRs
 ///    (`arch::guest_regs(a1, a2)`) **before** Hyper-V runs; skips the snapshot on
@@ -340,7 +368,11 @@ where
 ///    pre-exit snapshot back via `arch::set_guest_regs(a1, a2, &regs)` (preserving Hyper-V's RIP
 ///    advance). On non-NMI exits (`Cpuid` unhandled, `SlatViolation`, `Unknown`—never `Nmi`),
 ///    runs lock-free [`hypercall::observe_cpl0_cr3_if_armed`].
-/// 6. Returns Hyper-V's original handler return value unchanged.
+/// 6. If the vCPU transitioned `active: false -> true`, runs [`crate::slat::hook::cache::catch_up_curr`];
+///    otherwise, on any non-NMI exit, checks `curr_cpu.flush_needed` with a single `Relaxed` load
+///    (same cache line as `active`, zero atomic RMWs/writes on the common `false` path) and calls
+///    lock-free [`crate::slat::hook::cache::handle`] if `true`.
+/// 7. Returns Hyper-V's original handler return value unchanged.
 ///
 /// # Safety
 /// - Must execute on x86-64 hardware (unavailable under Miri) in Ring -1 VMX root / SVM host
@@ -349,9 +381,11 @@ where
 /// - Must **not** be invoked from host IDT NMI context or while holding any attachment lock.
 /// - `(a1, a2, a3, a4)` must satisfy Hyper-V's VMEXIT handler ABI as well as
 ///   [`crate::arch::guest_regs`] and [`crate::arch::set_guest_regs`] context-slot preconditions;
-///   all forwarded preconditions of [`first::handle`], [`first::handle_non_bsp`],
-///   [`crate::arch::exit_reason`], [`call_orig_handler`], [`hypercall::handle`],
-///   [`crate::slat::violation::handle`], and [`crate::intr::nmi::process`] must hold.
+///   all forwarded preconditions of [`first::handle`], [`crate::vcpu::try_curr`],
+///   [`first::handle_non_bsp`], [`crate::arch::exit_reason`], [`call_orig_handler`],
+///   [`hypercall::handle`], [`crate::slat::violation::handle`], [`crate::intr::nmi::process`],
+///   [`crate::slat::hook::cache::catch_up_curr`], and [`crate::slat::hook::cache::handle`] must
+///   hold.
 pub unsafe extern "win64" fn detour(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
     detour_with(
         a1,
@@ -364,9 +398,9 @@ pub unsafe extern "win64" fn detour(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             unsafe { first::handle() };
         },
         || {
-            // SAFETY: Caller guarantees `vcpu::init` completed and upholds `vcpu::mark_curr_active`
-            // `GS` hardware preconditions.
-            unsafe { crate::vcpu::mark_curr_active() }
+            // SAFETY: Caller guarantees `vcpu::init` completed and upholds `vcpu::try_curr` `GS`
+            // hardware preconditions.
+            unsafe { crate::vcpu::try_curr() }
         },
         || {
             // SAFETY: `first::handle()` just completed on this logical processor; caller upholds
@@ -418,6 +452,13 @@ pub unsafe extern "win64" fn detour(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
             // caller guarantees Ring -1 context after `vcpu::init` and `arch::init` with valid `GS`
             // and SLAT flush preconditions.
             unsafe { crate::slat::hook::cache::catch_up_curr() };
+        },
+        || {
+            // SAFETY: Runs strictly after `orig_handler` on an already-active vCPU's non-NMI
+            // VMEXIT when `flush_needed` was observed `true`; `cache::handle()` is lock-free,
+            // allocation-free, VMCS-free, and epoch-safe, and caller guarantees Ring -1 context
+            // after `vcpu::init` and `arch::init` with valid `GS` and SLAT flush preconditions.
+            unsafe { crate::slat::hook::cache::handle() };
         },
     )
 }
@@ -496,7 +537,10 @@ mod tests {
     use super::test_support::with_clean_vmexit_globals;
     use super::*;
     use crate::arch::defs::PhysAddr;
-    use core::cell::{Cell, RefCell};
+    use crate::slat::hook::cache;
+    use crate::vcpu;
+    use core::cell::{Cell, RefCell, UnsafeCell};
+    use core::sync::atomic::{AtomicBool, AtomicU64};
     use ia32::cr::Cr3;
     use shared::boot_info::PhysRange;
     use shared::hypercall::{
@@ -504,6 +548,12 @@ mod tests {
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::vec::Vec;
+
+    fn active_vcpu() -> Vcpu {
+        let cpu = Vcpu::new();
+        assert!(cpu.mark_active());
+        cpu
+    }
 
     unsafe extern "win64" fn mock_orig_handler(a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
         a1.wrapping_mul(3)
@@ -782,6 +832,7 @@ mod tests {
             ..pre_exit
         };
 
+        let cpu = active_vcpu();
         let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
         let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
         let observed_get_args = Cell::new((0u64, 0u64));
@@ -797,8 +848,8 @@ mod tests {
                 events.borrow_mut().push("first::handle");
             },
             || {
-                events.borrow_mut().push("vcpu::mark_curr_active");
-                false
+                events.borrow_mut().push("vcpu::try_curr");
+                Some(&cpu)
             },
             || {
                 events.borrow_mut().push("first::handle_non_bsp");
@@ -835,6 +886,7 @@ mod tests {
             },
             || panic!("observe_cpl0_cr3 must not run on handled hypercall Cpuid"),
             || panic!("catch_up_flush must not run when already active"),
+            || panic!("handle_pending_flush must not run when flush_needed is false"),
         );
 
         assert_eq!(ret, 0xCAFE_BABE_1234_5678);
@@ -842,7 +894,7 @@ mod tests {
             events.borrow().as_slice(),
             &[
                 "first::handle",
-                "vcpu::mark_curr_active",
+                "vcpu::try_curr",
                 "first::handle_non_bsp",
                 "arch::exit_reason",
                 "arch::guest_regs",
@@ -875,6 +927,7 @@ mod tests {
                     ..pre_exit
                 };
 
+                let cpu = active_vcpu();
                 let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
                 let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
 
@@ -887,8 +940,8 @@ mod tests {
                         events.borrow_mut().push("first::handle");
                     },
                     || {
-                        events.borrow_mut().push("vcpu::mark_curr_active");
-                        false
+                        events.borrow_mut().push("vcpu::try_curr");
+                        Some(&cpu)
                     },
                     || {
                         events.borrow_mut().push("first::handle_non_bsp");
@@ -920,6 +973,7 @@ mod tests {
                         events.borrow_mut().push("observe_cpl0_cr3");
                     },
                     || panic!("catch_up_flush must not run when already active"),
+                    || panic!("handle_pending_flush must not run when flush_needed is false"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -927,7 +981,7 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
-                        "vcpu::mark_curr_active",
+                        "vcpu::try_curr",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "arch::guest_regs",
@@ -947,6 +1001,7 @@ mod tests {
                     rax: 0x4444,
                     ..pre_exit
                 };
+                let cpu = active_vcpu();
                 let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
                 let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
 
@@ -959,8 +1014,8 @@ mod tests {
                         events.borrow_mut().push("first::handle");
                     },
                     || {
-                        events.borrow_mut().push("vcpu::mark_curr_active");
-                        false
+                        events.borrow_mut().push("vcpu::try_curr");
+                        Some(&cpu)
                     },
                     || {
                         events.borrow_mut().push("first::handle_non_bsp");
@@ -991,6 +1046,7 @@ mod tests {
                         events.borrow_mut().push("observe_cpl0_cr3");
                     },
                     || panic!("catch_up_flush must not run when already active"),
+                    || panic!("handle_pending_flush must not run when flush_needed is false"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -998,7 +1054,7 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
-                        "vcpu::mark_curr_active",
+                        "vcpu::try_curr",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "arch::guest_regs",
@@ -1019,6 +1075,7 @@ mod tests {
             //    `arch::guest_regs` or `arch::set_guest_regs`, while forwarding all 4 arguments
             //    to `orig_handler` and returning its result verbatim.
             {
+                let cpu = active_vcpu();
                 let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
                 let observed_orig_args = Cell::new((0u64, 0u64, 0u64, 0u64));
                 let guest_regs_calls = Cell::new(0usize);
@@ -1038,8 +1095,8 @@ mod tests {
                         events.borrow_mut().push("first::handle");
                     },
                     || {
-                        events.borrow_mut().push("vcpu::mark_curr_active");
-                        false
+                        events.borrow_mut().push("vcpu::try_curr");
+                        Some(&cpu)
                     },
                     || {
                         events.borrow_mut().push("first::handle_non_bsp");
@@ -1069,6 +1126,7 @@ mod tests {
                         events.borrow_mut().push("observe_cpl0_cr3");
                     },
                     || panic!("catch_up_flush must not run when already active"),
+                    || panic!("handle_pending_flush must not run when flush_needed is false"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -1080,7 +1138,7 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
-                        "vcpu::mark_curr_active",
+                        "vcpu::try_curr",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "orig_handler",
@@ -1093,6 +1151,7 @@ mod tests {
             //    skip `arch::guest_regs` and `arch::set_guest_regs` while invoking `orig_handler`
             //    followed by `intr::nmi::process`.
             {
+                let cpu = active_vcpu();
                 let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
                 let observed_orig_args = Cell::new((0u64, 0u64, 0u64, 0u64));
                 let guest_regs_calls = Cell::new(0usize);
@@ -1108,8 +1167,8 @@ mod tests {
                         events.borrow_mut().push("first::handle");
                     },
                     || {
-                        events.borrow_mut().push("vcpu::mark_curr_active");
-                        false
+                        events.borrow_mut().push("vcpu::try_curr");
+                        Some(&cpu)
                     },
                     || {
                         events.borrow_mut().push("first::handle_non_bsp");
@@ -1139,6 +1198,7 @@ mod tests {
                     },
                     || panic!("observe_cpl0_cr3 must NEVER be called on ExitReason::Nmi"),
                     || panic!("catch_up_flush must not run when already active"),
+                    || panic!("handle_pending_flush must not run on ExitReason::Nmi"),
                 );
 
                 assert_eq!(ret, orig_ret);
@@ -1150,7 +1210,7 @@ mod tests {
                     events.borrow().as_slice(),
                     &[
                         "first::handle",
-                        "vcpu::mark_curr_active",
+                        "vcpu::try_curr",
                         "first::handle_non_bsp",
                         "arch::exit_reason",
                         "orig_handler",
@@ -1244,6 +1304,7 @@ mod tests {
 
         // Case A: Authenticated `HcType::Test` hypercall over `ExitReason::Cpuid`.
         {
+            let cpu = active_vcpu();
             let pre_exit = sample_regs(0xDEAD, HcInfo::new(HcType::Test, TEST_KEY).raw());
             let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
             let snapshots = Cell::new(0usize);
@@ -1255,7 +1316,7 @@ mod tests {
                 3,
                 4,
                 || {},
-                || false,
+                || Some(&cpu),
                 || {},
                 || ExitReason::Cpuid,
                 |_, _| {
@@ -1278,7 +1339,8 @@ mod tests {
                     *hv_context.borrow_mut() = *regs;
                 },
                 || panic!("observe_cpl0_cr3 must not run on handled hypercall Cpuid"),
-                || {},
+                || panic!("catch_up_flush must not run when already active"),
+                || panic!("handle_pending_flush must not run when flush_needed is false"),
             );
 
             assert_eq!(ret, 0x55);
@@ -1291,6 +1353,7 @@ mod tests {
 
         // Case B: Unauthenticated `CPUID` leaves Hyper-V's output untouched and invokes observe.
         {
+            let cpu = active_vcpu();
             let pre_exit = sample_regs(0x0, HcInfo::new(HcType::Test, TEST_KEY ^ 1).raw());
             let hv_after = GuestRegs {
                 rax: 0x1111,
@@ -1310,7 +1373,7 @@ mod tests {
                 3,
                 4,
                 || {},
-                || false,
+                || Some(&cpu),
                 || {},
                 || ExitReason::Cpuid,
                 |_, _| {
@@ -1333,7 +1396,8 @@ mod tests {
                 || {
                     observes.set(observes.get() + 1);
                 },
-                || {},
+                || panic!("catch_up_flush must not run when already active"),
+                || panic!("handle_pending_flush must not run when flush_needed is false"),
             );
 
             assert_eq!(ret, 0x66);
@@ -1346,6 +1410,7 @@ mod tests {
         // Case C: `ExitReason::Nmi` invokes NMI handler without snapshotting, writing back regs,
         // or calling `observe_cpl0_cr3`.
         {
+            let cpu = active_vcpu();
             let nmi_calls = Cell::new(0usize);
             let writebacks = Cell::new(0usize);
 
@@ -1355,7 +1420,7 @@ mod tests {
                 3,
                 4,
                 || {},
-                || false,
+                || Some(&cpu),
                 || {},
                 || ExitReason::Nmi,
                 |_, _| panic!("guest_regs must not run on Nmi"),
@@ -1367,7 +1432,8 @@ mod tests {
                     writebacks.set(writebacks.get() + 1);
                 },
                 || panic!("observe_cpl0_cr3 must NEVER run on Nmi"),
-                || {},
+                || panic!("catch_up_flush must not run when already active"),
+                || panic!("handle_pending_flush must not run on Nmi"),
             );
 
             assert_eq!(ret, 0x77);
@@ -1378,6 +1444,7 @@ mod tests {
         // Case D: Handled `ExitReason::SlatViolation` writes back pre-exit `regs` (`vmexit.cpp:51-52`)
         // and runs `observe_cpl0_cr3`.
         {
+            let cpu = active_vcpu();
             let pre_exit = sample_regs(0x99, 0xAA);
             let hv_context: RefCell<GuestRegs> = RefCell::new(pre_exit);
             let snapshots = Cell::new(0usize);
@@ -1390,7 +1457,7 @@ mod tests {
                 3,
                 4,
                 || {},
-                || false,
+                || Some(&cpu),
                 || {},
                 || ExitReason::SlatViolation,
                 |_, _| {
@@ -1411,7 +1478,8 @@ mod tests {
                 || {
                     observes.set(observes.get() + 1);
                 },
-                || {},
+                || panic!("catch_up_flush must not run when already active"),
+                || panic!("handle_pending_flush must not run when flush_needed is false"),
             );
 
             assert_eq!(ret, 0x88);
@@ -1424,6 +1492,7 @@ mod tests {
         // Case E: Invalid `HcType::MemRead` makes zero memory-op backend calls (`PanicBackend`)
         // and returns `true` so `detour_with` writes the acknowledged `MemOpResponse` back into `rax`.
         {
+            let cpu = active_vcpu();
             let mut pre_exit = sample_regs(0xDEAD, HcInfo::new(HcType::MemRead, TEST_KEY).raw());
             pre_exit.r10 = 0; // zero length -> InvalidLength
             pre_exit.r11 = 0; // valid flags
@@ -1437,7 +1506,7 @@ mod tests {
                 3,
                 4,
                 || {},
-                || false,
+                || Some(&cpu),
                 || {},
                 || ExitReason::Cpuid,
                 |_, _| {
@@ -1459,7 +1528,8 @@ mod tests {
                     *hv_context.borrow_mut() = *regs;
                 },
                 || panic!("observe_cpl0_cr3 must not run on handled hypercall Cpuid"),
-                || {},
+                || panic!("catch_up_flush must not run when already active"),
+                || panic!("handle_pending_flush must not run when flush_needed is false"),
             );
 
             assert_eq!(ret, 0x99);
@@ -1473,6 +1543,7 @@ mod tests {
         // Case F: `ExitReason::Unknown` skips `guest_regs`, all attachment sub-handlers, and
         // `set_guest_regs`, invokes `observe_cpl0_cr3`, and returns Hyper-V's result untouched.
         {
+            let cpu = active_vcpu();
             let hv_after = sample_regs(0xCAFE, 0xBABE);
             let hv_context: RefCell<GuestRegs> = RefCell::new(sample_regs(0x1, 0x2));
             let writebacks = Cell::new(0usize);
@@ -1484,7 +1555,7 @@ mod tests {
                 3,
                 4,
                 || {},
-                || false,
+                || Some(&cpu),
                 || {},
                 || ExitReason::Unknown,
                 |_, _| panic!("guest_regs must not run on Unknown"),
@@ -1501,7 +1572,8 @@ mod tests {
                 || {
                     observes.set(observes.get() + 1);
                 },
-                || {},
+                || panic!("catch_up_flush must not run when already active"),
+                || panic!("handle_pending_flush must not run when flush_needed is false"),
             );
 
             assert_eq!(ret, 0xAA);
@@ -1524,8 +1596,8 @@ mod tests {
             4,
             || events.borrow_mut().push("first::handle"),
             || {
-                events.borrow_mut().push("mark_active");
-                cpu.mark_active()
+                events.borrow_mut().push("try_curr");
+                Some(&cpu)
             },
             || {
                 assert!(
@@ -1549,6 +1621,7 @@ mod tests {
             |_, _, _| panic!("set_guest_regs must not run on Unknown"),
             || events.borrow_mut().push("observe_cpl0_cr3"),
             || events.borrow_mut().push("catch_up_flush"),
+            || panic!("handle_pending_flush must not run when newly_active"),
         );
 
         assert_eq!(ret1, 0x42);
@@ -1557,7 +1630,7 @@ mod tests {
             events.borrow().as_slice(),
             &[
                 "first::handle",
-                "mark_active",
+                "try_curr",
                 "first::handle_non_bsp",
                 "exit_reason",
                 "orig_handler",
@@ -1566,7 +1639,8 @@ mod tests {
             ]
         );
 
-        // Second VMEXIT on the same vCPU sees `mark_active() == false` and skips `catch_up_flush`.
+        // Second VMEXIT on the same vCPU sees `mark_active() == false` and `flush_needed == false`,
+        // skipping both `catch_up_flush` and `handle_pending_flush`.
         events.borrow_mut().clear();
         let ret2 = detour_with(
             1,
@@ -1575,8 +1649,8 @@ mod tests {
             4,
             || events.borrow_mut().push("first::handle"),
             || {
-                events.borrow_mut().push("mark_active");
-                cpu.mark_active()
+                events.borrow_mut().push("try_curr");
+                Some(&cpu)
             },
             || events.borrow_mut().push("first::handle_non_bsp"),
             || {
@@ -1594,6 +1668,7 @@ mod tests {
             |_, _, _| panic!("set_guest_regs must not run on Unknown"),
             || events.borrow_mut().push("observe_cpl0_cr3"),
             || panic!("catch_up_flush must not run on subsequent VMEXITs"),
+            || panic!("handle_pending_flush must not run when flush_needed is false"),
         );
 
         assert_eq!(ret2, 0x43);
@@ -1601,12 +1676,466 @@ mod tests {
             events.borrow().as_slice(),
             &[
                 "first::handle",
-                "mark_active",
+                "try_curr",
                 "first::handle_non_bsp",
                 "exit_reason",
                 "orig_handler",
                 "observe_cpl0_cr3",
             ]
         );
+    }
+
+    #[test]
+    fn detour_active_vcpu_drains_pending_flush_on_all_non_nmi_exits() {
+        #[derive(Clone, Copy)]
+        enum NonNmiCase {
+            UnknownPreSet,
+            UnknownSetDuringOrig,
+            CpuidHandled,
+            CpuidUnhandled,
+            SlatHandled,
+            SlatUnhandled,
+        }
+
+        let cases = [
+            (NonNmiCase::UnknownPreSet, 0x1001u64),
+            (NonNmiCase::UnknownSetDuringOrig, 0x1002u64),
+            (NonNmiCase::CpuidHandled, 0x1003u64),
+            (NonNmiCase::CpuidUnhandled, 0x1004u64),
+            (NonNmiCase::SlatHandled, 0x1005u64),
+            (NonNmiCase::SlatUnhandled, 0x1006u64),
+        ];
+
+        let epoch = AtomicU64::new(0);
+        let cpu = active_vcpu();
+
+        for (step, (case, orig_ret)) in cases.into_iter().enumerate() {
+            let target_epoch = (step as u64) + 1;
+            let pre_set = !matches!(case, NonNmiCase::UnknownSetDuringOrig);
+            if pre_set {
+                epoch.store(target_epoch, Ordering::SeqCst);
+                cpu.flush_needed.store(true, Ordering::Release);
+            }
+
+            let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+            let flushes = Cell::new(0usize);
+            cache::reset_handle_swap_count();
+
+            let reason = match case {
+                NonNmiCase::UnknownPreSet | NonNmiCase::UnknownSetDuringOrig => ExitReason::Unknown,
+                NonNmiCase::CpuidHandled | NonNmiCase::CpuidUnhandled => ExitReason::Cpuid,
+                NonNmiCase::SlatHandled | NonNmiCase::SlatUnhandled => ExitReason::SlatViolation,
+            };
+
+            let ret = detour_with(
+                1,
+                2,
+                3,
+                4,
+                || events.borrow_mut().push("first::handle"),
+                || {
+                    events.borrow_mut().push("try_curr");
+                    Some(&cpu)
+                },
+                || events.borrow_mut().push("first::handle_non_bsp"),
+                || {
+                    events.borrow_mut().push("exit_reason");
+                    reason
+                },
+                |_, _| {
+                    events.borrow_mut().push("guest_regs");
+                    sample_regs(0x11, 0x22)
+                },
+                |_, _, _, _| {
+                    events.borrow_mut().push("orig_handler");
+                    if !pre_set {
+                        // Simulate a concurrent shootdown whose host-mode NMI is dropped by AMD
+                        // `hvax64` while `orig_handler` is executing.
+                        epoch.store(target_epoch, Ordering::SeqCst);
+                        cpu.flush_needed.store(true, Ordering::Release);
+                    }
+                    orig_ret
+                },
+                |_| {
+                    events.borrow_mut().push("hypercall::handle");
+                    matches!(case, NonNmiCase::CpuidHandled)
+                },
+                || {
+                    events.borrow_mut().push("slat::violation::handle");
+                    matches!(case, NonNmiCase::SlatHandled)
+                },
+                || panic!("nmi must not run on non-NMI case"),
+                |_, _, _| events.borrow_mut().push("set_guest_regs"),
+                || events.borrow_mut().push("observe_cpl0_cr3"),
+                || panic!("catch_up_flush must not run on already-active vCPU"),
+                || {
+                    events.borrow_mut().push("cache::handle");
+                    assert!(cache::handle_vcpu_with_epoch(&epoch, &cpu, || {
+                        events.borrow_mut().push("flush_local");
+                        flushes.set(flushes.get() + 1);
+                    }));
+                },
+            );
+
+            assert_eq!(ret, orig_ret);
+            assert_eq!(flushes.get(), 1);
+            assert_eq!(cache::handle_swap_count(), 1);
+            assert!(!cpu.flush_needed.load(Ordering::Acquire));
+            assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), target_epoch);
+
+            // Pending-flush drain must run strictly after `orig_handler` and exit dispatch.
+            let expected_tail: &[&'static str] = match case {
+                NonNmiCase::UnknownPreSet | NonNmiCase::UnknownSetDuringOrig => &[
+                    "orig_handler",
+                    "observe_cpl0_cr3",
+                    "cache::handle",
+                    "flush_local",
+                ],
+                NonNmiCase::CpuidHandled => &[
+                    "orig_handler",
+                    "hypercall::handle",
+                    "set_guest_regs",
+                    "cache::handle",
+                    "flush_local",
+                ],
+                NonNmiCase::CpuidUnhandled => &[
+                    "orig_handler",
+                    "hypercall::handle",
+                    "observe_cpl0_cr3",
+                    "cache::handle",
+                    "flush_local",
+                ],
+                NonNmiCase::SlatHandled => &[
+                    "orig_handler",
+                    "slat::violation::handle",
+                    "set_guest_regs",
+                    "observe_cpl0_cr3",
+                    "cache::handle",
+                    "flush_local",
+                ],
+                NonNmiCase::SlatUnhandled => &[
+                    "orig_handler",
+                    "slat::violation::handle",
+                    "observe_cpl0_cr3",
+                    "cache::handle",
+                    "flush_local",
+                ],
+            };
+            let ev = events.borrow();
+            assert!(
+                ev.ends_with(expected_tail),
+                "unexpected event tail: got {ev:?}, expected suffix {expected_tail:?}"
+            );
+
+            // Immediate follow-up VMEXIT on the same exit reason with `flush_needed == false` must
+            // hit the relaxed false fast path without calling `handle_pending_flush` or swapping.
+            cache::reset_handle_swap_count();
+            let ret_fast = detour_with(
+                1,
+                2,
+                3,
+                4,
+                || {},
+                || Some(&cpu),
+                || {},
+                || reason,
+                |_, _| sample_regs(0x33, 0x44),
+                |_, _, _, _| orig_ret ^ 0xFF,
+                |_| matches!(case, NonNmiCase::CpuidHandled),
+                || matches!(case, NonNmiCase::SlatHandled),
+                || panic!("nmi must not run on non-NMI case"),
+                |_, _, _| {},
+                || {},
+                || panic!("catch_up_flush must not run on already-active vCPU"),
+                || panic!("false fast path must NOT call handle_pending_flush"),
+            );
+            assert_eq!(ret_fast, orig_ret ^ 0xFF);
+            assert_eq!(cache::handle_swap_count(), 0);
+            assert!(!cpu.flush_needed.load(Ordering::Acquire));
+            assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), target_epoch);
+        }
+    }
+
+    #[test]
+    fn detour_active_vcpu_false_fast_path_nmi_skip_newly_active_exclusivity_and_none_vcpu() {
+        // 1. Active vCPU false fast path: zero `handle_pending_flush` calls and zero swaps across
+        //    repeated non-NMI exits when `flush_needed == false`.
+        {
+            let cpu = active_vcpu();
+            cache::reset_handle_swap_count();
+            for reason in [
+                ExitReason::Unknown,
+                ExitReason::Cpuid,
+                ExitReason::SlatViolation,
+            ] {
+                let ret = detour_with(
+                    1,
+                    2,
+                    3,
+                    4,
+                    || {},
+                    || Some(&cpu),
+                    || {},
+                    || reason,
+                    |_, _| sample_regs(1, 2),
+                    |_, _, _, _| 0x5A,
+                    |_| false,
+                    || false,
+                    || panic!("nmi must not run on non-NMI reason"),
+                    |_, _, _| panic!("set_guest_regs must not run when unhandled"),
+                    || {},
+                    || panic!("catch_up_flush must not run on already-active vCPU"),
+                    || panic!("false fast path must NOT call handle_pending_flush"),
+                );
+                assert_eq!(ret, 0x5A);
+            }
+            assert_eq!(cache::handle_swap_count(), 0);
+            assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        }
+
+        // 2. `ExitReason::Nmi` on an already-active vCPU relies on `process_nmi()` and does NOT
+        //    invoke the non-NMI fallback `handle_pending_flush`, even if `flush_needed` remains
+        //    `true` under a mocked `process_nmi`.
+        {
+            let cpu = active_vcpu();
+            cpu.flush_needed.store(true, Ordering::Release);
+            let nmi_calls = Cell::new(0usize);
+            let ret = detour_with(
+                1,
+                2,
+                3,
+                4,
+                || {},
+                || Some(&cpu),
+                || {},
+                || ExitReason::Nmi,
+                |_, _| panic!("guest_regs must not run on Nmi"),
+                |_, _, _, _| 0x6B,
+                |_| panic!("hypercall must not run on Nmi"),
+                || panic!("slat must not run on Nmi"),
+                || nmi_calls.set(nmi_calls.get() + 1),
+                |_, _, _| panic!("set_guest_regs must not run on Nmi"),
+                || panic!("observe_cpl0_cr3 must not run on Nmi"),
+                || panic!("catch_up_flush must not run on already-active vCPU"),
+                || panic!("handle_pending_flush must NOT run on ExitReason::Nmi"),
+            );
+            assert_eq!(ret, 0x6B);
+            assert_eq!(nmi_calls.get(), 1);
+            assert!(cpu.flush_needed.load(Ordering::Acquire));
+        }
+
+        // 3. Newly activated vCPU with `flush_needed == true` and pending epoch runs ONLY
+        //    `catch_up_flush` (never `handle_pending_flush`), clearing the flag and acking once.
+        {
+            let epoch = AtomicU64::new(7);
+            let cpu = Vcpu::new();
+            cpu.flush_needed.store(true, Ordering::Release);
+            let flushes = Cell::new(0usize);
+
+            let ret = detour_with(
+                1,
+                2,
+                3,
+                4,
+                || {},
+                || Some(&cpu),
+                || {},
+                || ExitReason::Unknown,
+                |_, _| panic!("guest_regs must not run on Unknown"),
+                |_, _, _, _| 0x7C,
+                |_| panic!("hypercall must not run on Unknown"),
+                || panic!("slat must not run on Unknown"),
+                || panic!("nmi must not run on Unknown"),
+                |_, _, _| panic!("set_guest_regs must not run on Unknown"),
+                || {},
+                || {
+                    assert!(cache::catch_up_vcpu_with_epoch(&epoch, &cpu, || {
+                        flushes.set(flushes.get() + 1);
+                    }));
+                },
+                || panic!("handle_pending_flush must NOT also run when newly_active"),
+            );
+            assert_eq!(ret, 0x7C);
+            assert!(cpu.is_active());
+            assert_eq!(flushes.get(), 1);
+            assert!(!cpu.flush_needed.load(Ordering::Acquire));
+            assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 7);
+        }
+
+        // 4. Out-of-range CPU ID (`try_curr_vcpu() == None`) returns cleanly across every
+        //    `ExitReason` without panicking or calling either flush callback.
+        for reason in [
+            ExitReason::Unknown,
+            ExitReason::Cpuid,
+            ExitReason::SlatViolation,
+            ExitReason::Nmi,
+        ] {
+            let ret = detour_with(
+                1,
+                2,
+                3,
+                4,
+                || {},
+                || None,
+                || {},
+                || reason,
+                |_, _| sample_regs(1, 2),
+                |_, _, _, _| 0x8D,
+                |_| false,
+                || false,
+                || {},
+                |_, _, _| {},
+                || {},
+                || panic!("catch_up_flush must not run when curr_cpu is None"),
+                || panic!("handle_pending_flush must not run when curr_cpu is None"),
+            );
+            assert_eq!(ret, 0x8D);
+        }
+    }
+
+    #[test]
+    fn detour_active_vcpu_concurrent_missed_nmi_shootdown_drains_and_unblocks_quiesce() {
+        struct SharedPte(UnsafeCell<u64>);
+        // SAFETY: Synchronized via `flush_all_bounded_with` (`Release` store of `flush_needed`)
+        // -> `detour_with` (`Relaxed` pre-check -> `cache::handle_vcpu_with_epoch` `AcqRel` swap).
+        unsafe impl Sync for SharedPte {}
+
+        const EXPECTED_PTE: u64 = 0x0000_0004_5678_9007;
+
+        let run = || {
+            let bi = BootInfo {
+                curr_cpu_id_gs_off: 0x184,
+                cpu_count: 2,
+                ..BootInfo::default()
+            };
+            assert_eq!(vcpu::init(&bi), Ok(()));
+            assert!(vcpu::get(0).mark_active());
+            assert!(vcpu::get(1).mark_active());
+
+            let epoch = AtomicU64::new(0);
+            let pte = SharedPte(UnsafeCell::new(0));
+            let nmi_dropped = AtomicBool::new(false);
+
+            let epoch_ref = &epoch;
+            let pte_ref = &pte;
+            let nmi_dropped_ref = &nmi_dropped;
+
+            let quiesce = std::thread::scope(|scope| {
+                let remote = scope.spawn(move || {
+                    let cpu1 = vcpu::get(1);
+
+                    // Wait until CPU 0's `flush_all` has bumped the epoch, flagged CPU 1, and
+                    // simulated an AMD `hvax64` dropped host-mode NMI.
+                    while !nmi_dropped_ref.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+
+                    // A single non-NMI VMEXIT (`ExitReason::Unknown`) on already-active CPU 1 must
+                    // observe `flush_needed == true`, invoke `cache::handle`, read the published
+                    // PTE race-free, flush locally, clear `flush_needed`, and ack epoch 1.
+                    let mut observed_pte = 0u64;
+                    let mut flushes = 0usize;
+                    cache::reset_handle_swap_count();
+                    let ret = detour_with(
+                        1,
+                        2,
+                        3,
+                        4,
+                        || {},
+                        || Some(cpu1),
+                        || {},
+                        || ExitReason::Unknown,
+                        |_, _| panic!("guest_regs must not run on Unknown"),
+                        |_, _, _, _| 0xC0DE,
+                        |_| panic!("hypercall must not run on Unknown"),
+                        || panic!("slat must not run on Unknown"),
+                        || panic!("nmi must not run on Unknown"),
+                        |_, _, _| panic!("set_guest_regs must not run on Unknown"),
+                        || {},
+                        || panic!("catch_up_flush must not run on already-active CPU 1"),
+                        || {
+                            assert!(cache::handle_vcpu_with_epoch(epoch_ref, cpu1, || {
+                                // SAFETY: `flush_needed.swap(false, AcqRel)` inside
+                                // `handle_vcpu_with_epoch` synchronizes-with CPU 0's
+                                // `flush_needed.store(true, Release)` strictly after the write.
+                                observed_pte = unsafe { pte_ref.0.get().read() };
+                                flushes += 1;
+                            }));
+                        },
+                    );
+                    assert_eq!(ret, 0xC0DE);
+                    assert_eq!(flushes, 1);
+                    assert_eq!(observed_pte, EXPECTED_PTE);
+                    assert_eq!(cache::handle_swap_count(), 1);
+                    assert!(!cpu1.flush_needed.load(Ordering::Acquire));
+                    assert_eq!(cpu1.flush_epoch_acked.load(Ordering::Acquire), 1);
+
+                    // Subsequent non-NMI VMEXIT returns to the zero-swap false fast path.
+                    cache::reset_handle_swap_count();
+                    let ret2 = detour_with(
+                        1,
+                        2,
+                        3,
+                        4,
+                        || {},
+                        || Some(cpu1),
+                        || {},
+                        || ExitReason::Unknown,
+                        |_, _| panic!("guest_regs must not run on Unknown"),
+                        |_, _, _, _| 0xC0DF,
+                        |_| panic!("hypercall must not run on Unknown"),
+                        || panic!("slat must not run on Unknown"),
+                        || panic!("nmi must not run on Unknown"),
+                        |_, _, _| panic!("set_guest_regs must not run on Unknown"),
+                        || {},
+                        || panic!("catch_up_flush must not run on already-active CPU 1"),
+                        || panic!("false fast path must NOT call handle_pending_flush"),
+                    );
+                    assert_eq!(ret2, 0xC0DF);
+                    assert_eq!(cache::handle_swap_count(), 0);
+                });
+
+                // Broadcaster CPU 0 writes PTE, bumps epoch, flags CPU 1, drops the NMI (no-op
+                // NMI delivery), and waits for quiescence.
+                // SAFETY: Remote CPU 1 only reads `pte` after `flush_needed` synchronizes-with
+                // `flush_all_bounded_with`'s `Release` store.
+                unsafe {
+                    pte_ref.0.get().write(EXPECTED_PTE);
+                }
+                let result = cache::flush_all_bounded_with(
+                    epoch_ref,
+                    || {},
+                    || 0,
+                    || {
+                        // Model AMD `hvax64` dropping the host-mode NMI: no NMI handler runs.
+                        nmi_dropped_ref.store(true, Ordering::Release);
+                    },
+                    100_000,
+                    1,
+                    || {
+                        std::thread::yield_now();
+                        0
+                    },
+                );
+
+                remote.join().expect("remote vCPU thread must not panic");
+                result
+            });
+
+            assert_eq!(
+                quiesce,
+                cache::QuiesceResult {
+                    fully_acked: true,
+                    target_epoch: 1,
+                }
+            );
+            assert_eq!(cache::min_acked_epoch(), 1);
+            assert!(!vcpu::get(1).flush_needed.load(Ordering::Acquire));
+        };
+
+        // SAFETY: Serialized single-threaded fixture entry; scoped thread joined before exit.
+        unsafe {
+            vcpu::test_support::with_vcpu_heap(run);
+        }
     }
 }

@@ -84,9 +84,9 @@ $env:TMP = (Resolve-Path target\user-test-tmp).Path
 $env:TEMP = $env:TMP
 
 # Full workspace & crate suites (verified counts from latest runs in comments)
-cargo test-host                                                             # 459 (shared 14, ia32 8, usermode 328 lib / 15 bin / 10 hook_encode / 16 util_file, apic 25+22 doc, pe 21)
-cargo test-hva-intel                                                        # 298
-cargo test-hva-amd                                                          # 297
+cargo test-host                                                             # 462 (shared 14, ia32 8, usermode 330 lib / 16 bin / 10 hook_encode / 16 util_file, apic 25+22 doc, pe 21)
+cargo test-hva-intel                                                        # 312
+cargo test-hva-amd                                                          # 311
 cargo test -p uefi-boot --lib                                               # 176
 cargo test -p uefi-boot --lib --features standalone-boot
 cargo test -p uefi-boot --lib --features ib-payload
@@ -95,11 +95,11 @@ cargo test --manifest-path tools/hyperv-rs-loader/Cargo.toml                # lo
 cargo test --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml     # 102
 cargo test --manifest-path secure-chain/host/Cargo.toml
 
-# Targeted runs for per-boot auth, KVA Shadow split-CR3, hidden-heap shadows, SLAT/TLB/shootdown, multi-hook, session, lifecycle & GUI Session page
+# Targeted runs for per-boot auth, KVA Shadow split-CR3, hidden-heap shadows, SLAT/TLB/shootdown, lock/NMI hardening, multi-hook, session, lifecycle & GUI Session page
 cargo test -p shared
 cargo test -p uefi-boot --lib -- efi::boot:: efi::boot_key:: mem::ram_map:: hyperv::
-cargo test -p hyperv-attachment --lib --no-default-features --features intel -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs::
-cargo test -p hyperv-attachment --lib --no-default-features --features amd -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs::
+cargo test -p hyperv-attachment --lib --no-default-features --features intel -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs:: sync::rw_spin_lock:: intr::nmi::
+cargo test -p hyperv-attachment --lib --no-default-features --features amd -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs:: sync::rw_spin_lock:: intr::nmi::
 cargo test -p usermode --lib -- hypercall:: hook:: nt:: sys:: cmd::
 cargo test -p usermode --bin palepale-v-rs
 cargo test -p usermode --test hook_encode
@@ -111,6 +111,11 @@ cargo test -p usermode --test hook_encode
 cargo +nightly miri test -p shared -p ia32 -p apic -p pe
 cargo +nightly miri test -p hyperv-attachment --lib --no-default-features --features intel
 cargo +nightly miri test -p hyperv-attachment --lib --no-default-features --features amd
+
+# Targeted Miri checks for freeze-hardened HVA modules (latest verified: vmexit 10, cache 18, rw_spin_lock 13)
+cargo +nightly miri test -p hyperv-attachment --lib --no-default-features --features intel -- vmexit::
+cargo +nightly miri test -p hyperv-attachment --lib --no-default-features --features intel -- slat::hook::cache::
+cargo +nightly miri test -p hyperv-attachment --lib --no-default-features --features intel -- sync::rw_spin_lock::
 
 # Usermode hook encoder (Tree Borrows; retains upstream iced-x86 1.22.0 Stacked Borrows diagnostic rather than skipping tests)
 $env:MIRI_AUTO_SETUP = '1'
@@ -129,13 +134,14 @@ Verify after release builds:
 5. **`dist/` bundle (`v0.1.0`) & `loader-gui.exe` self-check:** Verify every staged file hash against `dist\SHA256SUMS.txt` (`13/13`) and run the embedded bundle self-check (expecting `Summary: 9/9 embedded artifacts verified`, exit `0`; redirect stdout when invoking GUI-subsystem `loader-gui.exe` non-interactively):
 
 ```powershell
-# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes verified from dist\SHA256SUMS.txt):
-#   uefi-boot-ib-payload.efi   56,320 B   2aa6dcea6cc3...
-#   uefi-boot-standalone.efi   54,784 B   524df38b9486...
-#   hyperv-attachment.dll      44,032 B   0775cb25ff2a...
-#   hyperv-attachment.amd.dll  43,008 B   400961b06bdc...
-#   palepale-v-rs.exe       2,012,672 B   dda9a1a4d6dc...
-#   loader-gui.exe         18,603,008 B   92529f70397f... (v0.1.0; 102 tests; embeds all 9 companions matching dist/)
+# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes verified from dist\SHA256SUMS.txt;
+# freeze-fix rebuild is host-tested & Miri-verified, NOT YET deployed/validated on physical hardware):
+#   uefi-boot-ib-payload.efi   56,320 B   2aa6dcea6cc3... (unchanged)
+#   uefi-boot-standalone.efi   54,784 B   524df38b9486... (unchanged)
+#   hyperv-attachment.dll      44,544 B   b500e8b2017b...
+#   hyperv-attachment.amd.dll  44,032 B   6ca91c8a6710...
+#   palepale-v-rs.exe       2,012,672 B   8cd1758827cc...
+#   loader-gui.exe         18,604,544 B   2897a3759343... (v0.1.0; 102 tests; embeds all 9 companions matching dist/)
 #   jonas_dxe_rust.efi         37,376 B   2fe142c48ebd... (unchanged)
 
 .\dist\loader-gui.exe self-check          # add --json for structured output
@@ -152,7 +158,7 @@ Preview plans read-only before any mutating step (`.\dist\loader-gui.exe detect`
 - **Non-TPM Phase H chain under OVMF:** `scripts/qemu-p5-vm.ps1`
 - **WSL2 + `swtpm` + OVMF PCR0–7 replay comparison:** `scripts/qemu-pcr-vm.ps1`
 - **Real-Windows VM acceptance checkpoints (`CP-0`..`CP-6`):** Clean Secure-Boot-ON baseline (`--check` fails closed with exit `1` on missing `PalePaleHcKey` or `2` on probe failure), MOK enroll + TCG flip, Windows + Hyper-V desktop (`HypervisorPresent=True`, `SecureBoot=True`, `TpmReady=True`), live sequential controller probe (read-only volatile `PalePaleHcKey` + `BindSession` + `--check == 0x1337` + `UnbindSession` -> `--diagnose` reporting `user CR3`, `KvaShadowEnabled` via `NtQuerySystemInformation(196)`, and `kernel CR3` via `HcType::KernelCr3 = 17`; split-CR3 capture still `NOT RUN` on KVA-Shadow-enabled hardware), restore/cleanup + dedicated Boot-3, and baseline-identical PCR0–7 replay.
-- **Physical-hardware smoke checklist & operational caveat:** After deploying via `Setup` + reboot (verified on an Intel non-KVA host with `uefi-boot-ib-payload.efi` `2aa6dcea...`, `hyperv-attachment.dll` `0775cb25...`, and `palepale-v-rs.exe` `dda9a1a4...`; AMD hardware and KVA-Shadow-enabled systems remain `NOT RUN`, and the interactive GPUI Session page in `loader-gui.exe` requires manual check), verify: (1) `\ib-hva.dll` deleted after boot, (2) consecutive `.\dist\palepale-v-rs.exe --check` runs (exit `0`, `0x1337`), (3) `--diagnose`, (4) `notepad` session (`sopen`/`smod`/`sread`/`salloc`/`swrite`/`sfree`/`sclose`), (5) lifecycle (`lcprocs`, `--dry-run`, `lclaunch`, `lcload --ready-timeout` / `--no-ready-wait`, `lcevents`, `lcteardown`), and (6) `akh`/`rkh` smoke on a target with `gva` offset `<= 0xFF0` (`>= 16` bytes from page end, checking `hfpc` recovery). Always exit `palepale-v-rs.exe` gracefully; killing a helper with `TerminateProcess` bypasses `SetConsoleCtrlHandler` and leaves Ring -1 shadow hooks (such as the `Pad` hook) orphaned until cleared via a raw `HookRemove` hypercall or reboot.
+- **Physical-hardware smoke checklist & operational caveat:** After deploying via `Setup` + reboot (prior pre-freeze-fix baseline verified on an Intel non-KVA host with `uefi-boot-ib-payload.efi` `2aa6dcea...`, `hyperv-attachment.dll` `0775cb25...`, and `palepale-v-rs.exe` `dda9a1a4...`; the rebuilt freeze-fix binaries `b500e8b2...` / `6ca91c8a...` / `8cd17588...` / `2897a375...`, AMD hardware, and KVA-Shadow-enabled systems remain `NOT RUN` on physical hardware, and the interactive GPUI Session page in `loader-gui.exe` requires manual check), verify: (1) `\ib-hva.dll` deleted after boot, (2) consecutive `.\dist\palepale-v-rs.exe --check` runs (exit `0`, `0x1337`), (3) `--diagnose`, (4) `notepad` session (`sopen`/`smod`/`sread`/`salloc`/`swrite`/`sfree`/`sclose`), (5) lifecycle (`lcprocs`, `--dry-run`, `lclaunch`, `lcload --ready-timeout` / `--no-ready-wait`, `lcevents`, `lcteardown`), and (6) `akh`/`rkh` smoke on a target with `gva` offset `<= 0xFF0` (`>= 16` bytes from page end, checking `hfpc` recovery; interactive startup leaves `HookArena` uninitialized until the first `akh`, which requires a genuine discardable uninitialized executable `Pad` section such as `Pad2` on current `ntoskrnl.exe`). Always exit `palepale-v-rs.exe` gracefully; killing a helper with `TerminateProcess` after hooks are installed bypasses `SetConsoleCtrlHandler` and leaves active Ring -1 shadow hooks orphaned until cleared via a raw `HookRemove` hypercall or reboot.
 
 ---
 
@@ -161,6 +167,7 @@ Preview plans read-only before any mutating step (`.\dist\loader-gui.exe detect`
 - Treat upstream `reference-hyper-reV` as strictly read-only.
 - Never stub out failing code (`todo!()` / dummy returns) and never weaken, `#[ignore]`, or delete locked tests.
 - Follow Rust 2024 `stable` conventions: `#[unsafe(no_mangle)]`, `unsafe extern`, no `static mut` references (use `Atomic*`, `SpinLock`, `RwSpinLock`, or `SyncCell`), `// SAFETY:` comments on every `unsafe` block, and compile-time `size_of` / `offset_of!` assertions on every external-ABI struct.
+- Preserve the shared-host-IDT single-shot invariant (`hvix64.exe`/`hvax64.exe` `10.0.26100.9168` disassembly): `intr::idt::hook_nmi` is non-idempotent (a second call overwrites `ORIGINAL_NMI_HANDLER` with `nmi_entry` and self-loops) and must run strictly once on BSP under `FIRST_ONCE`; re-verify the single shared host IDT and AMD `hvax64` `stgi` host-NMI behavior on newer Hyper-V builds.
 - Never run destructive git commands (`git reset --hard`, `git stash`, `git checkout -- .`, `git clean -fd`, `git add -A`).
 - Record command logs as UTF-8 and bind every verification claim strictly to exact artifact SHA-256 digests and execution scope (host vs VM vs physical hardware).
 

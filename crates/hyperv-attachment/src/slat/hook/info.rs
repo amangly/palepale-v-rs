@@ -624,6 +624,18 @@ impl HooksLock {
         self.inner.try_read()
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::slat) fn is_read_locked(&self) -> bool {
+        self.inner.is_read_locked()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::slat) fn is_write_locked(&self) -> bool {
+        self.inner.is_write_locked()
+    }
+
     #[inline]
     pub(in crate::slat) fn write(&self) -> HooksWriteGuard<'_> {
         HooksWriteGuard {

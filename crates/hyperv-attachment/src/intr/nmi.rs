@@ -123,15 +123,17 @@ pub unsafe fn init() {
 /// Mirrors `intr::nmi::process` in `reference-hyper-reV/hyperv-attachment/src/intr/nmi.cpp`.
 ///
 /// # Safety
-/// - Caller must execute in Ring -1 VMX root / SVM host context strictly after
-///   [`crate::vcpu::init`] and [`crate::arch::init`] have completed and been published to the
-///   current logical processor.
-/// - Caller must uphold [`crate::vcpu::curr`] (`GS` base valid, stable, and readable at
-///   `curr_cpu_id_gs_off` with an in-bounds CPU ID `< vcpu::count()`, and no concurrent CPU
-///   migration invalidating `GS`).
-/// - Caller must uphold [`crate::arch::flush_slat_cache`] hardware preconditions (Intel VMX root
-///   at CPL 0 with all-context `INVEPT` support; or AMD SVM host with valid initialized
-///   `VMCB_GADGET` and live exclusively accessible per-vCPU `Vmcb`).
+/// - **Uninitialized fail-safe path:** If [`crate::vcpu::init`] has not completed,
+///   [`crate::slat::hook::cache::handle`] returns immediately without reading `GS` or flushing.
+/// - **Initialized Ring -1 path:**
+///   - Caller must execute in Ring -1 VMX root / SVM host context strictly after
+///     [`crate::arch::init`] has completed and been published to the current logical processor.
+///   - Caller must uphold [`crate::vcpu::try_curr`] (`GS` base valid, stable, and readable at
+///     `curr_cpu_id_gs_off`, and no concurrent CPU migration invalidating `GS`); out-of-range CPU
+///     IDs (`>= vcpu::count()`) return safely as a no-op.
+///   - Caller must uphold [`crate::arch::flush_slat_cache`] hardware preconditions (Intel VMX root
+///     at CPL 0 with all-context `INVEPT` support; or AMD SVM host with valid initialized
+///     `VMCB_GADGET` and live exclusively accessible per-vCPU `Vmcb`).
 #[inline]
 pub unsafe fn process() {
     // SAFETY: Caller upholds Ring -1 hardware, initialized `vcpu`/`arch`, and `GS` preconditions.

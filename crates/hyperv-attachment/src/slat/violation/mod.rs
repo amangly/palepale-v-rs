@@ -12,11 +12,23 @@
 //!   Level 2) only when `VirtAddr(rip).off() >= 4081` and at least one hook is active, passing
 //!   `(page_gpa, rip, &mut HookState)` to [`crate::slat::hook::page_split::handle_page_split`]
 //!   (never performing an in-place read-to-write lock upgrade, which would deadlock `RwSpinLock`).
-//!   If `handle_page_split` strictly transitions a neighbor leaf from NX to X (`true`), [`handle`]
-//!   stays in `SHADOW` and flushes only `shadow_cr3` via [`arch::flush_slat_single`]; otherwise it
-//!   switches back to `hyperv_cr3` and invokes [`arch::flush_slat_on_root_switch`] (no-op on Intel
-//!   where EPT translations are tagged by `EPTP[51:12]`, guest TLB flush on AMD where TLBs are
-//!   tagged by `ASID`).
+//!   `HOOKS.write()` is strictly dropped before any root switch or SLAT cache flush:
+//!   - [`PageSplitOutcome::NewlyGranted`]: the neighbor leaf strictly transitioned NX -> X in
+//!     `SHADOW`. [`handle`] broadcasts an epoch-acked cross-vCPU flush via
+//!     [`crate::slat::hook::cache::flush_all`] (invalidating both local and remote caches so peer
+//!     vCPUs cannot retain stale NX translations in `SHADOW`), clears per-vCPU split-retry state,
+//!     and stays in `SHADOW`.
+//!   - [`PageSplitOutcome::AlreadyExecutable`]: the `SHADOW` neighbor leaf already grants execute
+//!     (including Intel MBEC `UME`), so the fault is at most a stale local `SHADOW` translation
+//!     (e.g., racing before a peer's `flush_all` NMI arrives). Under a bounded per-vCPU retry guard
+//!     ([`MAX_ALREADY_EXEC_RETRIES`] per `(vcpu, rip, page_gpa, epoch)`), [`handle`] invalidates
+//!     the local `SHADOW` cache via [`arch::flush_slat_single`] and stays in `SHADOW`; if retries
+//!     are exhausted (unrelated persistent fault) or per-vCPU tracking is unavailable, it falls
+//!     back to `hyperv_cr3` + [`arch::flush_slat_on_root_switch`].
+//!   - [`PageSplitOutcome::NothingToDo`] (non-boundary RIP, zero active hooks, unrelated fault,
+//!     non-present leaf, or tracking/split OOM): switches back to `hyperv_cr3` and invokes
+//!     [`arch::flush_slat_on_root_switch`] (no-op on Intel where EPT translations are tagged by
+//!     `EPTP[51:12]`, guest TLB flush on AMD where TLBs are tagged by `ASID`).
 //! - Multi-root (VBS/HVCI) safety: [`handle`] never treats an arbitrary `active_cr3 != hyperv_cr3`
 //!   as the shadow root. It switches back to `hyperv_cr3` **only** when `shadow_cr3` is published
 //!   (`raw() != 0`) and matches `active_cr3.raw()` across all 64 bits. When `active_cr3` is
@@ -40,19 +52,29 @@ use crate::arch::{
 };
 use crate::slat::{
     cr3,
-    hook::{self, HookState, HooksLock},
+    hook::{self, HookState, HooksLock, page_split::PageSplitOutcome},
 };
+use crate::vcpu::{self, Vcpu};
 use core::mem::size_of;
 use ia32::cr::Cr3;
 
 /// Bitmask clearing the 12-bit 4 KiB page offset (`~page_mask`, `0xFFFF_FFFF_FFFF_F000`).
 const PAGE_ALIGN_MASK: u64 = !(PAGE_MASK as u64);
 
+/// Maximum consecutive local `SHADOW` flush retries permitted per `(vcpu, rip, page_gpa, epoch)`
+/// on [`PageSplitOutcome::AlreadyExecutable`] before falling back to `HYPERV`.
+///
+/// One synchronous local `SHADOW` invalidation (`INVEPT SingleContext(SHADOW)` on Intel / guest
+/// ASID TLB flush on AMD) is both necessary and sufficient to evict any stale local NX translation;
+/// bounding retries to `1` guarantees an unrelated persistent EPT/NPF fault cannot loop forever.
+pub(in crate::slat) const MAX_ALREADY_EXEC_RETRIES: u8 = 1;
+
 const _: () = {
     assert!(size_of::<usize>() == 8);
     assert!(size_of::<PhysAddr>() == 8);
     assert!(PAGE_MASK == 0x0FFF);
     assert!(PAGE_ALIGN_MASK == 0xFFFF_FFFF_FFFF_F000);
+    assert!(MAX_ALREADY_EXEC_RETRIES == 1);
 };
 
 /// Core SLAT violation state machine parameterized only over lock reference, root/RIP loads,
@@ -75,25 +97,38 @@ const _: () = {
 ///    `shadow_cr3.raw() != 0 && active_cr3.raw() == shadow_cr3.raw()`. On an exact 64-bit match
 ///    against our published shadow root, reads `rip` **before** taking any lock. Only when
 ///    `is_split_boundary(rip)` (`off >= 4081`) and `hooks.active_hook_count() != 0` does it
-///    acquire `hooks.write()`, invoke `on_page_split(page_gpa, rip, &mut state)`, and release the
-///    write guard. If `on_page_split` returns `true` (monotonic NX -> X leaf grant), it stays in
-///    `SHADOW` and calls `flush_single(shadow_cr3)` only; otherwise it restores `hyperv_cr3` and
-///    calls `flush_on_root_switch()`. Returns `true` in all `SHADOW` cases (even when
-///    `on_page_split` is skipped, a no-op, or hits split OOM).
+///    acquire `hooks.write()`, invoke `on_page_split(page_gpa, rip, &mut state)`, and drop the
+///    write guard strictly before any root switch or flush:
+///    - [`PageSplitOutcome::NewlyGranted`]: invokes `flush_all()` (local + cross-vCPU epoch-acked
+///      shootdown with zero locks held), clears per-vCPU split-retry state via `read_curr_vcpu()`,
+///      and stays in `SHADOW`.
+///    - [`PageSplitOutcome::AlreadyExecutable`]: queries `read_flush_epoch()` and
+///      `read_curr_vcpu()`. If a per-vCPU tracker is available and within
+///      [`MAX_ALREADY_EXEC_RETRIES`] for `(rip, page_gpa, epoch)`, calls `flush_single(shadow_cr3)`
+///      and stays in `SHADOW`; otherwise falls back to `set_slat_cr3(hyperv_cr3)` and
+///      `flush_on_root_switch()`.
+///    - [`PageSplitOutcome::NothingToDo`]: restores `hyperv_cr3` and calls
+///      `flush_on_root_switch()`.
+///    Returns `true` in all `SHADOW` cases (even when `on_page_split` is skipped, a no-op, or hits
+///    split/tracking OOM).
 /// 5. Unknown/foreign root branch (`active_cr3` is neither `hyperv_cr3` nor our published
 ///    `shadow_cr3`): fails closed (`false`) without reading `rip`, acquiring `hooks`, splitting,
 ///    modifying the active SLAT root, or flushing.
 #[allow(clippy::too_many_arguments)]
 fn handle_with<
+    'a,
     FViolation,
     FActiveCr3,
     FHypervCr3,
     FShadowCr3,
     FRip,
+    FCurrVcpu,
+    FFlushEpoch,
     FPageSplit,
     FSetCr3,
     FFlushRootSwitch,
     FFlushSingle,
+    FFlushAll,
 >(
     hooks: &HooksLock,
     read_violation: FViolation,
@@ -101,10 +136,13 @@ fn handle_with<
     read_hyperv_cr3: FHypervCr3,
     read_shadow_cr3: FShadowCr3,
     read_rip: FRip,
+    read_curr_vcpu: FCurrVcpu,
+    read_flush_epoch: FFlushEpoch,
     on_page_split: FPageSplit,
     set_slat_cr3: FSetCr3,
     flush_on_root_switch: FFlushRootSwitch,
     flush_single: FFlushSingle,
+    flush_all: FFlushAll,
 ) -> bool
 where
     FViolation: FnOnce() -> SlatViolation,
@@ -112,10 +150,13 @@ where
     FHypervCr3: FnOnce() -> Cr3,
     FShadowCr3: FnOnce() -> Cr3,
     FRip: FnOnce() -> u64,
-    FPageSplit: FnOnce(PhysAddr, u64, &mut HookState) -> bool,
+    FCurrVcpu: FnOnce() -> Option<&'a Vcpu>,
+    FFlushEpoch: FnOnce() -> u64,
+    FPageSplit: FnOnce(PhysAddr, u64, &mut HookState) -> PageSplitOutcome,
     FSetCr3: FnOnce(Cr3),
     FFlushRootSwitch: FnOnce(),
     FFlushSingle: FnOnce(Cr3),
+    FFlushAll: FnOnce(),
 {
     let violation = read_violation();
 
@@ -169,25 +210,50 @@ where
         // Read guest RIP before acquiring `HOOKS.write()` so ordinary non-boundary SHADOW exits
         // (`off < 4081`) never contend on the global write lock.
         let rip = read_rip();
-        let stay_in_shadow =
+        let split_outcome =
             if hook::page_split::is_split_boundary(rip) && hooks.active_hook_count() != 0 {
                 let mut state = hooks.write();
                 on_page_split(page_gpa, rip, &mut state)
             } else {
-                false
+                PageSplitOutcome::NothingToDo
             };
-
-        // Staying in `SHADOW` on `stay_in_shadow == true` is safe because `handle_page_split`
-        // returns `true` strictly on a monotonic NX -> X leaf transition (`NewlyGranted`). Only
-        // `shadow_cr3` was mutated, so `flush_single(shadow_cr3)` makes the newly executable
-        // neighbor leaf visible on Intel (`INVEPT SingleContext(shadow_cr3)`) without flushing
-        // `HYPERV`. Otherwise, restoring `hyperv_cr3` is a pure root switch between unmodified
-        // roots and invokes `flush_on_root_switch()` (no-op on Intel, ASID TLB flush on AMD).
-        if stay_in_shadow {
-            flush_single(shadow_cr3);
-        } else {
-            set_slat_cr3(hyperv_cr3);
-            flush_on_root_switch();
+        // `HOOKS.write()` is strictly dropped before any SLAT root switch, local flush, or
+        // cross-vCPU `flush_all` broadcast (preserving lock order and NMI safety).
+        match split_outcome {
+            PageSplitOutcome::NewlyGranted => {
+                // `SHADOW` neighbor leaf strictly transitioned NX -> X. Broadcast an epoch-acked
+                // cross-vCPU flush (invalidating both local and remote SLAT caches) with zero
+                // locks held so peer vCPUs cannot retain stale NX translations, clear per-vCPU
+                // retry state, and stay in `SHADOW`.
+                flush_all();
+                if let Some(cpu) = read_curr_vcpu() {
+                    cpu.clear_split_retry();
+                }
+            }
+            PageSplitOutcome::AlreadyExecutable => {
+                // `SHADOW` neighbor leaf already grants execute (including Intel MBEC `UME`), so
+                // the fault can only be a stale local `SHADOW` translation (or an unrelated
+                // persistent EPT/NPF fault). Allow at most `MAX_ALREADY_EXEC_RETRIES` local
+                // `SHADOW` flush retries per `(vcpu, rip, page_gpa, epoch)` to avoid `HYPERV`
+                // ping-pong while preventing unbounded retry loops.
+                let epoch = read_flush_epoch();
+                let allow_local_retry = read_curr_vcpu().is_some_and(|cpu| {
+                    cpu.try_consume_split_retry(rip, page_gpa, epoch, MAX_ALREADY_EXEC_RETRIES)
+                });
+                if allow_local_retry {
+                    flush_single(shadow_cr3);
+                } else {
+                    set_slat_cr3(hyperv_cr3);
+                    flush_on_root_switch();
+                }
+            }
+            PageSplitOutcome::NothingToDo => {
+                // Non-boundary exit, empty hooks, non-split violation, or split/tracking OOM:
+                // restore `hyperv_cr3` via a pure root switch (`flush_on_root_switch`: no-op on
+                // Intel, guest ASID TLB flush on AMD).
+                set_slat_cr3(hyperv_cr3);
+                flush_on_root_switch();
+            }
         }
         return true;
     }
@@ -200,21 +266,23 @@ where
 /// cross-page split instructions (`violation.cpp:7-41`).
 ///
 /// Returns `true` if the attachment handled the violation (restoring `HYPERV` from a non-`HYPERV`
-/// SLAT root, or entering `SHADOW` on a hooked page), or `false` if the violation should be left
-/// to Hyper-V.
+/// SLAT root, staying in `SHADOW` after a split-execute grant or bounded stale-TLB retry, or
+/// entering `SHADOW` on a hooked page), or `false` if the violation should be left to Hyper-V.
 ///
 /// # Concurrency & Lock Order (`docs/PORTING.md` §4, §5 #5)
 /// - Must **never** be called from NMI context (acquires `slat::hook::HOOKS` at Lock Level 2 and,
-///   on the non-`HYPERV` branch, may reach `page::PAGE_MTX` at Lock Level 5 via
-///   `handle_page_split` -> `find_split_leaf`).
-/// - Caller must **not** already hold `slat::hook::HOOKS` (Lock Level 2) or any lock at level
-///   `>= 2` (`HOOKS`, `logs::STATE`, `slab::BUCKETS`, `page::PAGE_MTX`).
+///   on the `SHADOW` branch, may reach `slab::BUCKETS` / `page::PAGE_MTX` at Lock Levels 4–5 via
+///   `handle_page_split` -> `find_split_leaf`, and may invoke `hook::cache::flush_all()` after
+///   dropping `HOOKS.write()` on `NewlyGranted`).
+/// - Caller must hold **no** attachment locks (`SHADOW_MTX`, `HOOKS`, `logs::STATE`,
+///   `slab::BUCKETS`, `page::PAGE_MTX`).
 /// - Acquiring `HOOKS` establishes **only** attachment-level software serialization; it does
 ///   **not** quiesce Hyper-V, peer processors, external software writers, or hardware page-table
 ///   walkers / A/D updaters.
-/// - Local SLAT cache invalidation (`arch::flush_slat_on_root_switch` / `arch::flush_slat_single`)
-///   affects only the current logical processor's SLAT/TLB cache; it does not perform cross-vCPU
-///   remote flushes.
+/// - On `NewlyGranted`, `HOOKS.write()` is strictly dropped before calling
+///   [`hook::cache::flush_all`] to broadcast an epoch-acked cross-vCPU NMI shootdown. On
+///   `AlreadyExecutable` (within [`MAX_ALREADY_EXEC_RETRIES`]), local [`arch::flush_slat_single`]
+///   invalidates only `SHADOW` on the current logical processor without cross-vCPU NMIs.
 ///
 /// # Safety
 /// - **Hardware, VMEXIT, & architecture initialization:** Must execute on x86-64 hardware
@@ -230,11 +298,15 @@ where
 ///   reads/writes or conflicting live Rust `&`/`&mut` references). Must
 ///   execute on an actual SLAT-violation VMEXIT (Intel EPT violation / AMD NPF) where the
 ///   architectural qualification / exit-info and guest physical address fields are valid.
-/// - **Published SLAT roots:** `slat::cr3::init()` must have completed (happens-before this call)
-///   so `slat::cr3::hyperv()` holds the valid, live Hyper-V SLAT root pointer (raw `0` can be a
-///   valid AMD `nested_cr3`). Whenever `active_cr3.raw() != hyperv_cr3.raw()` or `HOOKS.list` is
-///   non-empty, `slat::cr3::init_shadow()` must also have completed so `slat::cr3::shadow()` holds
-///   a valid, live, identity-mapped shadow SLAT root matching the compiled architecture.
+/// - **Published SLAT roots, vCPU table, & NMI broadcast readiness:** `slat::cr3::init()`,
+///   `crate::vcpu::init()`, and `crate::intr::nmi::init()` (`vmexit::first::handle`) must have
+///   completed (happens-before this call) so `slat::cr3::hyperv()` holds the valid, live Hyper-V
+///   SLAT root pointer (raw `0` can be a valid AMD `nested_cr3`), `vcpu::try_curr` / `vcpu::curr_id`
+///   `GS` preconditions hold, and `hook::cache::flush_all` (`intr::nmi::send_all_but_self`)
+///   preconditions hold whenever `active_cr3` matches published `SHADOW`. Whenever
+///   `active_cr3.raw() != hyperv_cr3.raw()` or `HOOKS.list` is non-empty, `slat::cr3::init_shadow()`
+///   must also have completed so `slat::cr3::shadow()` holds a valid, live, identity-mapped shadow
+///   SLAT root matching the compiled architecture.
 /// - **Non-`HYPERV` split & PTE-update boundaries:** When `active_cr3.raw() != hyperv_cr3.raw()`,
 ///   caller must uphold every [`hook::page_split::handle_page_split`] precondition: live
 ///   identity-mapped 4 KiB-aligned 512-entry `SHADOW` and guest page tables with compatible raw
@@ -264,6 +336,16 @@ pub unsafe fn handle() -> bool {
             // preconditions.
             unsafe { arch::rip() }
         },
+        || {
+            if vcpu::is_initialized() {
+                // SAFETY: `vcpu::is_initialized()` is true; caller upholds `vcpu::try_curr` `GS`
+                // hardware preconditions.
+                unsafe { vcpu::try_curr() }
+            } else {
+                None
+            }
+        },
+        hook::cache::current_epoch,
         |page_gpa, rip, state| {
             // SAFETY: `HOOKS.write()` is held exclusively (Lock Level 2); caller upholds all
             // `handle_page_split` Ring -1, published-`SHADOW`, table-mapping, allocator, non-NMI,
@@ -284,6 +366,12 @@ pub unsafe fn handle() -> bool {
             // SAFETY: Caller upholds `arch::flush_slat_single` Ring -1 VMEXIT, post-`arch::init`,
             // and valid published `SHADOW` SLAT root preconditions.
             unsafe { arch::flush_slat_single(root) };
+        },
+        || {
+            // SAFETY: `HOOKS.write()` was strictly dropped before calling `flush_all`; caller
+            // guarantees non-NMI Ring -1 VMEXIT context, zero held attachment locks, and all
+            // `hook::cache::flush_all` (`vcpu`, `arch`, `intr::nmi`) preconditions.
+            let _ = unsafe { hook::cache::flush_all() };
         },
     )
 }
@@ -353,6 +441,10 @@ mod tests {
             hooks_read_locked: bool,
             hooks_unlocked: bool,
         },
+        FlushAll {
+            hooks_read_locked: bool,
+            hooks_unlocked: bool,
+        },
     }
 
     struct Trace(RefCell<Vec<Event>>);
@@ -400,15 +492,11 @@ mod tests {
     }
 
     fn is_write_locked(hooks: &HooksLock) -> bool {
-        let can_read = hooks.try_read().is_some();
-        let can_write = hooks.try_write().is_some();
-        !can_read && !can_write
+        hooks.is_write_locked()
     }
 
     fn is_read_locked(hooks: &HooksLock) -> bool {
-        let can_read = hooks.try_read().is_some();
-        let can_write = hooks.try_write().is_some();
-        can_read && !can_write
+        hooks.is_read_locked()
     }
 
     fn is_unlocked(hooks: &HooksLock) -> bool {
@@ -750,13 +838,15 @@ mod tests {
                     });
                     0x1000_0FF1
                 },
+                || panic!("early/HYPERV path must not read curr vcpu"),
+                || panic!("early/HYPERV path must not read flush epoch"),
                 |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
                         rip,
                         hooks_write_locked: true,
                     });
-                    false
+                    PageSplitOutcome::NothingToDo
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -774,6 +864,12 @@ mod tests {
                 |root| {
                     trace.push(Event::FlushSingle {
                         root_raw: root.raw(),
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
+                },
+                || {
+                    trace.push(Event::FlushAll {
                         hooks_read_locked: false,
                         hooks_unlocked: false,
                     });
@@ -823,13 +919,15 @@ mod tests {
                     });
                     0x1000_0FF1
                 },
+                || panic!("early/HYPERV path must not read curr vcpu"),
+                || panic!("early/HYPERV path must not read flush epoch"),
                 |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
                         rip,
                         hooks_write_locked: true,
                     });
-                    false
+                    PageSplitOutcome::NothingToDo
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -847,6 +945,12 @@ mod tests {
                 |root| {
                     trace.push(Event::FlushSingle {
                         root_raw: root.raw(),
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
+                },
+                || {
+                    trace.push(Event::FlushAll {
                         hooks_read_locked: false,
                         hooks_unlocked: false,
                     });
@@ -898,13 +1002,15 @@ mod tests {
                     });
                     0x1000_0FF1
                 },
+                || panic!("early/HYPERV path must not read curr vcpu"),
+                || panic!("early/HYPERV path must not read flush epoch"),
                 |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
                         rip,
                         hooks_write_locked: true,
                     });
-                    false
+                    PageSplitOutcome::NothingToDo
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -922,6 +1028,12 @@ mod tests {
                 |root| {
                     trace.push(Event::FlushSingle {
                         root_raw: root.raw(),
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
+                },
+                || {
+                    trace.push(Event::FlushAll {
                         hooks_read_locked: false,
                         hooks_unlocked: false,
                     });
@@ -1000,13 +1112,15 @@ mod tests {
                     });
                     0x1000_0FF1
                 },
+                || panic!("empty-hook/foreign SHADOW path must not read curr vcpu"),
+                || panic!("empty-hook/foreign SHADOW path must not read flush epoch"),
                 |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
                         rip,
                         hooks_write_locked: is_write_locked(&local_hooks),
                     });
-                    false
+                    PageSplitOutcome::NothingToDo
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -1024,6 +1138,12 @@ mod tests {
                 |root| {
                     trace.push(Event::FlushSingle {
                         root_raw: root.raw(),
+                        hooks_read_locked: is_read_locked(&local_hooks),
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                },
+                || {
+                    trace.push(Event::FlushAll {
                         hooks_read_locked: is_read_locked(&local_hooks),
                         hooks_unlocked: is_unlocked(&local_hooks),
                     });
@@ -1090,13 +1210,15 @@ mod tests {
                     });
                     0x1000_0FF1
                 },
+                || panic!("empty-hook/foreign SHADOW path must not read curr vcpu"),
+                || panic!("empty-hook/foreign SHADOW path must not read flush epoch"),
                 |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
                         rip,
                         hooks_write_locked: is_write_locked(&local_hooks),
                     });
-                    false
+                    PageSplitOutcome::NothingToDo
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -1114,6 +1236,12 @@ mod tests {
                 |root| {
                     trace.push(Event::FlushSingle {
                         root_raw: root.raw(),
+                        hooks_read_locked: is_read_locked(&local_hooks),
+                        hooks_unlocked: is_unlocked(&local_hooks),
+                    });
+                },
+                || {
+                    trace.push(Event::FlushAll {
                         hooks_read_locked: is_read_locked(&local_hooks),
                         hooks_unlocked: is_unlocked(&local_hooks),
                     });
@@ -1170,13 +1298,15 @@ mod tests {
                     });
                     0x1000_0FF1
                 },
+                || panic!("early/HYPERV path must not read curr vcpu"),
+                || panic!("early/HYPERV path must not read flush epoch"),
                 |page_gpa, rip, _state| {
                     trace.push(Event::PageSplit {
                         page_gpa,
                         rip,
                         hooks_write_locked: true,
                     });
-                    false
+                    PageSplitOutcome::NothingToDo
                 },
                 |cr3| {
                     trace.push(Event::SetSlatCr3 {
@@ -1194,6 +1324,12 @@ mod tests {
                 |root| {
                     trace.push(Event::FlushSingle {
                         root_raw: root.raw(),
+                        hooks_read_locked: false,
+                        hooks_unlocked: false,
+                    });
+                },
+                || {
+                    trace.push(Event::FlushAll {
                         hooks_read_locked: false,
                         hooks_unlocked: false,
                     });
@@ -1265,13 +1401,15 @@ mod tests {
                             });
                             0x1000_0FF1
                         },
+                        || panic!("HYPERV branch must not read curr vcpu"),
+                        || panic!("HYPERV branch must not read flush epoch"),
                         |page_gpa, rip, _state| {
                             trace.push(Event::PageSplit {
                                 page_gpa,
                                 rip,
                                 hooks_write_locked: true,
                             });
-                            false
+                            PageSplitOutcome::NothingToDo
                         },
                         |cr3| {
                             trace.push(Event::SetSlatCr3 {
@@ -1289,6 +1427,12 @@ mod tests {
                         |root| {
                             trace.push(Event::FlushSingle {
                                 root_raw: root.raw(),
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                        || {
+                            trace.push(Event::FlushAll {
                                 hooks_read_locked: is_read_locked(&HOOKS),
                                 hooks_unlocked: is_unlocked(&HOOKS),
                             });
@@ -1352,13 +1496,15 @@ mod tests {
                         });
                         0x1000_0FF1
                     },
+                    || panic!("HYPERV branch must not read curr vcpu"),
+                    || panic!("HYPERV branch must not read flush epoch"),
                     |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
                             rip,
                             hooks_write_locked: true,
                         });
-                        false
+                        PageSplitOutcome::NothingToDo
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1376,6 +1522,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -1438,13 +1590,15 @@ mod tests {
                         });
                         0x1000_0FF1
                     },
+                    || panic!("HYPERV miss must not read curr vcpu"),
+                    || panic!("HYPERV miss must not read flush epoch"),
                     |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
                             rip,
                             hooks_write_locked: true,
                         });
-                        false
+                        PageSplitOutcome::NothingToDo
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1462,6 +1616,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: false,
+                            hooks_unlocked: false,
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: false,
                             hooks_unlocked: false,
                         });
@@ -1546,13 +1706,15 @@ mod tests {
                             });
                             0x1000_0FF1
                         },
+                        || panic!("HYPERV branch must not read curr vcpu"),
+                        || panic!("HYPERV branch must not read flush epoch"),
                         |page_gpa, rip, _state| {
                             trace.push(Event::PageSplit {
                                 page_gpa,
                                 rip,
                                 hooks_write_locked: true,
                             });
-                            false
+                            PageSplitOutcome::NothingToDo
                         },
                         |cr3| {
                             // `HOOKS.read()` must be dropped strictly BEFORE `SetSlatCr3` and
@@ -1572,6 +1734,12 @@ mod tests {
                         |root| {
                             trace.push(Event::FlushSingle {
                                 root_raw: root.raw(),
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                        || {
+                            trace.push(Event::FlushAll {
                                 hooks_read_locked: is_read_locked(&HOOKS),
                                 hooks_unlocked: is_unlocked(&HOOKS),
                             });
@@ -1635,13 +1803,15 @@ mod tests {
                         });
                         0x1000_0FF1
                     },
+                    || panic!("HYPERV miss must not read curr vcpu"),
+                    || panic!("HYPERV miss must not read flush epoch"),
                     |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
                             rip,
                             hooks_write_locked: true,
                         });
-                        false
+                        PageSplitOutcome::NothingToDo
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -1659,6 +1829,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: false,
+                            hooks_unlocked: false,
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: false,
                             hooks_unlocked: false,
                         });
@@ -1773,10 +1949,12 @@ mod tests {
                 }
                 let free_after_hook = page::free_count();
                 assert_eq!(free_after_hook, 15);
+                let test_cpu = Vcpu::new();
 
                 // Case A: Split-instruction match -> real `handle_page_split_with_shadow` splits
                 // 2 MiB leaf, records the `SplitExecGrant`, and grants execute on page 15
-                // (monotonic NX -> X) -> stays in SHADOW (skips `SetSlatCr3`) -> flushes -> true.
+                // (`NewlyGranted`) -> stays in SHADOW (skips `SetSlatCr3`) -> broadcasts
+                // `FlushAll` strictly after releasing `HOOKS.write()` -> true.
                 let trace = Trace::new();
                 let handled = handle_with(
                     &HOOKS,
@@ -1809,6 +1987,8 @@ mod tests {
                         });
                         rip_page_va | 0xFF1
                     },
+                    || Some(&test_cpu),
+                    || 0,
                     |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
@@ -1840,6 +2020,138 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                );
+                assert!(handled);
+                assert_eq!(
+                    trace.take(),
+                    [
+                        Event::ReadViolation,
+                        Event::ReadActiveCr3,
+                        Event::ReadHypervCr3,
+                        Event::ReadShadowCr3 {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                        Event::ReadRip {
+                            hooks_unlocked: true,
+                        },
+                        Event::PageSplit {
+                            page_gpa: target_split_gpa,
+                            rip: rip_page_va | 0xFF1,
+                            hooks_write_locked: true,
+                        },
+                        Event::FlushAll {
+                            hooks_read_locked: false,
+                            hooks_unlocked: true,
+                        },
+                    ]
+                );
+                // 1 slab bucket page for `split_exec_grants` + 1 split PT page.
+                assert_eq!(page::free_count(), free_after_hook - 2);
+                assert_eq!(
+                    HOOKS.read().split_exec_grants.as_slice(),
+                    &[SplitExecGrant {
+                        hook_gpa: hooked_gpa,
+                        page_gpa: target_split_gpa,
+                    }]
+                );
+                let split_pde = read_arena_word(shadow_pd, 3);
+                let split_pt_frame = ((split_pde & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
+                assert_eq!(split_pde, expected_table_slat_entry(split_pt_frame as u64));
+                assert_eq!(
+                    read_arena_word(split_pt_frame, 15),
+                    expected_grant_exec(expected_split_pte(large_2m_split, 15))
+                );
+                assert_eq!(
+                    read_arena_word(split_pt_frame, 14),
+                    expected_split_pte(large_2m_split, 14)
+                );
+
+                // Case A2: First repeat violation on the already-executable `target_split_gpa` ->
+                // `handle_page_split_with_shadow` returns `AlreadyExecutable`, so `handle_with`
+                // flushes local `SHADOW` (`FlushSingle(shadow_cr3)`) and stays in `SHADOW`
+                // instead of ping-ponging back to `HYPERV`.
+                let trace = Trace::new();
+                let handled = handle_with(
+                    &HOOKS,
+                    || {
+                        trace.push(Event::ReadViolation);
+                        SlatViolation {
+                            gpa: target_split_gpa | 0x789,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        }
+                    },
+                    || {
+                        trace.push(Event::ReadActiveCr3);
+                        shadow_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadHypervCr3);
+                        hv_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadShadowCr3 {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        shadow_cr3
+                    },
+                    || {
+                        trace.push(Event::ReadRip {
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                        rip_page_va | 0xFF1
+                    },
+                    || Some(&test_cpu),
+                    || 1,
+                    |page_gpa, rip, state| {
+                        trace.push(Event::PageSplit {
+                            page_gpa,
+                            rip,
+                            hooks_write_locked: is_write_locked(&HOOKS),
+                        });
+                        // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                        page_split::handle_page_split_with_shadow(
+                            shadow_cr3,
+                            page_gpa,
+                            rip,
+                            state,
+                            || guest_cr3,
+                        )
+                    },
+                    |cr3| {
+                        trace.push(Event::SetSlatCr3 {
+                            cr3_raw: cr3.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushOnRootSwitch {
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    |root| {
+                        trace.push(Event::FlushSingle {
+                            root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -1871,30 +2183,10 @@ mod tests {
                         },
                     ]
                 );
-                // 1 slab bucket page for `split_exec_grants` + 1 split PT page.
-                assert_eq!(page::free_count(), free_after_hook - 2);
-                assert_eq!(
-                    HOOKS.read().split_exec_grants.as_slice(),
-                    &[SplitExecGrant {
-                        hook_gpa: hooked_gpa,
-                        page_gpa: target_split_gpa,
-                    }]
-                );
-                let split_pde = read_arena_word(shadow_pd, 3);
-                let split_pt_frame = ((split_pde & MASK_4K_PFN_IN_RAW) >> PAGE_SHIFT) as usize;
-                assert_eq!(split_pde, expected_table_slat_entry(split_pt_frame as u64));
-                assert_eq!(
-                    read_arena_word(split_pt_frame, 15),
-                    expected_grant_exec(expected_split_pte(large_2m_split, 15))
-                );
-                assert_eq!(
-                    read_arena_word(split_pt_frame, 14),
-                    expected_split_pte(large_2m_split, 14)
-                );
 
-                // Case A2: Repeat violation on the already-executable `target_split_gpa` ->
-                // `handle_page_split_with_shadow` returns `false` (`AlreadyExecutable`), so
-                // `handle_with` falls back to restoring `HYPERV` and flushing (preventing loops).
+                // Case A3: Second repeat violation on the exact same `(rip, target_split_gpa, epoch)`
+                // -> retry budget exhausted -> falls back to restoring `HYPERV` and
+                // `FlushOnRootSwitch` (preventing infinite loops on unrelated EPT faults).
                 let trace = Trace::new();
                 let handled = handle_with(
                     &HOOKS,
@@ -1927,6 +2219,8 @@ mod tests {
                         });
                         rip_page_va | 0xFF1
                     },
+                    || Some(&test_cpu),
+                    || 1,
                     |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
@@ -1958,6 +2252,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -2034,6 +2334,8 @@ mod tests {
                         });
                         rip_page_va | 0xFF0
                     },
+                    || panic!("non-boundary SHADOW path must not read curr vcpu"),
+                    || panic!("non-boundary SHADOW path must not read flush epoch"),
                     |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
@@ -2065,6 +2367,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -2135,6 +2443,8 @@ mod tests {
                         });
                         rip_page_va | 0xFFF
                     },
+                    || panic!("NothingToDo/OOM SHADOW path must not read curr vcpu"),
+                    || panic!("NothingToDo/OOM SHADOW path must not read flush epoch"),
                     |page_gpa, rip, state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
@@ -2166,6 +2476,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -2338,6 +2654,8 @@ mod tests {
                                         sh_cr3
                                     },
                                     || panic!("HYPERV branch must not read RIP"),
+                                    || panic!("HYPERV branch must not read curr vcpu"),
+                                    || panic!("HYPERV branch must not read flush epoch"),
                                     |_, _, _| panic!("HYPERV branch must not call page_split"),
                                     |c| {
                                         switched_to = Some(c.raw());
@@ -2346,6 +2664,7 @@ mod tests {
                                         flushed = true;
                                     },
                                     |_| panic!("HYPERV -> SHADOW pure switch must not call flush_single"),
+                                    || panic!("HYPERV -> SHADOW pure switch must not call flush_all"),
                                 );
                                 assert!(
                                     !aborted_ref.load(Ordering::Relaxed),
@@ -2394,10 +2713,13 @@ mod tests {
                                     || hv_cr3,
                                     || sh_cr3,
                                     || panic!("HYPERV branch must not read RIP"),
+                                    || panic!("HYPERV branch must not read curr vcpu"),
+                                    || panic!("HYPERV branch must not read flush epoch"),
                                     |_, _, _| panic!("HYPERV branch must not call page_split"),
                                     |_| panic!("miss must not switch SLAT CR3"),
                                     || panic!("miss must not flush SLAT cache"),
                                     |_| panic!("miss must not call flush_single"),
+                                    || panic!("miss must not call flush_all"),
                                 );
                                 assert!(!miss);
                             }
@@ -2441,6 +2763,8 @@ mod tests {
                                         sh_cr3
                                     },
                                     || panic!("HYPERV branch must not read RIP"),
+                                    || panic!("HYPERV branch must not read curr vcpu"),
+                                    || panic!("HYPERV branch must not read flush epoch"),
                                     |_, _, _| panic!("HYPERV branch must not call page_split"),
                                     |c| {
                                         switched_to = Some(c.raw());
@@ -2459,6 +2783,7 @@ mod tests {
                                         flushed = true;
                                     },
                                     |_| panic!("HYPERV -> SHADOW pure switch must not call flush_single"),
+                                    || panic!("HYPERV -> SHADOW pure switch must not call flush_all"),
                                 );
                                 assert!(hit);
                                 assert_eq!(switched_to, Some(sh_cr3.raw()));
@@ -2493,6 +2818,8 @@ mod tests {
                                         sh_cr3
                                     },
                                     || panic!("HYPERV branch must not read RIP"),
+                                    || panic!("HYPERV branch must not read curr vcpu"),
+                                    || panic!("HYPERV branch must not read flush epoch"),
                                     |_, _, _| panic!("HYPERV branch must not call page_split"),
                                     |c| {
                                         switched_to = Some(c.raw());
@@ -2501,6 +2828,7 @@ mod tests {
                                         flushed = true;
                                     },
                                     |_| panic!("HYPERV -> SHADOW pure switch must not call flush_single"),
+                                    || panic!("HYPERV -> SHADOW pure switch must not call flush_all"),
                                 );
                                 assert!(
                                     !aborted_ref.load(Ordering::Relaxed),
@@ -2543,10 +2871,13 @@ mod tests {
                                 || hv_cr3,
                                 || sh_cr3,
                                 || panic!("HYPERV branch must not read RIP"),
+                                || panic!("HYPERV branch must not read curr vcpu"),
+                                || panic!("HYPERV branch must not read flush epoch"),
                                 |_, _, _| panic!("HYPERV branch must not call page_split"),
                                 |_| panic!("miss must not switch SLAT CR3"),
                                 || panic!("miss must not flush SLAT cache"),
                                 |_| panic!("miss must not call flush_single"),
+                                || panic!("miss must not call flush_all"),
                             );
                             assert!(!miss);
                             post_start_reader_validated_ref.fetch_add(1, Ordering::Relaxed);
@@ -2584,6 +2915,8 @@ mod tests {
                                         sh_cr3
                                     },
                                     || panic!("HYPERV branch must not read RIP"),
+                                    || panic!("HYPERV branch must not read curr vcpu"),
+                                    || panic!("HYPERV branch must not read flush epoch"),
                                     |_, _, _| panic!("HYPERV branch must not call page_split"),
                                     |c| {
                                         set_raw = Some(c.raw());
@@ -2592,6 +2925,7 @@ mod tests {
                                         did_flush = true;
                                     },
                                     |_| panic!("HYPERV -> SHADOW pure switch must not call flush_single"),
+                                    || panic!("HYPERV -> SHADOW pure switch must not call flush_all"),
                                 );
                                 if iter % 2 == 1 {
                                     assert!(!handled);
@@ -2621,6 +2955,7 @@ mod tests {
                         let mut worker_abort = AbortFlagOnDrop::new(aborted_ref);
 
                         assert!(test_override::base().is_none());
+                        let worker_cpu = Vcpu::new();
                         let ram = AlignedRam::new(16);
                         let worker_shadow_pml4 = 1usize;
                         let worker_shadow_pdpt = 2usize;
@@ -2737,6 +3072,7 @@ mod tests {
                                         let mut restored = None;
                                         let mut flushed_root_switch = false;
                                         let mut flushed_single = None;
+                                        let mut flushed_all = false;
                                         let handled = handle_with(
                                             &HOOKS,
                                             || SlatViolation {
@@ -2748,6 +3084,8 @@ mod tests {
                                             || hv_cr3,
                                             || worker_shadow_cr3,
                                             || rip_va,
+                                            || Some(&worker_cpu),
+                                            || 0,
                                             |page_gpa, rip, state| {
                                                 assert!(is_write_locked(&HOOKS));
                                                 worker_observed_write_lock_ref
@@ -2764,6 +3102,7 @@ mod tests {
                                             |c| restored = Some(c.raw()),
                                             || flushed_root_switch = true,
                                             |r| flushed_single = Some(r.raw()),
+                                            || flushed_all = true,
                                         );
                                         assert!(
                                             !aborted_ref.load(Ordering::Relaxed),
@@ -2779,10 +3118,8 @@ mod tests {
                                         if after == expected_grant_exec(nx_leaf) {
                                             assert_eq!(restored, None);
                                             assert!(!flushed_root_switch);
-                                            assert_eq!(
-                                                flushed_single,
-                                                Some(worker_shadow_cr3.raw())
-                                            );
+                                            assert_eq!(flushed_single, None);
+                                            assert!(flushed_all);
                                             assert!(
                                                 !writer_finished_ref.load(Ordering::Relaxed),
                                                 "non-HYPERV worker must validate baseline grant while writer is active"
@@ -2792,6 +3129,7 @@ mod tests {
                                             assert_eq!(restored, Some(hv_cr3.raw()));
                                             assert!(flushed_root_switch);
                                             assert_eq!(flushed_single, None);
+                                            assert!(!flushed_all);
                                             if writer_finished_ref.load(Ordering::Relaxed) {
                                                 post_finish_yields += 1;
                                                 assert!(
@@ -2825,6 +3163,8 @@ mod tests {
                                         || hv_cr3,
                                         || worker_shadow_cr3,
                                         || post_start_rip_va,
+                                        || panic!("unhooked baseline control must not read curr vcpu"),
+                                        || panic!("unhooked baseline control must not read flush epoch"),
                                         |page_gpa, rip, state| {
                                             assert!(is_write_locked(&HOOKS));
                                             worker_observed_write_lock_ref
@@ -2841,6 +3181,7 @@ mod tests {
                                         |c| restored = Some(c.raw()),
                                         || flushed = true,
                                         |_| panic!("unhooked baseline control must not call flush_single"),
+                                        || panic!("unhooked baseline control must not call flush_all"),
                                     );
                                     assert!(handled);
                                     assert_eq!(restored, Some(hv_cr3.raw()));
@@ -2881,6 +3222,7 @@ mod tests {
                                         let mut restored = None;
                                         let mut flushed_root_switch = false;
                                         let mut flushed_single = None;
+                                        let mut flushed_all = false;
                                         let handled = handle_with(
                                             &HOOKS,
                                             || SlatViolation {
@@ -2892,6 +3234,8 @@ mod tests {
                                             || hv_cr3,
                                             || worker_shadow_cr3,
                                             || post_start_rip_va,
+                                            || Some(&worker_cpu),
+                                            || 0,
                                             |page_gpa, rip, state| {
                                                 assert!(is_write_locked(&HOOKS));
                                                 worker_observed_write_lock_ref
@@ -2908,6 +3252,7 @@ mod tests {
                                             |c| restored = Some(c.raw()),
                                             || flushed_root_switch = true,
                                             |r| flushed_single = Some(r.raw()),
+                                            || flushed_all = true,
                                         );
                                         assert!(
                                             !aborted_ref.load(Ordering::Relaxed),
@@ -2926,10 +3271,8 @@ mod tests {
                                         if after == expected_grant_exec(post_start_nx_leaf) {
                                             assert_eq!(restored, None);
                                             assert!(!flushed_root_switch);
-                                            assert_eq!(
-                                                flushed_single,
-                                                Some(worker_shadow_cr3.raw())
-                                            );
+                                            assert_eq!(flushed_single, None);
+                                            assert!(flushed_all);
                                             assert!(
                                                 !writer_finished_ref.load(Ordering::Relaxed),
                                                 "non-HYPERV worker must validate post-start grant while writer is active"
@@ -2939,6 +3282,7 @@ mod tests {
                                             assert_eq!(restored, Some(hv_cr3.raw()));
                                             assert!(flushed_root_switch);
                                             assert_eq!(flushed_single, None);
+                                            assert!(!flushed_all);
                                             if writer_finished_ref.load(Ordering::Relaxed) {
                                                 post_finish_yields += 1;
                                                 assert!(
@@ -2973,6 +3317,7 @@ mod tests {
                                     let mut restored = None;
                                     let mut flushed_root_switch = false;
                                     let mut flushed_single = None;
+                                    let mut flushed_all = false;
                                     let handled = handle_with(
                                         &HOOKS,
                                         || SlatViolation {
@@ -2984,6 +3329,8 @@ mod tests {
                                         || hv_cr3,
                                         || worker_shadow_cr3,
                                         || rip_va,
+                                        || Some(&worker_cpu),
+                                        || 0,
                                         |page_gpa, rip, state| {
                                             assert!(is_write_locked(&HOOKS));
                                             worker_observed_write_lock_ref
@@ -3000,6 +3347,7 @@ mod tests {
                                         |c| restored = Some(c.raw()),
                                         || flushed_root_switch = true,
                                         |r| flushed_single = Some(r.raw()),
+                                        || flushed_all = true,
                                     );
                                     assert!(handled);
                                     let after = ram.read_word(worker_target_pt, 5);
@@ -3010,15 +3358,14 @@ mod tests {
                                     if after == expected_grant_exec(nx_leaf) {
                                         assert_eq!(restored, None);
                                         assert!(!flushed_root_switch);
-                                        assert_eq!(
-                                            flushed_single,
-                                            Some(worker_shadow_cr3.raw())
-                                        );
+                                        assert_eq!(flushed_single, None);
+                                        assert!(flushed_all);
                                         non_hv_grants_ref.fetch_add(1, Ordering::Relaxed);
                                     } else {
                                         assert_eq!(restored, Some(hv_cr3.raw()));
                                         assert!(flushed_root_switch);
                                         assert_eq!(flushed_single, None);
+                                        assert!(!flushed_all);
                                     }
                                     non_hv_runs_ref.fetch_add(1, Ordering::Relaxed);
                                     std::thread::yield_now();
@@ -3294,6 +3641,8 @@ mod tests {
                         shadow_cr3
                     },
                     || panic!("HYPERV branch must not read RIP"),
+                    || panic!("HYPERV branch must not read curr vcpu"),
+                    || panic!("HYPERV branch must not read flush epoch"),
                     |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -3311,6 +3660,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -3368,10 +3723,13 @@ mod tests {
                         Cr3(0)
                     },
                     || panic!("HYPERV branch must not read RIP"),
+                    || panic!("HYPERV branch must not read curr vcpu"),
+                    || panic!("HYPERV branch must not read flush epoch"),
                     |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
                     |_| panic!("unpublished shadow root must not call set_slat_cr3"),
                     || panic!("unpublished shadow root must not flush SLAT cache"),
                     |_| panic!("unpublished shadow root must not call flush_single"),
+                    || panic!("unpublished shadow root must not call flush_all"),
                 );
                 assert!(!handled);
                 assert_eq!(
@@ -3422,13 +3780,15 @@ mod tests {
                         });
                         0x0000_1234_5678_9FF1
                     },
+                    || panic!("NothingToDo SHADOW path must not read curr vcpu"),
+                    || panic!("NothingToDo SHADOW path must not read flush epoch"),
                     |page_gpa, rip, _state| {
                         trace.push(Event::PageSplit {
                             page_gpa,
                             rip,
                             hooks_write_locked: is_write_locked(&HOOKS),
                         });
-                        false
+                        PageSplitOutcome::NothingToDo
                     },
                     |cr3| {
                         trace.push(Event::SetSlatCr3 {
@@ -3446,6 +3806,12 @@ mod tests {
                     |root| {
                         trace.push(Event::FlushSingle {
                             root_raw: root.raw(),
+                            hooks_read_locked: is_read_locked(&HOOKS),
+                            hooks_unlocked: is_unlocked(&HOOKS),
+                        });
+                    },
+                    || {
+                        trace.push(Event::FlushAll {
                             hooks_read_locked: is_read_locked(&HOOKS),
                             hooks_unlocked: is_unlocked(&HOOKS),
                         });
@@ -3521,10 +3887,13 @@ mod tests {
                             current_shadow
                         },
                         || panic!("foreign root must not read RIP"),
+                        || panic!("foreign root must not read curr vcpu"),
+                        || panic!("foreign root must not read flush epoch"),
                         |_, _, _| panic!("foreign root must not invoke on_page_split"),
                         |_| panic!("foreign root must not modify active SLAT root"),
                         || panic!("foreign root must not flush SLAT cache"),
                         |_| panic!("foreign root must not call flush_single"),
+                        || panic!("foreign root must not call flush_all"),
                     );
                     assert!(!handled);
                     assert_eq!(
@@ -3606,6 +3975,8 @@ mod tests {
                             });
                             rip
                         },
+                        || panic!("offset {off} < 4081 must never read curr vcpu"),
+                        || panic!("offset {off} < 4081 must never read flush epoch"),
                         |_, _, _| panic!("offset {off} < 4081 must never call on_page_split"),
                         |cr3| {
                             trace.push(Event::SetSlatCr3 {
@@ -3623,6 +3994,12 @@ mod tests {
                         |root| {
                             trace.push(Event::FlushSingle {
                                 root_raw: root.raw(),
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                        || {
+                            trace.push(Event::FlushAll {
                                 hooks_read_locked: is_read_locked(&HOOKS),
                                 hooks_unlocked: is_unlocked(&HOOKS),
                             });
@@ -3672,10 +4049,13 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || 0xFFFF_F800_1234_0FF0,
+                    || panic!("offset 4080 must never read curr vcpu"),
+                    || panic!("offset 4080 must never read flush epoch"),
                     |_, _, _| panic!("offset 4080 must never call on_page_split"),
                     |cr3| switched = Some(cr3),
                     || flushed = true,
                     |_| panic!("pure SHADOW -> HYPERV switch must not call flush_single"),
+                    || panic!("pure SHADOW -> HYPERV switch must not call flush_all"),
                 );
                 assert!(handled);
                 assert_eq!(switched, Some(hv_cr3));
@@ -3684,9 +4064,15 @@ mod tests {
 
                 // Positive boundary controls (`4081..=4095`): reads RIP BEFORE taking write lock,
                 // then acquires `HOOKS.write()` and invokes `on_page_split` with exact `(page_gpa, rip)`.
-                // Test both `on_page_split -> true` (stay in SHADOW + `FlushSingle(shadow_cr3)`)
-                // and `false` (switch to HYPERV + `FlushOnRootSwitch`).
-                for (off, grant_result) in [(4081u64, true), (4088u64, false), (4095u64, true)] {
+                // Test all three `PageSplitOutcome` variants: `NewlyGranted` (stay + `FlushAll`),
+                // `AlreadyExecutable` (stay + `FlushSingle(shadow_cr3)`), and `NothingToDo`
+                // (switch to HYPERV + `FlushOnRootSwitch`).
+                let test_cpu = Vcpu::new();
+                for (off, outcome) in [
+                    (4081u64, PageSplitOutcome::NewlyGranted),
+                    (4088u64, PageSplitOutcome::NothingToDo),
+                    (4095u64, PageSplitOutcome::AlreadyExecutable),
+                ] {
                     let rip = 0xFFFF_F800_1234_0000u64 | off;
                     let trace = Trace::new();
                     let handled = handle_with(
@@ -3720,13 +4106,15 @@ mod tests {
                             });
                             rip
                         },
+                        || Some(&test_cpu),
+                        || 0,
                         |page_gpa, passed_rip, _state| {
                             trace.push(Event::PageSplit {
                                 page_gpa,
                                 rip: passed_rip,
                                 hooks_write_locked: is_write_locked(&HOOKS),
                             });
-                            grant_result
+                            outcome
                         },
                         |cr3| {
                             trace.push(Event::SetSlatCr3 {
@@ -3744,6 +4132,12 @@ mod tests {
                         |root| {
                             trace.push(Event::FlushSingle {
                                 root_raw: root.raw(),
+                                hooks_read_locked: is_read_locked(&HOOKS),
+                                hooks_unlocked: is_unlocked(&HOOKS),
+                            });
+                        },
+                        || {
+                            trace.push(Event::FlushAll {
                                 hooks_read_locked: is_read_locked(&HOOKS),
                                 hooks_unlocked: is_unlocked(&HOOKS),
                             });
@@ -3767,22 +4161,31 @@ mod tests {
                             hooks_write_locked: true,
                         },
                     ];
-                    if grant_result {
-                        expected.push(Event::FlushSingle {
-                            root_raw: shadow_cr3.raw(),
-                            hooks_read_locked: false,
-                            hooks_unlocked: true,
-                        });
-                    } else {
-                        expected.push(Event::SetSlatCr3 {
-                            cr3_raw: hv_cr3.raw(),
-                            hooks_read_locked: false,
-                            hooks_unlocked: true,
-                        });
-                        expected.push(Event::FlushOnRootSwitch {
-                            hooks_read_locked: false,
-                            hooks_unlocked: true,
-                        });
+                    match outcome {
+                        PageSplitOutcome::NewlyGranted => {
+                            expected.push(Event::FlushAll {
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
+                            });
+                        }
+                        PageSplitOutcome::AlreadyExecutable => {
+                            expected.push(Event::FlushSingle {
+                                root_raw: shadow_cr3.raw(),
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
+                            });
+                        }
+                        PageSplitOutcome::NothingToDo => {
+                            expected.push(Event::SetSlatCr3 {
+                                cr3_raw: hv_cr3.raw(),
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
+                            });
+                            expected.push(Event::FlushOnRootSwitch {
+                                hooks_read_locked: false,
+                                hooks_unlocked: true,
+                            });
+                        }
                     }
                     assert_eq!(trace.take(), expected);
                     assert!(is_unlocked(&HOOKS));
@@ -3818,10 +4221,13 @@ mod tests {
                     || hv_cr3,
                     || panic!("zero-hook HYPERV fast path must not read shadow_cr3"),
                     || panic!("HYPERV branch must not read RIP"),
+                    || panic!("zero-hook HYPERV fast path must not read curr vcpu"),
+                    || panic!("zero-hook HYPERV fast path must not read flush epoch"),
                     |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
                     |_| panic!("zero-hook HYPERV fast path must not switch SLAT CR3"),
                     || panic!("zero-hook HYPERV fast path must not flush SLAT cache"),
                     |_| panic!("zero-hook HYPERV fast path must not call flush_single"),
+                    || panic!("zero-hook HYPERV fast path must not call flush_all"),
                 );
                 assert!(!handled_hv);
 
@@ -3841,10 +4247,13 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || 0xFFFF_F800_0000_0FFF,
+                    || panic!("zero-hook SHADOW path must not read curr vcpu"),
+                    || panic!("zero-hook SHADOW path must not read flush epoch"),
                     |_, _, _| panic!("zero-hook SHADOW path must not acquire write lock or split"),
                     |cr3| restored = Some(cr3),
                     || flushed = true,
                     |_| panic!("zero-hook SHADOW return must not call flush_single"),
+                    || panic!("zero-hook SHADOW return must not call flush_all"),
                 );
                 assert!(handled_sh);
                 assert_eq!(restored, Some(hv_cr3));
@@ -3885,6 +4294,8 @@ mod tests {
                         shadow_cr3
                     },
                     || panic!("HYPERV branch must not read RIP"),
+                    || panic!("HYPERV branch must not read curr vcpu"),
+                    || panic!("HYPERV branch must not read flush epoch"),
                     |_, _, _| panic!("HYPERV branch must not invoke on_page_split"),
                     |cr3| {
                         assert_eq!(cr3, shadow_cr3);
@@ -3902,6 +4313,7 @@ mod tests {
                         acquired_write_in_flush = true;
                     },
                     |_| panic!("HYPERV -> SHADOW pure switch must not call flush_single"),
+                    || panic!("HYPERV -> SHADOW pure switch must not call flush_all"),
                 );
                 assert!(handled);
                 assert!(read_locked_at_shadow_load);
@@ -4002,10 +4414,13 @@ mod tests {
                     );
                 }
 
+                let test_cpu = Vcpu::new();
+
                 // First violation: transitions leaf from NX to X+UME (`NewlyGranted`) -> stays in
-                // SHADOW (no `set_slat_cr3`) and calls `flush_single(shadow_cr3)` only.
+                // SHADOW (no `set_slat_cr3`) and broadcasts `flush_all` strictly after releasing
+                // `HOOKS.write()`.
                 let mut switched = None;
-                let mut flushed_single = None;
+                let mut flushed_all = false;
                 let handled = handle_with(
                     &HOOKS,
                     || SlatViolation {
@@ -4017,6 +4432,8 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || rip_page_va | 0xFF1,
+                    || Some(&test_cpu),
+                    || 0,
                     |page_gpa, rip, state| {
                         // SAFETY: Valid synthetic tables under active `with_identity_map`.
                         page_split::handle_page_split_with_shadow(
@@ -4028,20 +4445,60 @@ mod tests {
                         )
                     },
                     |cr3| switched = Some(cr3),
-                    || panic!("stay_in_shadow must not call flush_on_root_switch"),
-                    |root| flushed_single = Some(root),
+                    || panic!("NewlyGranted stay_in_shadow must not call flush_on_root_switch"),
+                    |_| panic!("NewlyGranted stay_in_shadow must broadcast flush_all, not flush_single"),
+                    || {
+                        assert!(is_unlocked(&HOOKS));
+                        flushed_all = true;
+                    },
                 );
                 assert!(handled);
                 assert_eq!(switched, None);
-                assert_eq!(flushed_single, Some(shadow_cr3));
+                assert!(flushed_all);
 
                 // Granting execute on the split-instruction neighbor page must enable BOTH
                 // supervisor execute (bit 2) AND MBEC user-mode-execute (bit 10).
                 let updated = read_arena_word(shadow_target_pt, 9);
                 assert_eq!(updated, nx_leaf_mbec_clear | (1u64 << 2) | (1u64 << 10));
 
-                // Repeat violation on the already-executable leaf: returns `false`
-                // (`AlreadyExecutable`) and falls back to restoring `HYPERV` + `flush_on_root_switch`.
+                // First repeat violation on the already-executable leaf (`AlreadyExecutable`):
+                // invalidates local `SHADOW` via `flush_single(shadow_cr3)` and stays in `SHADOW`.
+                let mut switched_stale = None;
+                let mut flushed_single_stale = None;
+                let handled_stale = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: target_gpa | 0x10,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || rip_page_va | 0xFF1,
+                    || Some(&test_cpu),
+                    || 1,
+                    |page_gpa, rip, state| {
+                        // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                        page_split::handle_page_split_with_shadow(
+                            shadow_cr3,
+                            page_gpa,
+                            rip,
+                            state,
+                            || guest_cr3,
+                        )
+                    },
+                    |cr3| switched_stale = Some(cr3),
+                    || panic!("first AlreadyExecutable retry must not call flush_on_root_switch"),
+                    |root| flushed_single_stale = Some(root),
+                    || panic!("AlreadyExecutable must not call flush_all"),
+                );
+                assert!(handled_stale);
+                assert_eq!(switched_stale, None);
+                assert_eq!(flushed_single_stale, Some(shadow_cr3));
+
+                // Second repeat violation on the same `(rip, target_gpa, epoch)`: bounded retry
+                // budget exhausted -> falls back to restoring `HYPERV` + `flush_on_root_switch`.
                 let mut switched_repeat = None;
                 let mut flushed_repeat = false;
                 let handled_repeat = handle_with(
@@ -4055,6 +4512,8 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || rip_page_va | 0xFF1,
+                    || Some(&test_cpu),
+                    || 1,
                     |page_gpa, rip, state| {
                         // SAFETY: Valid synthetic tables under active `with_identity_map`.
                         page_split::handle_page_split_with_shadow(
@@ -4067,7 +4526,8 @@ mod tests {
                     },
                     |cr3| switched_repeat = Some(cr3),
                     || flushed_repeat = true,
-                    |_| panic!("SHADOW -> HYPERV repeat fallback must not call flush_single"),
+                    |_| panic!("exhausted AlreadyExecutable fallback must not call flush_single"),
+                    || panic!("exhausted AlreadyExecutable fallback must not call flush_all"),
                 );
                 assert!(handled_repeat);
                 assert_eq!(switched_repeat, Some(hv_cr3));
@@ -4185,10 +4645,13 @@ mod tests {
 
                 use core::cell::Cell;
 
+                let test_cpu = Vcpu::new();
+
                 // 1. HYPERV -> SHADOW pure entry: switches to `shadow_cr3` with ZERO INVEPT.
                 let active = Cell::new(hv_cr3);
                 let invept_calls: RefCell<Vec<(InveptType, InveptDescriptor)>> =
                     RefCell::new(Vec::new());
+                let broadcast_count = Cell::new(0usize);
                 let entered = handle_with(
                     &HOOKS,
                     || SlatViolation {
@@ -4200,6 +4663,8 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || panic!("HYPERV entry must not read RIP"),
+                    || panic!("HYPERV entry must not read curr vcpu"),
+                    || panic!("HYPERV entry must not read flush epoch"),
                     |_, _, _| panic!("HYPERV entry must not run page_split"),
                     |cr3| active.set(cr3),
                     || {
@@ -4212,9 +4677,13 @@ mod tests {
                             invept_calls.borrow_mut().push((ty, *desc));
                         });
                     },
+                    || {
+                        broadcast_count.set(broadcast_count.get() + 1);
+                    },
                 );
                 assert!(entered);
                 assert_eq!(active.get(), shadow_cr3);
+                assert_eq!(broadcast_count.get(), 0);
                 assert!(
                     invept_calls.borrow().is_empty(),
                     "Intel HYPERV -> SHADOW pure switch must perform zero INVEPT"
@@ -4233,6 +4702,8 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || rip_page_va | 0x100,
+                    || panic!("non-boundary SHADOW return must not read curr vcpu"),
+                    || panic!("non-boundary SHADOW return must not read flush epoch"),
                     |_, _, _| panic!("non-boundary SHADOW return must not run page_split"),
                     |cr3| active.set(cr3),
                     || {
@@ -4245,16 +4716,20 @@ mod tests {
                             invept_calls.borrow_mut().push((ty, *desc));
                         });
                     },
+                    || {
+                        broadcast_count.set(broadcast_count.get() + 1);
+                    },
                 );
                 assert!(returned);
                 assert_eq!(active.get(), hv_cr3);
+                assert_eq!(broadcast_count.get(), 0);
                 assert!(
                     invept_calls.borrow().is_empty(),
                     "Intel full hooked round-trip (HYPERV -> SHADOW -> HYPERV) must perform zero INVEPT"
                 );
 
-                // 3. `stay_in_shadow == true` after real `page_split` grants execute: stays in
-                //    `shadow_cr3` and performs EXACTLY ONE `INVEPT SingleContext(shadow_cr3)`.
+                // 3. `NewlyGranted` after real `page_split` grants execute: stays in `shadow_cr3`
+                //    and invokes `flush_all` (local both-root INVEPT + cross-vCPU broadcast).
                 active.set(shadow_cr3);
                 let stayed = handle_with(
                     &HOOKS,
@@ -4267,6 +4742,8 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || rip_page_va | 0xFF1,
+                    || Some(&test_cpu),
+                    || 0,
                     |page_gpa, rip, state| {
                         // SAFETY: Valid synthetic tables under active `with_identity_map`.
                         page_split::handle_page_split_with_shadow(
@@ -4288,9 +4765,75 @@ mod tests {
                             invept_calls.borrow_mut().push((ty, *desc));
                         });
                     },
+                    || {
+                        broadcast_count.set(broadcast_count.get() + 1);
+                        Intel::flush_slat_both_with(hv_cr3, shadow_cr3, |ty, desc| {
+                            invept_calls.borrow_mut().push((ty, *desc));
+                        });
+                    },
                 );
                 assert!(stayed);
                 assert_eq!(active.get(), shadow_cr3);
+                assert_eq!(broadcast_count.get(), 1);
+                assert_eq!(
+                    invept_calls.borrow().as_slice(),
+                    &[
+                        (
+                            InveptType::SingleContext,
+                            InveptDescriptor::new(hv_cr3.raw())
+                        ),
+                        (
+                            InveptType::SingleContext,
+                            InveptDescriptor::new(shadow_cr3.raw())
+                        ),
+                    ]
+                );
+
+                // 4a. First `AlreadyExecutable` boundary fault (stale local `SHADOW` translation):
+                //     stays in `shadow_cr3` and performs EXACTLY ONE `INVEPT SingleContext(shadow_cr3)`
+                //     with zero cross-vCPU broadcast.
+                invept_calls.borrow_mut().clear();
+                let stayed_stale = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: target_gpa | 0x10,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || active.get(),
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || rip_page_va | 0xFF1,
+                    || Some(&test_cpu),
+                    || 1,
+                    |page_gpa, rip, state| {
+                        // SAFETY: Valid synthetic tables under active `with_identity_map`.
+                        page_split::handle_page_split_with_shadow(
+                            shadow_cr3,
+                            page_gpa,
+                            rip,
+                            state,
+                            || guest_cr3,
+                        )
+                    },
+                    |cr3| active.set(cr3),
+                    || {
+                        Intel::flush_slat_on_root_switch_with(|ty, desc| {
+                            invept_calls.borrow_mut().push((ty, *desc));
+                        });
+                    },
+                    |root| {
+                        Intel::flush_slat_single_with(root, |ty, desc| {
+                            invept_calls.borrow_mut().push((ty, *desc));
+                        });
+                    },
+                    || {
+                        broadcast_count.set(broadcast_count.get() + 1);
+                    },
+                );
+                assert!(stayed_stale);
+                assert_eq!(active.get(), shadow_cr3);
+                assert_eq!(broadcast_count.get(), 1);
                 assert_eq!(
                     invept_calls.borrow().as_slice(),
                     &[(
@@ -4299,8 +4842,8 @@ mod tests {
                     )]
                 );
 
-                // 4. Repeat boundary fault (`AlreadyExecutable` -> `stay_in_shadow == false`):
-                //    returns to `hv_cr3` with ZERO INVEPT.
+                // 4b. Second repeat `AlreadyExecutable` boundary fault on the same `(rip, gpa, epoch)`:
+                //     bounded retry exhausted -> returns to `hv_cr3` with ZERO INVEPT.
                 invept_calls.borrow_mut().clear();
                 let returned_after_repeat = handle_with(
                     &HOOKS,
@@ -4313,6 +4856,8 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || rip_page_va | 0xFF1,
+                    || Some(&test_cpu),
+                    || 1,
                     |page_gpa, rip, state| {
                         // SAFETY: Valid synthetic tables under active `with_identity_map`.
                         page_split::handle_page_split_with_shadow(
@@ -4334,9 +4879,13 @@ mod tests {
                             invept_calls.borrow_mut().push((ty, *desc));
                         });
                     },
+                    || {
+                        broadcast_count.set(broadcast_count.get() + 1);
+                    },
                 );
                 assert!(returned_after_repeat);
                 assert_eq!(active.get(), hv_cr3);
+                assert_eq!(broadcast_count.get(), 1);
                 assert!(invept_calls.borrow().is_empty());
 
                 // 5. Mutation flush (`flush_slat_both_with` / `flush_slat_cache_with`) still
@@ -4360,7 +4909,7 @@ mod tests {
                 );
 
                 // 6. Without single-context INVEPT (bit 25 = 0): pure switch STILL emits ZERO
-                //    INVEPT, while `stay_in_shadow == true` falls back to `AllContext(0)`.
+                //    INVEPT, while `AlreadyExecutable` local retry falls back to `AllContext(0)`.
                 Intel::init_with(
                     &default_bi,
                     || CPUID_01_ECX_VMX,
@@ -4373,6 +4922,7 @@ mod tests {
                 );
                 assert!(!Intel::single_context_invept_supported());
 
+                let fallback_cpu = Vcpu::new();
                 invept_calls.borrow_mut().clear();
                 let stayed_fallback = handle_with(
                     &HOOKS,
@@ -4385,8 +4935,10 @@ mod tests {
                     || hv_cr3,
                     || shadow_cr3,
                     || rip_page_va | 0xFF1,
-                    |_, _, _| true,
-                    |_| panic!("stay_in_shadow must not call set_slat_cr3"),
+                    || Some(&fallback_cpu),
+                    || 2,
+                    |_, _, _| PageSplitOutcome::AlreadyExecutable,
+                    |_| panic!("AlreadyExecutable retry must not call set_slat_cr3"),
                     || {
                         Intel::flush_slat_on_root_switch_with(|ty, desc| {
                             invept_calls.borrow_mut().push((ty, *desc));
@@ -4397,6 +4949,7 @@ mod tests {
                             invept_calls.borrow_mut().push((ty, *desc));
                         });
                     },
+                    || panic!("AlreadyExecutable must not call flush_all"),
                 );
                 assert!(stayed_fallback);
                 assert_eq!(
@@ -4527,10 +5080,13 @@ mod tests {
                         || hv_cr3,
                         || shadow_cr3,
                         || panic!("HYPERV entry must not read RIP"),
+                        || panic!("HYPERV entry must not read curr vcpu"),
+                        || panic!("HYPERV entry must not read flush epoch"),
                         |_, _, _| panic!("HYPERV entry must not run page_split"),
                         |cr3| Amd::set_slat_cr3_in_vmcb(vmcb_ptr, cr3),
                         || Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr),
                         |root| Amd::flush_slat_single_in_vmcb(vmcb_ptr, root),
+                        || panic!("HYPERV entry must not call flush_all"),
                     );
                     assert!(entered);
                     assert_eq!(Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()), shadow_cr3);
@@ -4560,10 +5116,13 @@ mod tests {
                         || hv_cr3,
                         || shadow_cr3,
                         || 0xFFFF_F800_1234_0100,
+                        || panic!("non-boundary SHADOW return must not read curr vcpu"),
+                        || panic!("non-boundary SHADOW return must not read flush epoch"),
                         |_, _, _| panic!("non-boundary SHADOW return must not run page_split"),
                         |cr3| Amd::set_slat_cr3_in_vmcb(vmcb_ptr, cr3),
                         || Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr),
                         |root| Amd::flush_slat_single_in_vmcb(vmcb_ptr, root),
+                        || panic!("non-boundary SHADOW return must not call flush_all"),
                     );
                     assert!(returned);
                     assert_eq!(Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()), hv_cr3);
@@ -4591,10 +5150,13 @@ mod tests {
                         || hv_cr3,
                         || shadow_cr3,
                         || panic!("HYPERV entry must not read RIP"),
+                        || panic!("HYPERV entry must not read curr vcpu"),
+                        || panic!("HYPERV entry must not read flush epoch"),
                         |_, _, _| panic!("HYPERV entry must not run page_split"),
                         |cr3| Amd::set_slat_cr3_in_vmcb(vmcb_ptr, cr3),
                         || Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr),
                         |root| Amd::flush_slat_single_in_vmcb(vmcb_ptr, root),
+                        || panic!("HYPERV entry must not call flush_all"),
                     );
                     assert!(entered_preserve);
                     assert_eq!(Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()), shadow_cr3);
@@ -4603,13 +5165,15 @@ mod tests {
                         TlbControl::FLUSH_ENTIRE_TLB
                     );
 
-                    // 4. `stay_in_shadow == true` keeps `nested_cr3 == shadow_cr3` and writes
-                    //    `0x03` / `0x01`.
+                    // 4a. `NewlyGranted` keeps `nested_cr3 == shadow_cr3`, calls `flush_all`,
+                    //     and writes `0x03` / `0x01`.
+                    let amd_cpu = Vcpu::new();
                     addr_of_mut!((*vmcb_ptr).control.clean)
                         .write_volatile(VmcbClean(0xFFFF_FFFF));
                     addr_of_mut!((*vmcb_ptr).control.tlb_control)
                         .write_volatile(TlbControl::DO_NOT_FLUSH);
-                    let stayed = handle_with(
+                    let mut amd_flushed_all = false;
+                    let stayed_new = handle_with(
                         &HOOKS,
                         || SlatViolation {
                             gpa: hooked_gpa + 0x1000,
@@ -4620,12 +5184,19 @@ mod tests {
                         || hv_cr3,
                         || shadow_cr3,
                         || 0xFFFF_F800_1234_0FF1,
-                        |_, _, _| true,
-                        |_| panic!("stay_in_shadow must not rewrite nested_cr3"),
-                        || panic!("stay_in_shadow must not call flush_on_root_switch"),
-                        |root| Amd::flush_slat_single_in_vmcb(vmcb_ptr, root),
+                        || Some(&amd_cpu),
+                        || 0,
+                        |_, _, _| PageSplitOutcome::NewlyGranted,
+                        |_| panic!("NewlyGranted stay_in_shadow must not rewrite nested_cr3"),
+                        || panic!("NewlyGranted stay_in_shadow must not call flush_on_root_switch"),
+                        |_| panic!("NewlyGranted stay_in_shadow must broadcast flush_all"),
+                        || {
+                            amd_flushed_all = true;
+                            Amd::flush_slat_both_in_vmcb(vmcb_ptr);
+                        },
                     );
-                    assert!(stayed);
+                    assert!(stayed_new);
+                    assert!(amd_flushed_all);
                     assert_eq!(Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()), shadow_cr3);
                     assert_eq!(
                         addr_of!((*vmcb_ptr).control.clean).read_volatile(),
@@ -4635,7 +5206,673 @@ mod tests {
                         addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
                         expected_tlb
                     );
+
+                    // 4b. First `AlreadyExecutable` keeps `nested_cr3 == shadow_cr3`, calls
+                    //     `flush_single`, and writes `0x03` / `0x01`.
+                    addr_of_mut!((*vmcb_ptr).control.clean)
+                        .write_volatile(VmcbClean(0xFFFF_FFFF));
+                    addr_of_mut!((*vmcb_ptr).control.tlb_control)
+                        .write_volatile(TlbControl::DO_NOT_FLUSH);
+                    let stayed_already = handle_with(
+                        &HOOKS,
+                        || SlatViolation {
+                            gpa: hooked_gpa + 0x1000,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        },
+                        || Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()),
+                        || hv_cr3,
+                        || shadow_cr3,
+                        || 0xFFFF_F800_1234_0FF1,
+                        || Some(&amd_cpu),
+                        || 1,
+                        |_, _, _| PageSplitOutcome::AlreadyExecutable,
+                        |_| panic!("first AlreadyExecutable must not rewrite nested_cr3"),
+                        || panic!("first AlreadyExecutable must not call flush_on_root_switch"),
+                        |root| Amd::flush_slat_single_in_vmcb(vmcb_ptr, root),
+                        || panic!("AlreadyExecutable must not call flush_all"),
+                    );
+                    assert!(stayed_already);
+                    assert_eq!(Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()), shadow_cr3);
+                    assert_eq!(
+                        addr_of!((*vmcb_ptr).control.clean).read_volatile(),
+                        VmcbClean(0xFFFF_FFFF)
+                    );
+                    assert_eq!(
+                        addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                        expected_tlb
+                    );
+
+                    // 4c. Second `AlreadyExecutable` on the same `(rip, gpa, epoch)` falls back
+                    //     to `hv_cr3` and writes `0x03` / `0x01`.
+                    addr_of_mut!((*vmcb_ptr).control.clean)
+                        .write_volatile(VmcbClean(0xFFFF_FFFF));
+                    addr_of_mut!((*vmcb_ptr).control.tlb_control)
+                        .write_volatile(TlbControl::DO_NOT_FLUSH);
+                    let fallback_already = handle_with(
+                        &HOOKS,
+                        || SlatViolation {
+                            gpa: hooked_gpa + 0x1000,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        },
+                        || Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()),
+                        || hv_cr3,
+                        || shadow_cr3,
+                        || 0xFFFF_F800_1234_0FF1,
+                        || Some(&amd_cpu),
+                        || 1,
+                        |_, _, _| PageSplitOutcome::AlreadyExecutable,
+                        |cr3| Amd::set_slat_cr3_in_vmcb(vmcb_ptr, cr3),
+                        || Amd::flush_slat_on_root_switch_in_vmcb(vmcb_ptr),
+                        |_| panic!("exhausted AlreadyExecutable must not call flush_single"),
+                        || panic!("exhausted AlreadyExecutable must not call flush_all"),
+                    );
+                    assert!(fallback_already);
+                    assert_eq!(Amd::slat_cr3_from_vmcb(vmcb_ptr.cast_const()), hv_cr3);
+                    assert_eq!(
+                        addr_of!((*vmcb_ptr).control.clean).read_volatile(),
+                        VmcbClean(0xFFFF_FFEF)
+                    );
+                    assert_eq!(
+                        addr_of!((*vmcb_ptr).control.tlb_control).read_volatile(),
+                        expected_tlb
+                    );
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn newly_granted_broadcasts_epoch_acked_flush_and_peer_stale_tlb_recovers_without_ping_pong() {
+        use crate::arch::intel::{
+            CPUID_01_ECX_VMX, IA32_VMX_EPT_VPID_CAP, IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT,
+            IA32_VMX_PROCBASED_CTLS, IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+            IA32_VMX_PROCBASED_CTLS2, IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT, Intel,
+            test_support::IntelGlobalsGuard,
+        };
+        use crate::intr::nmi::test_support::{SyntheticXApicPage, with_xapic_mmio};
+        use crate::slat::hook::cache;
+        use crate::vcpu::test_support::with_vcpu_heap;
+        use apic::ICR_REG;
+        use core::cell::Cell;
+        use ia32::vmx::{InveptDescriptor, InveptType};
+        use shared::boot_info::BootInfo;
+
+        // Lock hierarchy across test fixtures: `with_vcpu_heap` (page/vcpu arena) ->
+        // `with_xapic_mmio` (`APIC_INST`) -> `IntelGlobalsGuard`.
+        let run = || {
+            assert_hooks_clean();
+            let _hooks_guard = HooksResetGuard;
+
+            let bi = BootInfo {
+                curr_cpu_id_gs_off: 0x184,
+                cpu_count: 3,
+                ..BootInfo::default()
+            };
+            assert_eq!(vcpu::init(&bi), Ok(()));
+            vcpu::foreach(|cpu, _| {
+                let _ = cpu.mark_active();
+            });
+            assert_eq!(cache::current_epoch(), 0);
+            assert_eq!(cache::min_acked_epoch(), 0);
+
+            const POISON: u32 = 0xA5A5_5A5A;
+            let apic_page = SyntheticXApicPage::new(POISON);
+            let icr_low_off = ICR_REG.xapic() as usize;
+            let icr_high_off = icr_low_off + 0x10;
+
+            let ram = AlignedRam::new(16);
+            let hv_cr3 = make_cr3(1, 0x001E);
+            let shadow_pml4 = 2usize;
+            let shadow_pdpt = 3usize;
+            let shadow_pd = 4usize;
+            let shadow_guest_pt = 5usize;
+            let shadow_target_pt = 6usize;
+            let guest_pml4_frame = 7usize;
+            let guest_pdpt_frame = 8usize;
+            let guest_pd_frame = 9usize;
+            let guest_pt_frame = 10usize;
+
+            let shadow_cr3 = make_cr3(shadow_pml4, 0x001E);
+            let guest_pml4_gpa = make_gpa(0, 0, 1, 0, 0);
+            let guest_pdpt_gpa = make_gpa(0, 0, 1, 1, 0);
+            let guest_pd_gpa = make_gpa(0, 0, 1, 2, 0);
+            let guest_pt_gpa = make_gpa(0, 0, 1, 3, 0);
+            let guest_cr3 = Cr3(guest_pml4_gpa);
+
+            ram.write_word(
+                shadow_pml4,
+                0,
+                expected_table_slat_entry(shadow_pdpt as u64),
+            );
+            ram.write_word(shadow_pdpt, 0, expected_table_slat_entry(shadow_pd as u64));
+            ram.write_word(
+                shadow_pd,
+                1,
+                expected_table_slat_entry(shadow_guest_pt as u64),
+            );
+            ram.write_word(
+                shadow_pd,
+                3,
+                expected_table_slat_entry(shadow_target_pt as u64),
+            );
+            ram.write_word(
+                shadow_guest_pt,
+                0,
+                expected_table_slat_entry(guest_pml4_frame as u64),
+            );
+            ram.write_word(
+                shadow_guest_pt,
+                1,
+                expected_table_slat_entry(guest_pdpt_frame as u64),
+            );
+            ram.write_word(
+                shadow_guest_pt,
+                2,
+                expected_table_slat_entry(guest_pd_frame as u64),
+            );
+            ram.write_word(
+                shadow_guest_pt,
+                3,
+                expected_table_slat_entry(guest_pt_frame as u64),
+            );
+
+            let rip_page_va = make_va(0, 0, 0, 4, 0);
+            let hooked_gpa = make_gpa(0, 0, 2, 0, 0);
+            let neighbor_gpa = make_gpa(0, 0, 3, 9, 0);
+            ram.write_word(guest_pml4_frame, 0, guest_pdpt_gpa | 0x3);
+            ram.write_word(guest_pdpt_frame, 0, guest_pd_gpa | 0x3);
+            ram.write_word(guest_pd_frame, 0, guest_pt_gpa | 0x3);
+            ram.write_word(guest_pt_frame, 4, hooked_gpa | 0x3);
+            ram.write_word(guest_pt_frame, 5, neighbor_gpa | 0x3);
+            let nx_neighbor = rich_nx_4k_leaf(0x0001_2345);
+            ram.write_word(shadow_target_pt, 9, nx_neighbor);
+
+            {
+                let mut state = HOOKS.write();
+                assert_eq!(
+                    state.list.push_front(HookInfo {
+                        gpa: hooked_gpa,
+                        original_hpa: 0x10_0000,
+                        shadow_hpa: 0x20_0000,
+                        shadow_owned: false,
+                    }),
+                    Ok(())
+                );
+            }
+
+            let run_mmio = || {
+                let _intel_guard = IntelGlobalsGuard::acquire();
+                let default_bi = BootInfo::default();
+                Intel::init_with(
+                    &default_bi,
+                    || CPUID_01_ECX_VMX,
+                    |msr| match msr {
+                        IA32_VMX_PROCBASED_CTLS => IA32_VMX_PROCBASED_CTLS_SECONDARY_CONTROLS,
+                        IA32_VMX_PROCBASED_CTLS2 => IA32_VMX_PROCBASED_CTLS2_ENABLE_EPT,
+                        IA32_VMX_EPT_VPID_CAP => IA32_VMX_EPT_VPID_CAP_SINGLE_CONTEXT_INVEPT,
+                        _ => 0,
+                    },
+                );
+                assert!(Intel::single_context_invept_supported());
+
+                // SAFETY: `ram` is a live 4 KiB-aligned allocation scoped strictly inside this
+                // single-threaded closure; no derived pointers escape.
+                unsafe {
+                    test_override::with_identity_map(ram.base(), || {
+                        // 1. vCPU 0 hits cross-page split on `neighbor_gpa` (NX -> X, `NewlyGranted`):
+                        //    - `HOOKS.write()` is released strictly before `flush_all`.
+                        //    - `flush_all` bumps `FLUSH_EPOCH`, runs local both-root INVEPT, acks
+                        //      vCPU 0, flags peers 1 & 2, and writes xAPIC `AllButSelf` NMI ICR.
+                        //    - vCPU 0 stays in `SHADOW` without touching `set_slat_cr3`.
+                        let vcpu0_active = Cell::new(shadow_cr3);
+                        let vcpu0_invept: RefCell<Vec<(InveptType, InveptDescriptor)>> =
+                            RefCell::new(Vec::new());
+                        let flush_all_ran_unlocked = Cell::new(false);
+
+                        let handled_0 = handle_with(
+                            &HOOKS,
+                            || SlatViolation {
+                                gpa: neighbor_gpa | 0x10,
+                                access: PagePerm::EXECUTE,
+                                caused_by_translation: true,
+                            },
+                            || vcpu0_active.get(),
+                            || hv_cr3,
+                            || shadow_cr3,
+                            || rip_page_va | 0xFF1,
+                            || Some(vcpu::get(0)),
+                            cache::current_epoch,
+                            |page_gpa, rip, state| {
+                                assert!(is_write_locked(&HOOKS));
+                                // SAFETY: Valid synthetic tables inside `ram`.
+                                page_split::handle_page_split_with_shadow(
+                                    shadow_cr3,
+                                    page_gpa,
+                                    rip,
+                                    state,
+                                    || guest_cr3,
+                                )
+                            },
+                            |cr3| vcpu0_active.set(cr3),
+                            || panic!("NewlyGranted must not call flush_on_root_switch"),
+                            |_| panic!("NewlyGranted must broadcast via flush_all, not flush_single"),
+                            || {
+                                assert!(
+                                    is_unlocked(&HOOKS),
+                                    "HOOKS.write() must be dropped strictly before flush_all"
+                                );
+                                flush_all_ran_unlocked.set(true);
+                                let _ = cache::flush_all_with(
+                                    || {
+                                        Intel::flush_slat_both_with(
+                                            hv_cr3,
+                                            shadow_cr3,
+                                            |ty, desc| {
+                                                vcpu0_invept.borrow_mut().push((ty, *desc));
+                                            },
+                                        );
+                                    },
+                                    || 0,
+                                    || {
+                                        // SAFETY: `APIC_INST` holds a live `XApic` backed by `apic_page`.
+                                        crate::intr::nmi::send_all_but_self();
+                                    },
+                                );
+                            },
+                        );
+                        assert!(handled_0);
+                        assert!(flush_all_ran_unlocked.get());
+                        assert_eq!(vcpu0_active.get(), shadow_cr3);
+                        assert_eq!(
+                            ram.read_word(shadow_target_pt, 9),
+                            expected_grant_exec(nx_neighbor)
+                        );
+                        assert_eq!(cache::current_epoch(), 1);
+                        assert_eq!(
+                            vcpu0_invept.borrow().as_slice(),
+                            &[
+                                (
+                                    InveptType::SingleContext,
+                                    InveptDescriptor::new(hv_cr3.raw())
+                                ),
+                                (
+                                    InveptType::SingleContext,
+                                    InveptDescriptor::new(shadow_cr3.raw())
+                                ),
+                            ]
+                        );
+                        assert_eq!(vcpu::get(0).flush_epoch_acked.load(Ordering::Acquire), 1);
+                        assert!(!vcpu::get(0).flush_needed.load(Ordering::Acquire));
+                        assert!(vcpu::get(1).flush_needed.load(Ordering::Acquire));
+                        assert!(vcpu::get(2).flush_needed.load(Ordering::Acquire));
+
+                        // 2. Peer vCPU 1 receives its broadcast NMI and flushes both roots locally.
+                        let mut vcpu1_invept: Vec<(InveptType, InveptDescriptor)> = Vec::new();
+                        assert!(cache::handle_vcpu_with(vcpu::get(1), || {
+                            Intel::flush_slat_both_with(hv_cr3, shadow_cr3, |ty, desc| {
+                                vcpu1_invept.push((ty, *desc));
+                            });
+                        }));
+                        assert_eq!(
+                            vcpu1_invept,
+                            [
+                                (
+                                    InveptType::SingleContext,
+                                    InveptDescriptor::new(hv_cr3.raw())
+                                ),
+                                (
+                                    InveptType::SingleContext,
+                                    InveptDescriptor::new(shadow_cr3.raw())
+                                ),
+                            ]
+                        );
+                        assert!(!vcpu::get(1).flush_needed.load(Ordering::Acquire));
+                        assert_eq!(vcpu::get(1).flush_epoch_acked.load(Ordering::Acquire), 1);
+
+                        // 3. Peer vCPU 2 races BEFORE its NMI arrives with a stale local NX entry
+                        //    for `neighbor_gpa` in `SHADOW`:
+                        //    - `HYPERV -> SHADOW` on `hooked_gpa` issues ZERO INVEPT.
+                        //    - Execute fault on `neighbor_gpa` returns `AlreadyExecutable`.
+                        //    - vCPU 2 invalidates local `SHADOW` (`SingleContext(shadow_cr3)` ONLY),
+                        //      stays in `SHADOW` (ZERO ping-pong back to `HYPERV`), does NOT
+                        //      broadcast another NMI, and does NOT clear its pending `flush_needed`
+                        //      or falsely ack epoch 1.
+                        let vcpu2_active = Cell::new(hv_cr3);
+                        let vcpu2_invept: RefCell<Vec<(InveptType, InveptDescriptor)>> =
+                            RefCell::new(Vec::new());
+
+                        let vcpu2_entered = handle_with(
+                            &HOOKS,
+                            || SlatViolation {
+                                gpa: hooked_gpa | 0xFF1,
+                                access: PagePerm::EXECUTE,
+                                caused_by_translation: true,
+                            },
+                            || vcpu2_active.get(),
+                            || hv_cr3,
+                            || shadow_cr3,
+                            || panic!("HYPERV entry must not read RIP"),
+                            || panic!("HYPERV entry must not read curr vcpu"),
+                            || panic!("HYPERV entry must not read flush epoch"),
+                            |_, _, _| panic!("HYPERV entry must not run page_split"),
+                            |cr3| vcpu2_active.set(cr3),
+                            || {
+                                Intel::flush_slat_on_root_switch_with(|ty, desc| {
+                                    vcpu2_invept.borrow_mut().push((ty, *desc));
+                                });
+                            },
+                            |_| panic!("HYPERV -> SHADOW must not call flush_single"),
+                            || panic!("HYPERV -> SHADOW must not call flush_all"),
+                        );
+                        assert!(vcpu2_entered);
+                        assert_eq!(vcpu2_active.get(), shadow_cr3);
+                        assert!(vcpu2_invept.borrow().is_empty());
+
+                        let vcpu2_stale = handle_with(
+                            &HOOKS,
+                            || SlatViolation {
+                                gpa: neighbor_gpa | 0x10,
+                                access: PagePerm::EXECUTE,
+                                caused_by_translation: true,
+                            },
+                            || vcpu2_active.get(),
+                            || hv_cr3,
+                            || shadow_cr3,
+                            || rip_page_va | 0xFF1,
+                            || Some(vcpu::get(2)),
+                            cache::current_epoch,
+                            |page_gpa, rip, state| {
+                                // SAFETY: Valid synthetic tables inside `ram`.
+                                page_split::handle_page_split_with_shadow(
+                                    shadow_cr3,
+                                    page_gpa,
+                                    rip,
+                                    state,
+                                    || guest_cr3,
+                                )
+                            },
+                            |cr3| vcpu2_active.set(cr3),
+                            || panic!("stale AlreadyExecutable must not fall back to HYPERV"),
+                            |root| {
+                                assert!(is_unlocked(&HOOKS));
+                                Intel::flush_slat_single_with(root, |ty, desc| {
+                                    vcpu2_invept.borrow_mut().push((ty, *desc));
+                                });
+                            },
+                            || panic!("AlreadyExecutable must not broadcast flush_all"),
+                        );
+                        assert!(vcpu2_stale);
+                        assert_eq!(vcpu2_active.get(), shadow_cr3);
+                        assert_eq!(
+                            vcpu2_invept.borrow().as_slice(),
+                            &[(
+                                InveptType::SingleContext,
+                                InveptDescriptor::new(shadow_cr3.raw())
+                            )]
+                        );
+                        // Single-root `SHADOW` retry must NEVER clear `flush_needed` or advance
+                        // `flush_epoch_acked` (HYPERV has not been flushed on vCPU 2 yet).
+                        assert!(vcpu::get(2).flush_needed.load(Ordering::Acquire));
+                        assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 0);
+                        assert_eq!(cache::current_epoch(), 1);
+                        assert_eq!(cache::min_acked_epoch(), 0);
+
+                        // 4. vCPU 2 finally services its NMI, completing epoch 1 across all vCPUs.
+                        assert!(cache::handle_vcpu_with(vcpu::get(2), || {}));
+                        assert!(!vcpu::get(2).flush_needed.load(Ordering::Acquire));
+                        assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 1);
+                        assert_eq!(cache::min_acked_epoch(), 1);
+                    });
+                }
+            };
+
+            // SAFETY: Serialized single-threaded test; `apic_page` outlives `with_xapic_mmio` and
+            // `read_reg` runs strictly after `with_xapic_mmio` exits.
+            unsafe {
+                with_xapic_mmio(&apic_page, run_mmio);
+            }
+
+            // Confirm the exact `AllButSelf` NMI command landed in the synthetic xAPIC ICR.
+            assert_eq!(apic_page.read_reg(icr_high_off), 0x0000_0000);
+            assert_eq!(apic_page.read_reg(icr_low_off), 0x000C_4400);
+        };
+
+        // SAFETY: Serialized single-threaded fixture with clean entry; no `&'static Vcpu` escapes.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn already_executable_bounded_retry_prevents_infinite_loop_and_preserves_fallbacks() {
+        let hv_cr3 = Cr3(0x0000_0001_0010_001E);
+        let shadow_cr3 = Cr3(0x0000_0001_0020_001E);
+        let hooked_gpa = 0x0000_0000_0040_5000u64;
+        let neighbor_gpa_1 = 0x0000_0000_0040_6000u64;
+        let neighbor_gpa_2 = 0x0000_0000_0040_7000u64;
+        let rip_1 = 0xFFFF_F800_1234_0FF1u64;
+        let rip_2 = 0xFFFF_F800_1234_0FF5u64;
+
+        // SAFETY: Serialized single-threaded fixture with exclusive access to global `HOOKS` and
+        // allocators; all state resets cleanly before teardown.
+        unsafe {
+            with_violation_arena(16, |_base, _reserved| {
+                {
+                    let mut state = HOOKS.write();
+                    assert_eq!(
+                        state.list.push_front(HookInfo {
+                            gpa: hooked_gpa,
+                            original_hpa: 0x10_0000,
+                            shadow_hpa: 0x20_0000,
+                            shadow_owned: false,
+                        }),
+                        Ok(())
+                    );
+                }
+
+                let vcpu_b = Vcpu::new();
+                let vcpu_c = Vcpu::new();
+
+                let drive_already_exec = |cpu: Option<&Vcpu>, rip: u64, gpa: u64, epoch: u64| {
+                    let mut switched_to = None;
+                    let mut flushed_root_switch = false;
+                    let mut flushed_single = None;
+                    let mut flushed_all = false;
+                    let handled = handle_with(
+                        &HOOKS,
+                        || SlatViolation {
+                            gpa: gpa | 0x34,
+                            access: PagePerm::EXECUTE,
+                            caused_by_translation: true,
+                        },
+                        || shadow_cr3,
+                        || hv_cr3,
+                        || shadow_cr3,
+                        || rip,
+                        || cpu,
+                        || epoch,
+                        |_, _, _| PageSplitOutcome::AlreadyExecutable,
+                        |cr3| {
+                            assert!(is_unlocked(&HOOKS));
+                            switched_to = Some(cr3);
+                        },
+                        || {
+                            assert!(is_unlocked(&HOOKS));
+                            flushed_root_switch = true;
+                        },
+                        |root| {
+                            assert!(is_unlocked(&HOOKS));
+                            flushed_single = Some(root);
+                        },
+                        || {
+                            flushed_all = true;
+                        },
+                    );
+                    assert!(handled);
+                    assert!(!flushed_all);
+                    (switched_to, flushed_root_switch, flushed_single)
+                };
+
+                // 1. First `AlreadyExecutable` on vCPU B for `(rip_1, neighbor_gpa_1, epoch=5)`:
+                //    flushes local `SHADOW` and stays in `SHADOW` (no HYPERV ping-pong).
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_1, neighbor_gpa_1, 5),
+                    (None, false, Some(shadow_cr3))
+                );
+
+                // 2. Repeated `AlreadyExecutable` on the same `(vcpu_b, rip_1, neighbor_gpa_1, 5)`
+                //    stays saturated and falls back to `HYPERV` on EVERY repeat (no oscillation).
+                for _ in 0..4 {
+                    assert_eq!(
+                        drive_already_exec(Some(&vcpu_b), rip_1, neighbor_gpa_1, 5),
+                        (Some(hv_cr3), true, None)
+                    );
+                }
+
+                // 3. An intervening `HYPERV -> SHADOW` bounce on `hooked_gpa` does NOT clear
+                //    `vcpu_b`'s saturated retry guard, preventing `HYPERV <-> SHADOW` retry
+                //    oscillation on a persistent unrelated EPT violation.
+                let mut bounced_to = None;
+                let mut bounced_flushed = false;
+                let entered = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: hooked_gpa | 0xFF1,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || hv_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || panic!("HYPERV branch must not read RIP"),
+                    || panic!("HYPERV branch must not read curr vcpu"),
+                    || panic!("HYPERV branch must not read flush epoch"),
+                    |_, _, _| panic!("HYPERV branch must not run page_split"),
+                    |cr3| bounced_to = Some(cr3),
+                    || bounced_flushed = true,
+                    |_| panic!("HYPERV -> SHADOW must not call flush_single"),
+                    || panic!("HYPERV -> SHADOW must not call flush_all"),
+                );
+                assert!(entered);
+                assert_eq!(bounced_to, Some(shadow_cr3));
+                assert!(bounced_flushed);
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_1, neighbor_gpa_1, 5),
+                    (Some(hv_cr3), true, None)
+                );
+
+                // 4. Independent peer vCPU C gets its own single retry on the exact same tuple,
+                //    then falls back on repeat.
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_c), rip_1, neighbor_gpa_1, 5),
+                    (None, false, Some(shadow_cr3))
+                );
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_c), rip_1, neighbor_gpa_1, 5),
+                    (Some(hv_cr3), true, None)
+                );
+
+                // 5. Different RIP, different GPA, or newer global shootdown epoch on vCPU B each
+                //    grant a fresh single local-flush retry before falling back.
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_1, 5),
+                    (None, false, Some(shadow_cr3))
+                );
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_1, 5),
+                    (Some(hv_cr3), true, None)
+                );
+
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_2, 5),
+                    (None, false, Some(shadow_cr3))
+                );
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_2, 5),
+                    (Some(hv_cr3), true, None)
+                );
+
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_2, 6),
+                    (None, false, Some(shadow_cr3))
+                );
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_2, 6),
+                    (Some(hv_cr3), true, None)
+                );
+
+                // 6. `NewlyGranted` on vCPU B broadcasts `flush_all`, stays in `SHADOW`, and
+                //    clears `vcpu_b`'s retry state so a subsequent `AlreadyExecutable` gets a
+                //    fresh single retry even at the same epoch.
+                let mut did_flush_all = false;
+                let handled_grant = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: neighbor_gpa_2 | 0x34,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || rip_2,
+                    || Some(&vcpu_b),
+                    || 6,
+                    |_, _, _| PageSplitOutcome::NewlyGranted,
+                    |_| panic!("NewlyGranted must not switch to HYPERV"),
+                    || panic!("NewlyGranted must not call flush_on_root_switch"),
+                    |_| panic!("NewlyGranted must not call flush_single"),
+                    || {
+                        assert!(is_unlocked(&HOOKS));
+                        did_flush_all = true;
+                    },
+                );
+                assert!(handled_grant);
+                assert!(did_flush_all);
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_2, 6),
+                    (None, false, Some(shadow_cr3))
+                );
+                assert_eq!(
+                    drive_already_exec(Some(&vcpu_b), rip_2, neighbor_gpa_2, 6),
+                    (Some(hv_cr3), true, None)
+                );
+
+                // 7. Missing per-vCPU tracker (`None`) fails closed to `HYPERV` immediately on
+                //    `AlreadyExecutable` without local retry or unbounded loop risk.
+                assert_eq!(
+                    drive_already_exec(None, rip_1, neighbor_gpa_1, 99),
+                    (Some(hv_cr3), true, None)
+                );
+
+                // 8. `NothingToDo` fallback path remains completely unchanged and never touches
+                //    per-vCPU retry state, epoch, `flush_single`, or `flush_all`.
+                let mut nothing_switched = None;
+                let mut nothing_flushed_switch = false;
+                let handled_nothing = handle_with(
+                    &HOOKS,
+                    || SlatViolation {
+                        gpa: neighbor_gpa_1 | 0x34,
+                        access: PagePerm::EXECUTE,
+                        caused_by_translation: true,
+                    },
+                    || shadow_cr3,
+                    || hv_cr3,
+                    || shadow_cr3,
+                    || rip_1,
+                    || panic!("NothingToDo must not read curr vcpu"),
+                    || panic!("NothingToDo must not read flush epoch"),
+                    |_, _, _| PageSplitOutcome::NothingToDo,
+                    |cr3| nothing_switched = Some(cr3),
+                    || nothing_flushed_switch = true,
+                    |_| panic!("NothingToDo must not call flush_single"),
+                    || panic!("NothingToDo must not call flush_all"),
+                );
+                assert!(handled_nothing);
+                assert_eq!(nothing_switched, Some(hv_cr3));
+                assert!(nothing_flushed_switch);
             });
         }
     }

@@ -72,6 +72,18 @@ pub struct Vcpu {
     /// enter VMX/SVM do not stall [`crate::slat::hook::cache::flush_all`] or pin
     /// [`crate::slat::hook::cache::min_acked_epoch`] at `0`.
     pub active: AtomicBool,
+    /// Number of consecutive `AlreadyExecutable` local-flush retries attempted in `SHADOW` on this
+    /// logical processor for `(split_retry_rip, split_retry_gpa, split_retry_epoch)`.
+    ///
+    /// Accessed exclusively by the owning logical processor outside NMI context to bound local
+    /// stale-TLB retries without cross-vCPU contention or NMI reentrancy hazards.
+    pub(crate) split_retry_count: AtomicU8,
+    /// Guest `RIP` of the last `AlreadyExecutable` `SHADOW` retry recorded on this logical processor.
+    pub(crate) split_retry_rip: AtomicU64,
+    /// 4 KiB-aligned faulting GPA of the last `AlreadyExecutable` `SHADOW` retry on this processor.
+    pub(crate) split_retry_gpa: AtomicU64,
+    /// Global SLAT flush epoch observed when `split_retry_count` was recorded on this processor.
+    pub(crate) split_retry_epoch: AtomicU64,
 }
 
 const _: () = {
@@ -80,16 +92,78 @@ const _: () = {
     assert!(offset_of!(Vcpu, flush_epoch_acked) == 0);
     assert!(offset_of!(Vcpu, flush_needed) == 8);
     assert!(offset_of!(Vcpu, active) == 9);
+    assert!(offset_of!(Vcpu, split_retry_count) == 10);
+    assert!(offset_of!(Vcpu, split_retry_rip) == 16);
+    assert!(offset_of!(Vcpu, split_retry_gpa) == 24);
+    assert!(offset_of!(Vcpu, split_retry_epoch) == 32);
 };
 
 impl Vcpu {
-    /// Create a per-vCPU entry with `flush_epoch_acked == 0`, `flush_needed == false`, and
-    /// `active == false`.
+    /// Create a per-vCPU entry with `flush_epoch_acked == 0`, `flush_needed == false`,
+    /// `active == false`, and cleared split-retry tracking.
     pub const fn new() -> Self {
         Self {
             flush_epoch_acked: AtomicU64::new(0),
             flush_needed: AtomicBool::new(false),
             active: AtomicBool::new(false),
+            split_retry_count: AtomicU8::new(0),
+            split_retry_rip: AtomicU64::new(0),
+            split_retry_gpa: AtomicU64::new(0),
+            split_retry_epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// Records a bounded `AlreadyExecutable` `SHADOW` local-flush retry attempt on this vCPU for
+    /// `(rip, page_gpa)` at shootdown `epoch`, returning `true` iff the attempt is within
+    /// `max_retries` (allowing a local `SHADOW` flush + stay-in-`SHADOW` retry).
+    ///
+    /// Once `max_retries` attempts have been consumed for the same `(rip, page_gpa, epoch)`,
+    /// returns `false` and leaves the saturated state intact so further repeats continue falling
+    /// back to `HYPERV` without oscillating. A different `(rip, page_gpa)`, a newer global
+    /// shootdown `epoch`, or an explicit [`Self::clear_split_retry`] grants a fresh retry budget.
+    ///
+    /// Lock-free and allocation-free; accessed exclusively by the owning logical processor outside
+    /// NMI context.
+    #[must_use]
+    #[inline]
+    pub(crate) fn try_consume_split_retry(
+        &self,
+        rip: u64,
+        page_gpa: u64,
+        epoch: u64,
+        max_retries: u8,
+    ) -> bool {
+        if max_retries == 0 {
+            return false;
+        }
+        let count = self.split_retry_count.load(Ordering::Relaxed);
+        if count > 0
+            && self.split_retry_rip.load(Ordering::Relaxed) == rip
+            && self.split_retry_gpa.load(Ordering::Relaxed) == page_gpa
+            && self.split_retry_epoch.load(Ordering::Relaxed) == epoch
+        {
+            if count >= max_retries {
+                return false;
+            }
+            self.split_retry_count.store(count + 1, Ordering::Relaxed);
+            return true;
+        }
+        self.split_retry_rip.store(rip, Ordering::Relaxed);
+        self.split_retry_gpa.store(page_gpa, Ordering::Relaxed);
+        self.split_retry_epoch.store(epoch, Ordering::Relaxed);
+        self.split_retry_count.store(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Clears this vCPU's `AlreadyExecutable` retry state if non-zero (fast-paths with a single
+    /// read-only `Relaxed` load when already `0` to avoid unnecessary cache-line dirtying).
+    ///
+    /// Lock-free and allocation-free; accessed exclusively by the owning logical processor outside
+    /// NMI context.
+    #[inline]
+    pub(crate) fn clear_split_retry(&self) {
+        if self.split_retry_count.load(Ordering::Relaxed) != 0 {
+            self.split_retry_count.store(0, Ordering::Relaxed);
         }
     }
 
@@ -227,7 +301,8 @@ pub fn as_slice() -> &'static [Vcpu] {
     //   happens-before with `init`'s `VCPUS.get().write(storage)` and `Ordering::Release` store.
     // - Once published, `VCPUS` is never resized, moved, or deallocated during attachment
     //   execution (and in tests only reset under an explicit unsafe quiescence contract).
-    // - Per-entry mutation occurs solely through `Vcpu::{flush_epoch_acked, flush_needed, active}` atomics.
+    // - Per-entry mutation occurs solely through `Vcpu::{flush_epoch_acked, flush_needed, active,
+    //   split_retry_count, split_retry_rip, split_retry_gpa, split_retry_epoch}` atomics.
     unsafe {
         let storage: &'static SlabVec<Vcpu> = &*VCPUS.get();
         storage.as_slice()
@@ -630,6 +705,10 @@ mod tests {
         assert_eq!(core::mem::offset_of!(Vcpu, flush_epoch_acked), 0);
         assert_eq!(core::mem::offset_of!(Vcpu, flush_needed), 8);
         assert_eq!(core::mem::offset_of!(Vcpu, active), 9);
+        assert_eq!(core::mem::offset_of!(Vcpu, split_retry_count), 10);
+        assert_eq!(core::mem::offset_of!(Vcpu, split_retry_rip), 16);
+        assert_eq!(core::mem::offset_of!(Vcpu, split_retry_gpa), 24);
+        assert_eq!(core::mem::offset_of!(Vcpu, split_retry_epoch), 32);
         assert_eq!(BSP_ID, 0);
         assert!(is_bsp_id(0));
         assert!(!is_bsp_id(1));
@@ -643,8 +722,39 @@ mod tests {
         assert!(!b.flush_needed.load(Ordering::Acquire));
         assert!(!a.active.load(Ordering::Acquire));
         assert!(!b.active.load(Ordering::Acquire));
+        assert_eq!(a.split_retry_count.load(Ordering::Relaxed), 0);
+        assert_eq!(b.split_retry_count.load(Ordering::Relaxed), 0);
+        assert_eq!(a.split_retry_rip.load(Ordering::Relaxed), 0);
+        assert_eq!(a.split_retry_gpa.load(Ordering::Relaxed), 0);
+        assert_eq!(a.split_retry_epoch.load(Ordering::Relaxed), 0);
         assert!(!a.is_active());
         assert!(!b.is_active());
+
+        // Bounded per-vCPU split-retry tracker: zero-limit fails closed; single retry saturates
+        // without oscillating; new rip/gpa/epoch or explicit clear restores budget; peer vCPU
+        // remains completely independent.
+        assert!(!a.try_consume_split_retry(0x1000_0FF1, 0, 0, 0));
+        assert_eq!(a.split_retry_count.load(Ordering::Relaxed), 0);
+        assert!(a.try_consume_split_retry(0x1000_0FF1, 0, 0, 1));
+        assert!(!a.try_consume_split_retry(0x1000_0FF1, 0, 0, 1));
+        assert!(!a.try_consume_split_retry(0x1000_0FF1, 0, 0, 1));
+        // Peer `b` is unaffected by `a`'s retry saturation.
+        assert!(b.try_consume_split_retry(0x1000_0FF1, 0, 0, 1));
+        assert!(!b.try_consume_split_retry(0x1000_0FF1, 0, 0, 1));
+        // Different RIP, different GPA, or newer epoch grants a fresh bounded retry.
+        assert!(a.try_consume_split_retry(0x1000_0FF2, 0, 0, 1));
+        assert!(!a.try_consume_split_retry(0x1000_0FF2, 0, 0, 1));
+        assert!(a.try_consume_split_retry(0x1000_0FF2, 0x2000, 0, 1));
+        assert!(!a.try_consume_split_retry(0x1000_0FF2, 0x2000, 0, 1));
+        assert!(a.try_consume_split_retry(0x1000_0FF2, 0x2000, 1, 2));
+        assert!(a.try_consume_split_retry(0x1000_0FF2, 0x2000, 1, 2));
+        assert!(!a.try_consume_split_retry(0x1000_0FF2, 0x2000, 1, 2));
+        // Explicit clear restores budget on the same tuple.
+        a.clear_split_retry();
+        assert_eq!(a.split_retry_count.load(Ordering::Relaxed), 0);
+        a.clear_split_retry();
+        assert!(a.try_consume_split_retry(0x1000_0FF2, 0x2000, 1, 1));
+        assert!(!a.try_consume_split_retry(0x1000_0FF2, 0x2000, 1, 1));
 
         // Exact monotonic active transition: false -> true once, then stays true.
         assert!(a.mark_active());
@@ -917,6 +1027,26 @@ mod tests {
                     get(id).flush_epoch_acked.load(Ordering::Acquire),
                     0,
                     "vcpu {id} retained poisoned non-zero flush_epoch_acked word"
+                );
+                assert_eq!(
+                    get(id).split_retry_count.load(Ordering::Relaxed),
+                    0,
+                    "vcpu {id} retained poisoned non-zero split_retry_count byte"
+                );
+                assert_eq!(
+                    get(id).split_retry_rip.load(Ordering::Relaxed),
+                    0,
+                    "vcpu {id} retained poisoned non-zero split_retry_rip word"
+                );
+                assert_eq!(
+                    get(id).split_retry_gpa.load(Ordering::Relaxed),
+                    0,
+                    "vcpu {id} retained poisoned non-zero split_retry_gpa word"
+                );
+                assert_eq!(
+                    get(id).split_retry_epoch.load(Ordering::Relaxed),
+                    0,
+                    "vcpu {id} retained poisoned non-zero split_retry_epoch word"
                 );
                 assert_eq!((&raw const get(id).flush_epoch_acked).addr() % 64, 0);
             }

@@ -8,12 +8,17 @@
 //!
 //! - [`handle`] runs from both host NMI IDT\[2\] context (`intr::nmi::process`) and guest NMI
 //!   VMEXIT context. It acquires **zero** locks, performs **zero** allocations, and performs
-//!   **zero** Intel VMCS accesses (`VMREAD`/`VMWRITE`), touching only [`FLUSH_EPOCH`],
-//!   `vcpu::curr().{flush_needed, flush_epoch_acked}`, and [`crate::arch::flush_slat_cache`].
-//! - [`handle`] snapshots `target = FLUSH_EPOCH.load(Ordering::Acquire)` **strictly before**
-//!   executing [`crate::arch::flush_slat_cache`], and advances `flush_epoch_acked` monotonically
-//!   via `fetch_max(target, Ordering::Release)` **strictly after** flushing so a later epoch
-//!   bumped concurrently during the flush is never falsely acknowledged.
+//!   **zero** Intel VMCS accesses (`VMREAD`/`VMWRITE`), touching only `vcpu::is_initialized()`,
+//!   [`FLUSH_EPOCH`], `vcpu::try_curr()` (`{flush_needed, flush_epoch_acked, active}`), and
+//!   [`crate::arch::flush_slat_cache`]. If the `vcpu` table is uninitialized or `curr_id() >=
+//!   vcpu::count()`, [`handle`] returns safely without panicking or spinning.
+//! - [`handle`] takes a read-only `Ordering::Relaxed` fast path when `flush_needed == false` and
+//!   `flush_epoch_acked >= FLUSH_EPOCH` so Hyper-V's own NMIs do not execute `swap` or dirty the
+//!   `Vcpu` cache line unnecessarily. Otherwise it clears `flush_needed` (`Ordering::AcqRel`)
+//!   **strictly before** snapshotting `target = FLUSH_EPOCH.load(Ordering::Acquire)` and executing
+//!   [`crate::arch::flush_slat_cache`], then advances `flush_epoch_acked` monotonically via
+//!   `fetch_max(target, Ordering::Release)` **strictly after** flushing so a later epoch bumped
+//!   concurrently during the flush is never falsely acknowledged.
 //! - [`flush_all`] executes in strict five-phase order (outside NMI context, with no locks held):
 //!   1. Bump [`FLUSH_EPOCH`] monotonically (`Ordering::SeqCst`) to obtain `target_epoch`.
 //!   2. Local SLAT cache flush via [`crate::arch::flush_slat_cache`].
@@ -138,18 +143,45 @@ fn read_tsc_hw() -> u64 {
     }
 }
 
-/// Lock-free, allocation-free per-vCPU SLAT cache-flush core parameterized over `epoch_counter`.
+#[cfg(test)]
+std::thread_local! {
+    static HANDLE_SWAP_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn reset_handle_swap_count() {
+    HANDLE_SWAP_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn handle_swap_count() -> usize {
+    HANDLE_SWAP_COUNT.with(core::cell::Cell::get)
+}
+
+/// Lock-free, allocation-free, VMCS-free per-vCPU SLAT cache-flush core parameterized over
+/// `epoch_counter`.
 ///
-/// Atomically consumes `cpu.flush_needed` (`Ordering::AcqRel`). When `true`, snapshots
-/// `target = epoch_counter.load(Ordering::Acquire)` strictly **before** invoking `flush_local()`,
-/// then monotonically updates `cpu.flush_epoch_acked` via `fetch_max(target, Ordering::Release)`
-/// strictly **after** `flush_local()` returns.
+/// Fast path: performs cheap read-only `Ordering::Relaxed` loads of `cpu.flush_needed`,
+/// `cpu.flush_epoch_acked`, and `epoch_counter`. When `flush_needed` is `false` and
+/// `flush_epoch_acked >= current_epoch` (e.g., Hyper-V's own NMIs with no pending shootdown),
+/// returns `false` immediately without executing an atomic `swap` or dirtying the `Vcpu` cache
+/// line.
+///
+/// Slow path (pending flag or unacknowledged epoch): atomically clears `cpu.flush_needed`
+/// (`Ordering::AcqRel`) **strictly before** snapshotting
+/// `target = epoch_counter.load(Ordering::Acquire)`. If `was_flagged` or `target >
+/// cpu.flush_epoch_acked`, invokes `flush_local()`, monotonically updates `cpu.flush_epoch_acked`
+/// via `fetch_max(target, Ordering::Release)` strictly **after** `flush_local()` returns, and
+/// marks `cpu` active.
 ///
 /// Because [`flush_all_bounded_with`] allocates `target_epoch` (`Ordering::SeqCst`) strictly
-/// before setting `cpu.flush_needed.store(true, Ordering::Release)`, any `swap(false, AcqRel)`
-/// returning `true` establishes happens-before with every SLAT mutation and epoch increment
-/// preceding that store, while concurrent later stores leave `flush_needed == true` for the
-/// subsequent NMI.
+/// before setting `cpu.flush_needed.store(true, Ordering::Release)`, both the `flush_needed`
+/// (`Release` -> `AcqRel`) and epoch-catch-up (`SeqCst` -> `Acquire`) paths establish
+/// happens-before with every SLAT mutation preceding the shootdown, while concurrent later
+/// broadcasts either land after `swap` (leaving `flush_needed == true` for the subsequent NMI)
+/// or are captured in `target`.
 ///
 /// Returns `true` if a local flush was triggered.
 #[inline]
@@ -158,8 +190,18 @@ pub(crate) fn handle_vcpu_with_epoch<F: FnOnce()>(
     cpu: &Vcpu,
     flush_local: F,
 ) -> bool {
-    if cpu.flush_needed.swap(false, Ordering::AcqRel) {
-        let target = epoch_counter.load(Ordering::Acquire);
+    if !cpu.flush_needed.load(Ordering::Relaxed)
+        && cpu.flush_epoch_acked.load(Ordering::Relaxed) >= epoch_counter.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+
+    #[cfg(test)]
+    HANDLE_SWAP_COUNT.with(|c| c.set(c.get() + 1));
+
+    let was_flagged = cpu.flush_needed.swap(false, Ordering::AcqRel);
+    let target = epoch_counter.load(Ordering::Acquire);
+    if was_flagged || target > cpu.flush_epoch_acked.load(Ordering::Relaxed) {
         flush_local();
         ack_epoch(cpu, target);
         let _ = cpu.mark_active();
@@ -167,6 +209,37 @@ pub(crate) fn handle_vcpu_with_epoch<F: FnOnce()>(
     } else {
         false
     }
+}
+
+/// Lock-free, allocation-free, VMCS-free per-vCPU SLAT cache-flush dispatch over an optional
+/// resolved [`Vcpu`] entry.
+///
+/// Returns `false` safely when `cpu` is `None` (uninitialized `vcpu` table or out-of-range CPU ID
+/// `>= vcpu::count()`) without panicking, spinning, dirtying cache lines, or invoking `flush_local`.
+#[inline]
+pub(crate) fn handle_opt_vcpu_with_epoch<F: FnOnce()>(
+    epoch_counter: &AtomicU64,
+    cpu: Option<&Vcpu>,
+    flush_local: F,
+) -> bool {
+    let Some(cpu) = cpu else {
+        return false;
+    };
+    handle_vcpu_with_epoch(epoch_counter, cpu, flush_local)
+}
+
+/// Lock-free, allocation-free, VMCS-free per-vCPU SLAT cache-flush dispatch by logical CPU ID.
+///
+/// Resolves `cpu_id` via [`crate::vcpu::try_get`] and returns `false` safely when `vcpu` is
+/// uninitialized or `cpu_id >= vcpu::count()`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn handle_cpu_id_with_epoch<F: FnOnce()>(
+    epoch_counter: &AtomicU64,
+    cpu_id: usize,
+    flush_local: F,
+) -> bool {
+    handle_opt_vcpu_with_epoch(epoch_counter, crate::vcpu::try_get(cpu_id), flush_local)
 }
 
 /// Services a newer shootdown epoch locally on `cpu` when `epoch_counter` has advanced past
@@ -230,6 +303,7 @@ pub(crate) fn catch_up_vcpu_with_epoch<F: FnOnce()>(
 /// Lock-free per-vCPU SLAT cache-flush core bound to the global [`FLUSH_EPOCH`].
 ///
 /// Returns `true` if a local flush was triggered.
+#[cfg(test)]
 #[inline]
 pub(crate) fn handle_vcpu_with<F: FnOnce()>(cpu: &Vcpu, flush_local: F) -> bool {
     handle_vcpu_with_epoch(&FLUSH_EPOCH, cpu, flush_local)
@@ -356,27 +430,38 @@ pub(crate) fn reset_epoch_for_test() {
 /// Services a pending SLAT cache-flush request on the current logical processor.
 ///
 /// Strictly **lock-free**, **allocation-free**, and **VMCS-free** (NMI-safe inside Intel IDT\[2\]
-/// and AMD NMI VMEXIT). Snapshots [`FLUSH_EPOCH`] strictly before [`crate::arch::flush_slat_cache`]
-/// and monotonically updates `vcpu::curr().flush_epoch_acked` strictly after flushing.
+/// and AMD NMI VMEXIT). Returns safely without panicking or spinning if [`crate::vcpu::init`] has
+/// not completed or if [`crate::vcpu::try_curr`] yields `None` (out-of-range CPU ID `>=
+/// vcpu::count()`). Takes a cheap relaxed fast path without issuing `swap` when `flush_needed` is
+/// `false` and `flush_epoch_acked >= FLUSH_EPOCH`, and otherwise clears `flush_needed` before
+/// snapshotting [`FLUSH_EPOCH`], executing [`crate::arch::flush_slat_cache`], and monotonically
+/// updating `flush_epoch_acked`.
 ///
 /// Mirrors `slat::cache::handle` in `reference-hyper-reV/hyperv-attachment/src/slat/hook/cache.cpp`
-/// extended with monotonic epoch acknowledgement.
+/// extended with out-of-range safety, relaxed fast path, and monotonic epoch catch-up/ack.
 ///
 /// # Safety
-/// - Caller must execute in Ring -1 VMX root / SVM host context strictly after
-///   [`crate::vcpu::init`] and [`crate::arch::init`] have completed and been published to the
-///   current logical processor.
-/// - Caller must uphold [`crate::vcpu::curr`] (`GS` base valid, stable, and readable at
-///   `curr_cpu_id_gs_off` with an in-bounds CPU ID `< vcpu::count()`, and no concurrent CPU
-///   migration invalidating `GS`).
-/// - Caller must uphold [`crate::arch::flush_slat_cache`] hardware preconditions (Intel VMX root
-///   at CPL 0 with `INVEPT` support; or AMD SVM host with valid initialized `VMCB_GADGET` and
-///   live exclusively accessible per-vCPU `Vmcb`).
+/// - **Uninitialized fail-safe path:** If [`crate::vcpu::init`] has not completed
+///   (`!vcpu::is_initialized()`), this function returns immediately without reading `GS` or
+///   touching hardware SLAT caches; no `GS` or `arch::flush_slat_cache` preconditions apply.
+/// - **Initialized Ring -1 path:**
+///   - Caller must execute in Ring -1 VMX root / SVM host context strictly after
+///     [`crate::arch::init`] has completed and been published to the current logical processor.
+///   - Caller must uphold [`crate::vcpu::try_curr`] (`GS` base valid, stable, and readable at
+///     `curr_cpu_id_gs_off`, and no concurrent CPU migration invalidating `GS`). Out-of-range CPU
+///     IDs (`>= vcpu::count()`) return safely as a no-op.
+///   - Caller must uphold [`crate::arch::flush_slat_cache`] hardware preconditions (Intel VMX root
+///     at CPL 0 with `INVEPT` support; or AMD SVM host with valid initialized `VMCB_GADGET` and
+///     live exclusively accessible per-vCPU `Vmcb`).
 #[inline]
 pub unsafe fn handle() {
-    // SAFETY: Caller upholds `vcpu::curr` initialization and `GS` hardware preconditions.
-    let cpu = unsafe { crate::vcpu::curr() };
-    handle_vcpu_with(cpu, || {
+    if !crate::vcpu::is_initialized() {
+        return;
+    }
+    // SAFETY: `vcpu::is_initialized()` holds and caller upholds `vcpu::try_curr` `GS` hardware
+    // preconditions.
+    let cpu = unsafe { crate::vcpu::try_curr() };
+    let _ = handle_opt_vcpu_with_epoch(&FLUSH_EPOCH, cpu, || {
         // SAFETY: Caller upholds `arch::flush_slat_cache` Ring -1 hardware preconditions.
         unsafe {
             crate::arch::flush_slat_cache();
@@ -824,19 +909,16 @@ mod tests {
 
                     // Validate payload strictly before thread join (no post-join masking).
                     assert_eq!(seen_value, Some(EXPECTED_PTE));
-                    // Second immediate handle must not re-flush.
-                    assert!(!handle_vcpu_with(remote_cpu, || {
-                        observed_ref.fetch_add(1, Ordering::Relaxed);
-                    }));
+                    assert_eq!(remote_cpu.flush_epoch_acked.load(Ordering::Acquire), 1);
                 });
 
                 let started = start_ref.arrive_and_wait(2);
                 producer_abort.disarm();
                 assert!(started, "consumer aborted before rendezvous");
 
-                // Write non-atomic payload strictly BEFORE `flush_all_with` publishes `flush_needed`.
-                // SAFETY: Consumer does not read `payload` until `handle_vcpu_with` observes
-                // `flush_needed == true` via `Ordering::AcqRel`.
+                // Write non-atomic payload strictly BEFORE `flush_all_with` publishes epoch/flag.
+                // SAFETY: Consumer does not read `payload` until `handle_vcpu_with` synchronizes
+                // via `flush_needed` (`Release` -> `AcqRel`) or `FLUSH_EPOCH` (`SeqCst` -> `Acquire`).
                 unsafe {
                     payload_ref.0.get().write(EXPECTED_PTE);
                 }
@@ -853,7 +935,7 @@ mod tests {
                     },
                 );
                 // Relaxed completion hint so consumer fails boundedly if `flush_all_with` omitted
-                // the `flush_needed` write, without creating any payload-publication edge.
+                // publication, without creating any payload-publication edge.
                 finished_ref.store(true, Ordering::Relaxed);
 
                 // Keep `post_start_abort` armed through EVERY producer assertion and through
@@ -866,8 +948,23 @@ mod tests {
                 post_start_abort.armed = false;
             });
 
-            assert_eq!(observed_flushes.load(Ordering::Relaxed), 1);
+            // If the consumer caught up via `FLUSH_EPOCH` in the window between `bump_epoch` and
+            // `vcpu[1].flush_needed.store(true, Release)`, drain that late NMI flag once now.
+            let late_flag_drained = handle_vcpu_with(vcpu::get(1), || {
+                observed_flushes.fetch_add(1, Ordering::Relaxed);
+            });
+            let total_flushes = observed_flushes.load(Ordering::Relaxed);
+            assert_eq!(total_flushes, if late_flag_drained { 2 } else { 1 });
             assert!(!vcpu::get(1).flush_needed.load(Ordering::Acquire));
+            assert_eq!(vcpu::get(1).flush_epoch_acked.load(Ordering::Acquire), 1);
+
+            // Subsequent handle with clean flag and acked epoch must take the fast path (no flush,
+            // no swap).
+            reset_handle_swap_count();
+            assert!(!handle_vcpu_with(vcpu::get(1), || {
+                panic!("clean caught-up vCPU must not re-flush");
+            }));
+            assert_eq!(handle_swap_count(), 0);
         };
 
         // SAFETY: Serialized fixture with clean entry; scoped worker joins before `run` exits
@@ -1585,6 +1682,409 @@ mod tests {
         // SAFETY: Serialized single-threaded fixture with clean entry; no references escape.
         unsafe {
             with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn handle_out_of_range_cpu_id_and_uninitialized_vcpu_return_safely() {
+        let run = || {
+            // 1. Before `vcpu::init`, `handle()` and ID/Option helpers must return safely with
+            //    zero panics, zero spins, zero flushes, and zero atomic swaps.
+            assert!(!vcpu::is_initialized());
+            reset_handle_swap_count();
+            // SAFETY: Uninitialized fail-safe path returns before touching `GS` or hardware.
+            unsafe {
+                handle();
+            }
+            assert_eq!(handle_swap_count(), 0);
+            assert!(!handle_cpu_id_with_epoch(&FLUSH_EPOCH, 0, || {
+                panic!("uninitialized vcpu table must not flush");
+            }));
+            assert!(!handle_opt_vcpu_with_epoch(&FLUSH_EPOCH, None, || {
+                panic!("None vcpu must not flush");
+            }));
+            assert_eq!(handle_swap_count(), 0);
+
+            // 2. After `vcpu::init(4)` with pending epoch and flagged valid entries, out-of-range
+            //    CPU IDs (`>= vcpu::count()`) must return `false` safely without panicking,
+            //    flushing, executing `swap`, or disturbing valid vCPU entries.
+            init_vcpus(4);
+            let target_epoch = bump_epoch(&FLUSH_EPOCH);
+            assert_eq!(target_epoch, 1);
+            vcpu::foreach(|cpu, _| {
+                cpu.flush_needed.store(true, Ordering::Release);
+            });
+
+            reset_handle_swap_count();
+            for oob_id in [4usize, 5, 63, 1024, usize::MAX] {
+                assert!(
+                    !handle_cpu_id_with_epoch(&FLUSH_EPOCH, oob_id, || {
+                        panic!("out-of-range CPU ID {oob_id} must not flush");
+                    }),
+                    "out-of-range CPU ID {oob_id} must return false"
+                );
+            }
+            assert!(!handle_opt_vcpu_with_epoch(&FLUSH_EPOCH, None, || {
+                panic!("None vcpu must not flush");
+            }));
+            assert_eq!(
+                handle_swap_count(),
+                0,
+                "out-of-range / None lookups must never execute flush_needed.swap"
+            );
+
+            // Valid vCPUs remain untouched after out-of-range lookups.
+            for id in 0..4 {
+                assert!(vcpu::get(id).flush_needed.load(Ordering::Acquire));
+                assert_eq!(vcpu::get(id).flush_epoch_acked.load(Ordering::Acquire), 0);
+                assert!(!vcpu::get(id).is_active());
+            }
+
+            // 3. In-range CPU ID dispatches normally through `handle_cpu_id_with_epoch`.
+            let mut flushes = 0usize;
+            assert!(handle_cpu_id_with_epoch(&FLUSH_EPOCH, 2, || {
+                flushes += 1;
+            }));
+            assert_eq!(flushes, 1);
+            assert_eq!(handle_swap_count(), 1);
+            assert!(!vcpu::get(2).flush_needed.load(Ordering::Acquire));
+            assert_eq!(vcpu::get(2).flush_epoch_acked.load(Ordering::Acquire), 1);
+            assert!(vcpu::get(2).is_active());
+        };
+
+        // SAFETY: Serialized single-threaded fixture with clean entry; no references escape.
+        unsafe {
+            with_vcpu_heap(run);
+        }
+    }
+
+    #[test]
+    fn handle_fast_path_avoids_swap_and_dirtying_when_clean_and_acked() {
+        let epoch = AtomicU64::new(0);
+        let cpu = Vcpu::new();
+
+        // 1. Clean initial state (`flush_needed == false`, `acked == 0 == epoch`):
+        //    repeated NMIs (e.g., Hyper-V's own NMIs) must hit the relaxed fast path with zero
+        //    flushes, zero `swap`s, and without marking `active` (zero writes to the Vcpu line).
+        reset_handle_swap_count();
+        for _ in 0..8 {
+            assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+                panic!("fast path must not invoke flush_local");
+            }));
+        }
+        assert_eq!(handle_swap_count(), 0);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 0);
+        assert!(!cpu.is_active());
+
+        // 2. Caught-up non-zero epoch (`acked == epoch == 5`, `flush_needed == false`):
+        //    must still hit the relaxed fast path with zero `swap`s.
+        epoch.store(5, Ordering::SeqCst);
+        ack_epoch(&cpu, 5);
+        reset_handle_swap_count();
+        for _ in 0..8 {
+            assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+                panic!("caught-up fast path must not invoke flush_local");
+            }));
+        }
+        assert_eq!(handle_swap_count(), 0);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 5);
+        assert!(!cpu.is_active());
+
+        // 3. Ahead epoch (`acked == 7 > epoch == 5`, `flush_needed == false`):
+        //    must also hit the relaxed fast path with zero `swap`s and no regression.
+        ack_epoch(&cpu, 7);
+        reset_handle_swap_count();
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            panic!("ahead-epoch fast path must not invoke flush_local");
+        }));
+        assert_eq!(handle_swap_count(), 0);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 7);
+        assert!(!cpu.is_active());
+    }
+
+    #[test]
+    fn handle_pending_flag_path_flushes_clears_flag_and_returns_to_fast_path() {
+        let epoch = AtomicU64::new(3);
+        let cpu = Vcpu::new();
+
+        // 1. Pending flag with stale epoch (`flush_needed == true`, `acked == 0 < epoch == 3`):
+        //    takes slow path once, clears flag, flushes, acks 3, and marks active.
+        cpu.flush_needed.store(true, Ordering::Release);
+        reset_handle_swap_count();
+        let mut flushes = 0usize;
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            assert!(
+                !cpu.flush_needed.load(Ordering::Acquire),
+                "flush_needed must be cleared before flush_local runs"
+            );
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 1);
+        assert_eq!(handle_swap_count(), 1);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 3);
+        assert!(cpu.is_active());
+
+        // Immediate follow-up returns to the relaxed fast path (0 additional swaps).
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 1);
+        assert_eq!(handle_swap_count(), 1);
+
+        // 2. Explicit pending flag when epoch is already acked (`flush_needed == true`,
+        //    `acked == 3 == epoch`): must NOT be skipped by the fast path; clears flag and flushes.
+        cpu.flush_needed.store(true, Ordering::Release);
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 2);
+        assert_eq!(handle_swap_count(), 2);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 3);
+
+        // Follow-up returns to the relaxed fast path again (0 additional swaps).
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 2);
+        assert_eq!(handle_swap_count(), 2);
+
+        // 3. Mid-flush re-arm (`epoch` 3 -> 4 + `flush_needed = true` during `flush_local`):
+        //    first handle acks only snapshotted epoch 3; second handle flushes and acks 4;
+        //    third handle returns to the fast path.
+        cpu.flush_needed.store(true, Ordering::Release);
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+            epoch.store(4, Ordering::SeqCst);
+            cpu.flush_needed.store(true, Ordering::Release);
+        }));
+        assert_eq!(flushes, 3);
+        assert_eq!(handle_swap_count(), 3);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 3);
+        assert!(cpu.flush_needed.load(Ordering::Acquire));
+
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 4);
+        assert_eq!(handle_swap_count(), 4);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 4);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 4);
+        assert_eq!(handle_swap_count(), 4);
+    }
+
+    #[test]
+    fn handle_epoch_catch_up_flushes_and_acks_when_flag_false_but_epoch_pending() {
+        let epoch = AtomicU64::new(4);
+        let cpu = Vcpu::new();
+
+        // 1. `flush_needed == false`, `acked == 0 < epoch == 4`: must bypass the fast path,
+        //    flush once, advance `flush_epoch_acked` to 4, and mark active.
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        reset_handle_swap_count();
+        let mut flushes = 0usize;
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 1);
+        assert_eq!(handle_swap_count(), 1);
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 4);
+        assert!(cpu.is_active());
+
+        // Subsequent call with `acked == 4 == epoch` and `flush_needed == false` takes fast path.
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 1);
+        assert_eq!(handle_swap_count(), 1);
+
+        // 2. Multi-epoch jump (`acked == 4`, `epoch == 9`, `flush_needed == false`): catches up
+        //    directly to epoch 9 in a single flush, then resumes fast path.
+        epoch.store(9, Ordering::SeqCst);
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 2);
+        assert_eq!(handle_swap_count(), 2);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 9);
+
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 2);
+        assert_eq!(handle_swap_count(), 2);
+
+        // 3. Snapshot-before-flush during pure epoch catch-up: concurrent bump `10 -> 11`
+        //    (without setting `flush_needed`) arriving mid-flush must NOT be acked prematurely.
+        epoch.store(10, Ordering::SeqCst);
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+            epoch.store(11, Ordering::SeqCst);
+        }));
+        assert_eq!(flushes, 3);
+        assert_eq!(handle_swap_count(), 3);
+        assert_eq!(
+            cpu.flush_epoch_acked.load(Ordering::Acquire),
+            10,
+            "catch-up must only ack the epoch snapshotted strictly before flush_local"
+        );
+        assert!(!cpu.flush_needed.load(Ordering::Acquire));
+
+        // Follow-up NMI sees `acked (10) < epoch (11)` even with `flush_needed == false`,
+        // flushes once more, acks 11, and then returns to the fast path.
+        assert!(handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 4);
+        assert_eq!(handle_swap_count(), 4);
+        assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 11);
+
+        assert!(!handle_vcpu_with_epoch(&epoch, &cpu, || {
+            flushes += 1;
+        }));
+        assert_eq!(flushes, 4);
+        assert_eq!(handle_swap_count(), 4);
+    }
+
+    #[test]
+    fn handle_cross_thread_publication_for_flag_only_and_epoch_catch_up_paths() {
+        #[cfg(miri)]
+        const MAX_WAIT_YIELDS: usize = 20_000;
+        #[cfg(not(miri))]
+        const MAX_WAIT_YIELDS: usize = 10_000_000;
+
+        // Part 1: Pure pending-flag (`epoch == 0`, `flush_needed` Release -> AcqRel) publishes
+        // non-atomic payload race-free across threads without epoch catch-up.
+        {
+            const EXPECTED_FLAG_PTE: u64 = 0x0000_0002_3456_7007;
+            let epoch = AtomicU64::new(0);
+            let cpu = Vcpu::new();
+            let payload = SharedPayload(UnsafeCell::new(0));
+            let start = Rendezvous::new();
+
+            let epoch_ref = &epoch;
+            let cpu_ref = &cpu;
+            let payload_ref = &payload;
+            let start_ref = &start;
+
+            std::thread::scope(|scope| {
+                let mut prod_abort = AbortOnDrop::new(start_ref);
+                let consumer = scope.spawn(move || {
+                    let mut cons_abort = AbortOnDrop::new(start_ref);
+                    assert!(start_ref.arrive_and_wait(2));
+                    cons_abort.disarm();
+
+                    let mut seen = None;
+                    let mut yields = 0usize;
+                    while seen.is_none() {
+                        handle_vcpu_with_epoch(epoch_ref, cpu_ref, || {
+                            // SAFETY: `flush_needed.swap(false, AcqRel)` synchronized-with the
+                            // producer's `flush_needed.store(true, Release)`.
+                            seen = Some(unsafe { payload_ref.0.get().read() });
+                        });
+                        if seen.is_none() {
+                            yields += 1;
+                            assert!(yields < MAX_WAIT_YIELDS, "timed out waiting on flag path");
+                            std::thread::yield_now();
+                        }
+                    }
+                    assert_eq!(seen, Some(EXPECTED_FLAG_PTE));
+                    reset_handle_swap_count();
+                    assert!(!handle_vcpu_with_epoch(epoch_ref, cpu_ref, || {
+                        panic!("post-flag handle must take fast path");
+                    }));
+                    assert_eq!(handle_swap_count(), 0);
+                });
+
+                assert!(start_ref.arrive_and_wait(2));
+                prod_abort.disarm();
+
+                // SAFETY: Consumer does not read `payload` until `flush_needed == true` is
+                // observed via `AcqRel`.
+                unsafe {
+                    payload_ref.0.get().write(EXPECTED_FLAG_PTE);
+                }
+                cpu_ref.flush_needed.store(true, Ordering::Release);
+
+                consumer.join().expect("flag-path consumer must not panic");
+            });
+
+            assert!(!cpu.flush_needed.load(Ordering::Acquire));
+            assert!(cpu.is_active());
+        }
+
+        // Part 2: Pure epoch catch-up (`flush_needed == false`, `epoch` SeqCst -> Acquire)
+        // publishes non-atomic payload race-free across threads and returns to the fast path.
+        {
+            const EXPECTED_EPOCH_PTE: u64 = 0x0000_0003_4567_8007;
+            let epoch = AtomicU64::new(0);
+            let cpu = Vcpu::new();
+            let payload = SharedPayload(UnsafeCell::new(0));
+            let start = Rendezvous::new();
+
+            let epoch_ref = &epoch;
+            let cpu_ref = &cpu;
+            let payload_ref = &payload;
+            let start_ref = &start;
+
+            std::thread::scope(|scope| {
+                let mut prod_abort = AbortOnDrop::new(start_ref);
+                let consumer = scope.spawn(move || {
+                    let mut cons_abort = AbortOnDrop::new(start_ref);
+                    assert!(start_ref.arrive_and_wait(2));
+                    cons_abort.disarm();
+
+                    let mut seen = None;
+                    let mut yields = 0usize;
+                    while seen.is_none() {
+                        handle_vcpu_with_epoch(epoch_ref, cpu_ref, || {
+                            // SAFETY: `epoch.load(Acquire)` synchronized-with `bump_epoch`
+                            // (`SeqCst`) strictly after the producer's payload write.
+                            seen = Some(unsafe { payload_ref.0.get().read() });
+                        });
+                        if seen.is_none() {
+                            yields += 1;
+                            assert!(
+                                yields < MAX_WAIT_YIELDS,
+                                "timed out waiting on epoch catch-up path"
+                            );
+                            std::thread::yield_now();
+                        }
+                    }
+                    assert_eq!(seen, Some(EXPECTED_EPOCH_PTE));
+                    assert_eq!(cpu_ref.flush_epoch_acked.load(Ordering::Acquire), 1);
+                    reset_handle_swap_count();
+                    assert!(!handle_vcpu_with_epoch(epoch_ref, cpu_ref, || {
+                        panic!("post-catch-up handle must take fast path");
+                    }));
+                    assert_eq!(handle_swap_count(), 0);
+                });
+
+                assert!(start_ref.arrive_and_wait(2));
+                prod_abort.disarm();
+
+                // SAFETY: Consumer does not read `payload` until `epoch.load(Acquire)` observes 1.
+                unsafe {
+                    payload_ref.0.get().write(EXPECTED_EPOCH_PTE);
+                }
+                assert_eq!(bump_epoch(epoch_ref), 1);
+
+                consumer
+                    .join()
+                    .expect("epoch-catch-up consumer must not panic");
+            });
+
+            assert!(!cpu.flush_needed.load(Ordering::Acquire));
+            assert_eq!(cpu.flush_epoch_acked.load(Ordering::Acquire), 1);
+            assert!(cpu.is_active());
         }
     }
 }
