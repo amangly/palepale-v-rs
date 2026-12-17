@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use pe::ImageRef;
 use shared::hypercall::normalize_cr3;
 
+use crate::hypercall::MemOpError;
 use crate::nt::kernel_module::KernelModules;
 
 const NTOSKRNL_NAME: &[u8] = b"ntoskrnl.exe";
@@ -580,6 +581,36 @@ impl KernelState {
     }
 
     /// Reads `out.len()` bytes from `(cr3, va)` into `out` (controller buffer under
+    /// `self.user_cr3`) via guarded `HcType::MemRead`, returning the underlying [`MemOpError`]
+    /// on failure.
+    ///
+    /// Returns `Ok(())` immediately when `out` is empty.
+    ///
+    /// # Safety
+    /// Caller must uphold all preconditions of `hypercall::mem_read` for reading
+    /// `out.len()` bytes from `(cr3, va)`.
+    pub unsafe fn read_bytes_result(
+        &self,
+        va: u64,
+        out: &mut [u8],
+        cr3: u64,
+    ) -> Result<(), MemOpError> {
+        // SAFETY: Forwarded to caller's `read_bytes_result` contract.
+        unsafe { crate::hypercall::mem_read(self.user_cr3, cr3, va, out) }
+    }
+
+    /// Reads `out.len()` bytes from `(self.kernel_cr3, va)` into `out` (controller buffer
+    /// under `self.user_cr3`), returning the underlying [`MemOpError`] on failure.
+    ///
+    /// # Safety
+    /// Caller must uphold all preconditions of [`Self::read_bytes_result`] with
+    /// `cr3 = self.kernel_cr3`.
+    pub unsafe fn read_bytes_curr_result(&self, va: u64, out: &mut [u8]) -> Result<(), MemOpError> {
+        // SAFETY: Forwarded to caller's `read_bytes_curr_result` contract.
+        unsafe { crate::hypercall::mem_read(self.user_cr3, self.kernel_cr3, va, out) }
+    }
+
+    /// Reads `out.len()` bytes from `(cr3, va)` into `out` (controller buffer under
     /// `self.user_cr3`) via guarded `HcType::MemRead`.
     ///
     /// Returns `true` immediately when `out` is empty.
@@ -589,7 +620,7 @@ impl KernelState {
     /// `out.len()` bytes from `(cr3, va)`.
     pub unsafe fn read_bytes(&self, va: u64, out: &mut [u8], cr3: u64) -> bool {
         // SAFETY: Forwarded to caller's `read_bytes` contract.
-        unsafe { crate::hypercall::mem_read(self.user_cr3, cr3, va, out).is_ok() }
+        unsafe { self.read_bytes_result(va, out, cr3).is_ok() }
     }
 
     /// Reads `out.len()` bytes from `(self.kernel_cr3, va)` into `out` (controller buffer
@@ -599,7 +630,7 @@ impl KernelState {
     /// Caller must uphold all preconditions of [`Self::read_bytes`] with `cr3 = self.kernel_cr3`.
     pub unsafe fn read_bytes_curr(&self, va: u64, out: &mut [u8]) -> bool {
         // SAFETY: Forwarded to caller's `read_bytes_curr` contract.
-        unsafe { crate::hypercall::mem_read(self.user_cr3, self.kernel_cr3, va, out).is_ok() }
+        unsafe { self.read_bytes_curr_result(va, out).is_ok() }
     }
 
     /// Writes `data` (controller buffer under `self.user_cr3`) into `(cr3, va)` via guarded
@@ -3217,8 +3248,12 @@ mod sys_kernel_tests {
             let f_parse: unsafe fn(&mut KernelState) = KernelState::parse_modules;
             let f_rb: unsafe fn(&KernelState, u64, &mut [u8], u64) -> bool =
                 KernelState::read_bytes;
+            let f_rbr: unsafe fn(&KernelState, u64, &mut [u8], u64) -> Result<(), crate::hypercall::MemOpError> =
+                KernelState::read_bytes_result;
             let f_rbc: unsafe fn(&KernelState, u64, &mut [u8]) -> bool =
                 KernelState::read_bytes_curr;
+            let f_rbcr: unsafe fn(&KernelState, u64, &mut [u8]) -> Result<(), crate::hypercall::MemOpError> =
+                KernelState::read_bytes_curr_result;
             let f_wb: unsafe fn(&KernelState, u64, &[u8], u64) -> bool = KernelState::write_bytes;
             let f_wbc: unsafe fn(&KernelState, u64, &[u8]) -> bool =
                 KernelState::write_bytes_curr;
@@ -3226,11 +3261,13 @@ mod sys_kernel_tests {
             let f_wv: unsafe fn(&KernelState, u64, &u64, u64) -> bool =
                 KernelState::write_val::<u64>;
 
-            let ptrs: [*const (); 8] = [
+            let ptrs: [*const (); 10] = [
                 f_init as *const (),
                 f_parse as *const (),
                 f_rb as *const (),
+                f_rbr as *const (),
                 f_rbc as *const (),
+                f_rbcr as *const (),
                 f_wb as *const (),
                 f_wbc as *const (),
                 f_rv as *const (),
@@ -3433,5 +3470,123 @@ mod sys_kernel_tests {
         assert!(!ok_fail_ref);
         assert_eq!(*refresh_acquires.borrow(), vec![false, true]);
         assert_eq!(*logged.borrow(), vec![NTOSKRNL_UNAVAILABLE_ERR.to_owned()]);
+    }
+
+    #[test]
+    fn read_bytes_result_and_read_bytes_curr_result_propagate_mem_op_error_and_success() {
+        use shared::hypercall::{HcMemStatus, MemOpRequest, MemOpResponse};
+
+        use crate::hypercall::test_transport::with_mock_transport;
+        use crate::hypercall::{MemOpError, MemOpErrorKind, with_test_key};
+        use crate::nt::alloc::test_backend::{SyntheticModel, with_synthetic_backend};
+
+        const TEST_KEY: u64 = 0x0000_B4E1_92D3_47A5;
+        const USER_CR3: u64 = 0x0000_0001_1111_0000;
+        const KERNEL_CR3: u64 = 0x0000_0002_2222_0000;
+        const OTHER_CR3: u64 = 0x0000_0003_3333_0000;
+        const TARGET_VA: u64 = 0xFFFF_F800_10FC_6AF0;
+
+        let mut state = KernelState::new();
+        state.user_cr3 = USER_CR3;
+        state.kernel_cr3 = KERNEL_CR3;
+
+        let model = SyntheticModel::new();
+        let expected_payload = 0xFFFF_C000_0010_0000u64.to_le_bytes();
+
+        with_synthetic_backend(201, None, &model, || {
+            with_test_key(Some(TEST_KEY), || {
+                // 1. Empty slice short-circuits with Ok(()) and zero dispatches.
+                with_mock_transport(
+                    |_params| panic!("empty read_bytes*_result must not dispatch"),
+                    || {
+                        assert_eq!(
+                            unsafe { state.read_bytes_result(TARGET_VA, &mut [], OTHER_CR3) },
+                            Ok(())
+                        );
+                        assert_eq!(
+                            unsafe { state.read_bytes_curr_result(TARGET_VA, &mut []) },
+                            Ok(())
+                        );
+                    },
+                );
+
+                // 2. Successful read routes exact CR3 and copies bytes for both result and bool wrappers.
+                let seen_cr3s = RefCell::new(Vec::<u64>::new());
+                with_mock_transport(
+                    |params| {
+                        let req = MemOpRequest::from_args(unsafe { (*params).args });
+                        seen_cr3s.borrow_mut().push(req.target_cr3);
+                        assert_eq!(req.target_addr, TARGET_VA);
+                        assert_eq!(req.len, 8);
+                        let dst: *mut u8 =
+                            core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(expected_payload.as_ptr(), dst, 8);
+                        }
+                        MemOpResponse::new(HcMemStatus::Ok, 8).raw()
+                    },
+                    || {
+                        let mut out_a = [0u8; 8];
+                        assert_eq!(
+                            unsafe { state.read_bytes_result(TARGET_VA, &mut out_a, OTHER_CR3) },
+                            Ok(())
+                        );
+                        assert_eq!(out_a, expected_payload);
+
+                        let mut out_b = [0u8; 8];
+                        assert_eq!(
+                            unsafe { state.read_bytes_curr_result(TARGET_VA, &mut out_b) },
+                            Ok(())
+                        );
+                        assert_eq!(out_b, expected_payload);
+
+                        let mut out_c = [0u8; 8];
+                        assert!(unsafe { state.read_bytes_curr(TARGET_VA, &mut out_c) });
+                        assert_eq!(out_c, expected_payload);
+                    },
+                );
+                assert_eq!(*seen_cr3s.borrow(), vec![OTHER_CR3, KERNEL_CR3, KERNEL_CR3]);
+
+                // 3. TargetTranslationFailed propagates exact MemOpError while bool wrapper returns false.
+                let ttf_resp = MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 3);
+                with_mock_transport(
+                    |_params| ttf_resp.raw(),
+                    || {
+                        let mut out = [0u8; 8];
+                        let err = unsafe { state.read_bytes_curr_result(TARGET_VA, &mut out) }
+                            .expect_err("TargetTranslationFailed must return Err");
+                        assert_eq!(
+                            err,
+                            MemOpError {
+                                kind: MemOpErrorKind::HypervisorStatus(
+                                    HcMemStatus::TargetTranslationFailed
+                                ),
+                                status: Some(HcMemStatus::TargetTranslationFailed),
+                                raw_response: ttf_resp,
+                                bytes_transferred: 3,
+                            }
+                        );
+                        assert!(!unsafe { state.read_bytes_curr(TARGET_VA, &mut out) });
+                        assert!(!unsafe { state.read_bytes(TARGET_VA, &mut out, OTHER_CR3) });
+                    },
+                );
+
+                // 4. Unacknowledged leaf-0 response propagates AttachmentNotPresent.
+                with_mock_transport(
+                    |_params| 0x0000_0000_0000_0016,
+                    || {
+                        let mut out = [0u8; 8];
+                        let err = unsafe { state.read_bytes_result(TARGET_VA, &mut out, OTHER_CR3) }
+                            .expect_err("unacked response must return Err");
+                        assert!(err.is_attachment_not_present());
+                        assert_eq!(err.kind, MemOpErrorKind::AttachmentNotPresent);
+                        assert_eq!(err.status, None);
+                        assert_eq!(err.raw_response, MemOpResponse::from_raw(0x16));
+                        assert_eq!(err.bytes_transferred, 0);
+                    },
+                );
+            });
+        });
+        assert_eq!(model.live_count(), 0);
     }
 }

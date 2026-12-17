@@ -12,7 +12,7 @@ use crate::mem::{
     copy_virt_with, map_phys, translate_slat, translate_slat_with, translate_va_with,
 };
 use crate::sync::SyncCell;
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use ia32::cr::Cr3;
 use shared::boot_info::{BootInfo, MAX_RAM_RANGES, PhysRange};
 use shared::hypercall::{
@@ -841,11 +841,17 @@ pub const fn is_covered_by_ram(ram_ranges: &[PhysGuardRange], addr: u64, len: u6
     cursor >= target_end
 }
 
-/// Physical-memory access policy enforced by [`mem_read`] and [`mem_write`].
+/// Physical-memory access policy enforced by [`mem_read`], [`mem_write`], and guarded host/guest
+/// memory helpers.
 ///
 /// Rejects any physical range overlapping:
 /// - `heap_range`: the attachment's own `BootInfo::heap_range` (DLL image + page/slab/SLAT arena),
-/// - `boot_img`: the `BootInfo::boot_img` firmware boot loader physical range.
+///   which remains permanently protected for the lifetime of the hypervisor,
+/// - `boot_img`: the `BootInfo::boot_img` firmware boot loader physical range, which is protected
+///   until `vmexit::first::wipe_boot_img` finishes zeroing every byte and calls
+///   [`release_boot_img_guard`] (after which [`active_phys_mem_guard`] returns
+///   `boot_img: PhysGuardRange::EMPTY` so pages reclaimed by Windows are accepted when covered by
+///   `ram_ranges`).
 ///
 /// When `ram_ranges` is `Some(map)` (platform memory map available), additionally requires
 /// every byte of the resolved physical range to lie within usable RAM in `map` (rejecting
@@ -936,6 +942,14 @@ static PROTECTED_HEAP_END: AtomicU64 = AtomicU64::new(0);
 static PROTECTED_BOOT_IMG_START: AtomicU64 = AtomicU64::new(0);
 static PROTECTED_BOOT_IMG_END: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic flag set with `Ordering::Release` by [`release_boot_img_guard`] strictly after
+/// `vmexit::first::wipe_boot_img` finishes zeroing every byte of `BootInfo::boot_img`.
+///
+/// Reset to `false` during single-threaded [`init_phys_mem_guard`] (`entry_point`). Once `true`,
+/// [`active_phys_mem_guard`] returns `boot_img: PhysGuardRange::EMPTY` so reclaimed OS RAM in the
+/// former UEFI boot image range is permitted, while `heap_range` remains permanently protected.
+static BOOT_IMG_WIPED: AtomicBool = AtomicBool::new(false);
+
 /// No platform RAM map has been configured (`active_phys_mem_guard().ram_ranges == None`).
 const RAM_MAP_STATE_UNSET: u8 = 0;
 
@@ -985,6 +999,7 @@ pub(crate) mod test_guard_sync {
         PROTECTED_HEAP_END.store(0, Ordering::Release);
         PROTECTED_BOOT_IMG_START.store(0, Ordering::Release);
         PROTECTED_BOOT_IMG_END.store(0, Ordering::Release);
+        BOOT_IMG_WIPED.store(false, Ordering::Release);
     }
 
     /// Runs `f` with exclusive ownership of the global `PhysMemGuard` statics, resetting them
@@ -1130,6 +1145,7 @@ pub unsafe fn init_phys_mem_guard(bi: &BootInfo) {
     PROTECTED_HEAP_END.store(heap.end, Ordering::Release);
     PROTECTED_BOOT_IMG_START.store(boot_img.start, Ordering::Release);
     PROTECTED_BOOT_IMG_END.store(boot_img.end, Ordering::Release);
+    BOOT_IMG_WIPED.store(false, Ordering::Release);
 
     // Clear active RAM-map state before populating `PLATFORM_RAM_RANGES`.
     RAM_MAP_STATE.store(RAM_MAP_STATE_UNSET, Ordering::Release);
@@ -1152,11 +1168,37 @@ pub unsafe fn init_phys_mem_guard(bi: &BootInfo) {
     }
 }
 
+/// Releases the `BootInfo::boot_img` protected range from [`active_phys_mem_guard`] while keeping
+/// `heap_range` permanently protected and `ram_ranges` unchanged.
+///
+/// Must be called strictly **after** `vmexit::first::wipe_boot_img` has finished zeroing every
+/// byte of `BootInfo::boot_img`. The `Ordering::Release` store pairs with the `Ordering::Acquire`
+/// load in [`active_phys_mem_guard`], establishing happens-before from the volatile wipe writes to
+/// any concurrent or subsequent memory operation that observes the released range.
+///
+/// Lock-free, allocation-free, panic-free, and idempotent across repeated or concurrent calls.
+#[inline]
+pub fn release_boot_img_guard() {
+    BOOT_IMG_WIPED.store(true, Ordering::Release);
+}
+
+/// Returns `true` iff [`release_boot_img_guard`] has been called since the last
+/// [`init_phys_mem_guard`].
+///
+/// Lock-free, allocation-free, and panic-free.
+#[must_use]
+#[inline]
+pub fn is_boot_img_guard_released() -> bool {
+    BOOT_IMG_WIPED.load(Ordering::Acquire)
+}
+
 /// Loads the active lock-free [`PhysMemGuard`] published from [`BootInfo`].
 ///
-/// Enforces `heap_range` and `boot_img` protection and, whenever `BootInfo` supplied a platform
-/// RAM map during [`init_phys_mem_guard`], returns `ram_ranges: Some(...)` backed by the
-/// attachment's immutable post-init static descriptor array.
+/// Permanently enforces `heap_range` protection, enforces `boot_img` protection until
+/// [`release_boot_img_guard`] is called (strictly after `vmexit::first::wipe_boot_img` finishes
+/// zeroing the UEFI boot image), and—whenever `BootInfo` supplied a platform RAM map during
+/// [`init_phys_mem_guard`]—returns `ram_ranges: Some(...)` backed by the attachment's immutable
+/// post-init static descriptor array.
 #[must_use]
 #[inline]
 pub fn active_phys_mem_guard() -> PhysMemGuard<'static> {
@@ -1174,15 +1216,21 @@ pub fn active_phys_mem_guard() -> PhysMemGuard<'static> {
         None
     };
 
+    let boot_img = if BOOT_IMG_WIPED.load(Ordering::Acquire) {
+        PhysGuardRange::EMPTY
+    } else {
+        PhysGuardRange {
+            start: PROTECTED_BOOT_IMG_START.load(Ordering::Acquire),
+            end: PROTECTED_BOOT_IMG_END.load(Ordering::Acquire),
+        }
+    };
+
     PhysMemGuard {
         heap_range: PhysGuardRange {
             start: PROTECTED_HEAP_START.load(Ordering::Acquire),
             end: PROTECTED_HEAP_END.load(Ordering::Acquire),
         },
-        boot_img: PhysGuardRange {
-            start: PROTECTED_BOOT_IMG_START.load(Ordering::Acquire),
-            end: PROTECTED_BOOT_IMG_END.load(Ordering::Acquire),
-        },
+        boot_img,
         ram_ranges,
     }
 }
@@ -8592,6 +8640,716 @@ mod tests {
             assert!(!unsafe {
                 write_virt_guarded(caller_cr3, large_va, straddle_payload.as_ptr(), PAGE_SIZE)
             });
+        });
+    }
+
+    #[test]
+    fn boot_img_guard_release_allows_reclaimed_pages_keeps_heap_protected_and_is_idempotent() {
+        test_guard_sync::with_exclusive_phys_mem_guard(|| {
+            let mut world = TestWorld::new(64);
+            let slat_root = world.new_slat_root();
+            let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+            let (target_root_gpa, _) = world.new_guest_root(slat_root);
+            let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+            let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+            let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+            let heap_table_page = world.alloc_page();
+            let ram_ok_page = world.alloc_page();
+            let boot_img_page = world.alloc_page();
+            let mmio_page = world.alloc_page();
+            let caller_ram_page = world.alloc_page();
+
+            assert_eq!(boot_img_page, ram_ok_page + 1);
+
+            let heap_pa = (heap_table_page * PAGE_SIZE) as u64;
+            let ram_pa = (ram_ok_page * PAGE_SIZE) as u64;
+            let boot_pa = (boot_img_page * PAGE_SIZE) as u64;
+            let mmio_pa = (mmio_page * PAGE_SIZE) as u64;
+            let caller_pa = (caller_ram_page * PAGE_SIZE) as u64;
+
+            // `ram_descriptors` includes `ram_ok_page`, `boot_img_page` (EfiLoaderCode /
+            // EfiBootServicesCode reclaimed by Windows), and `caller_ram_page`; excludes
+            // `heap_table_page` and `mmio_page`.
+            let ram_descriptors = [
+                PhysRange {
+                    base: ram_ok_page * PAGE_SIZE,
+                    size: 2 * PAGE_SIZE,
+                },
+                PhysRange {
+                    base: caller_ram_page * PAGE_SIZE,
+                    size: PAGE_SIZE,
+                },
+            ];
+            // SAFETY: `heap_table_page` is 4 KiB-aligned inside `world.ram` with room for 2 entries.
+            unsafe {
+                let dst = world.ram.base().add(heap_pa as usize).cast::<PhysRange>();
+                dst.add(0).write(ram_descriptors[0]);
+                dst.add(1).write(ram_descriptors[1]);
+            }
+
+            let bi = BootInfo {
+                heap_range: PhysRange {
+                    base: heap_pa as usize,
+                    size: PAGE_SIZE,
+                },
+                boot_img: PhysRange {
+                    base: boot_pa as usize,
+                    size: PAGE_SIZE,
+                },
+                ram_map_phys: heap_pa as usize,
+                ram_map_count: ram_descriptors.len(),
+                ..BootInfo::default()
+            };
+
+            world.with_mapped(|| {
+                // SAFETY: Serialized exclusively; `heap_pa` holds 2 initialized `PhysRange`s.
+                unsafe { init_phys_mem_guard(&bi) };
+            });
+
+            // Clobber the handoff table page with heap canary to verify heap protection.
+            world.ram.fill_page(heap_table_page, 0xCC);
+            world.ram.fill_page(boot_img_page, 0xB7);
+            world.ram.fill_page(mmio_page, 0xDF);
+
+            let kernel_payload = pattern_bytes(256, 33);
+            world.ram.write_bytes(ram_pa as usize, &kernel_payload);
+
+            // Map SLAT entries (non-identity GPAs + direct identity GPA for physical mode tests).
+            let gpa_ram = 0x0080_0000usize;
+            let gpa_boot_alias = 0x0080_1000usize;
+            let gpa_heap_alias = 0x0080_2000usize;
+            let gpa_mmio = 0x0080_3000usize;
+            let gpa_caller = 0x0090_0000usize;
+
+            world.map_slat_4k(slat_root, gpa_ram, ram_pa, 0x7);
+            world.map_slat_4k(slat_root, gpa_boot_alias, boot_pa, 0x7);
+            world.map_slat_4k(slat_root, boot_pa as usize, boot_pa, 0x7);
+            world.map_slat_4k(slat_root, gpa_heap_alias, heap_pa, 0x7);
+            world.map_slat_4k(slat_root, heap_pa as usize, heap_pa, 0x7);
+            world.map_slat_4k(slat_root, gpa_mmio, mmio_pa, 0x7);
+            world.map_slat_4k(slat_root, gpa_caller, caller_pa, 0x7);
+
+            // Target VAs (kernel upper half so `probe_kernel_va_with_slat_and_guard` also applies).
+            let target_ram_va = make_va(0x140, 0x01, 0x01, 0x00, 0) as u64;
+            let target_boot_va = target_ram_va + PAGE_SIZE as u64;
+            let target_heap_va = target_ram_va + 2 * PAGE_SIZE as u64;
+            let target_mmio_va = target_ram_va + 3 * PAGE_SIZE as u64;
+            world.map_guest_4k(slat_root, target_root_gpa, target_ram_va as usize, gpa_ram as u64, 0x3);
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                target_boot_va as usize,
+                gpa_boot_alias as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                target_heap_va as usize,
+                gpa_heap_alias as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                target_mmio_va as usize,
+                gpa_mmio as u64,
+                0x3,
+            );
+
+            // Caller VAs: normal staging page, staging page landing in reclaimed `boot_img`,
+            // and staging page aliased to `heap_range`.
+            let caller_ram_va = make_va(0x040, 0x01, 0x01, 0x00, 0) as u64;
+            let caller_boot_staging_va = caller_ram_va + PAGE_SIZE as u64;
+            let caller_heap_staging_va = caller_ram_va + 2 * PAGE_SIZE as u64;
+            world.map_guest_4k(slat_root, caller_root_gpa, caller_ram_va as usize, gpa_caller as u64, 0x3);
+            world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                caller_boot_staging_va as usize,
+                gpa_boot_alias as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                caller_heap_staging_va as usize,
+                gpa_heap_alias as u64,
+                0x3,
+            );
+
+            // 1. BEFORE WIPE/RELEASE: `boot_img` and `heap_range` are both rejected everywhere.
+            assert!(!is_boot_img_guard_released());
+            let before = active_phys_mem_guard();
+            assert_eq!(
+                before.boot_img,
+                PhysGuardRange::from_start_end(boot_pa, boot_pa + PAGE_SIZE as u64)
+            );
+            assert_eq!(
+                before.heap_range,
+                PhysGuardRange::from_start_end(heap_pa, heap_pa + PAGE_SIZE as u64)
+            );
+            assert!(!before.is_phys_range_allowed(boot_pa, PAGE_SIZE as u64));
+            assert!(!before.is_phys_range_allowed(heap_pa, PAGE_SIZE as u64));
+            assert!(!before.is_phys_range_allowed(mmio_pa, PAGE_SIZE as u64));
+            assert!(before.is_phys_range_allowed(ram_pa, PAGE_SIZE as u64));
+
+            // Kernel read into a caller staging buffer located at `boot_img` fails before wipe.
+            let staging_in_boot_req = MemOpRequest {
+                target_cr3: target_cr3.raw(),
+                target_addr: target_ram_va,
+                buf_va: caller_boot_staging_va,
+                len: 256,
+                flags: 0,
+            };
+            let target_in_boot_virt_req = MemOpRequest {
+                target_cr3: target_cr3.raw(),
+                target_addr: target_boot_va,
+                buf_va: caller_ram_va,
+                len: 256,
+                flags: 0,
+            };
+            let target_in_boot_phys_req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: boot_pa,
+                buf_va: caller_ram_va,
+                len: 256,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            for req in [
+                staging_in_boot_req,
+                target_in_boot_virt_req,
+                target_in_boot_phys_req,
+            ] {
+                world.with_mapped(|| {
+                    // SAFETY: Active guard rejects `boot_img` before dereferencing.
+                    unsafe {
+                        assert_eq!(
+                            mem_read_with_slat(caller_cr3, slat_cr3, req),
+                            MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                        );
+                        assert_eq!(
+                            mem_write_with_slat(caller_cr3, slat_cr3, req),
+                            MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                        );
+                    }
+                });
+            }
+            // Other guard consumers (`copy_from_guest_va_guarded`, `copy_to_guest_va_guarded`,
+            // `probe_kernel_va_with_slat_and_guard`) also reject `boot_img` before wipe.
+            let mut host_tmp = [0u8; 64];
+            world.with_mapped(|| {
+                // SAFETY: Active guard rejects `boot_img` before accessing it.
+                unsafe {
+                    assert!(!copy_from_guest_va_guarded(
+                        caller_cr3,
+                        slat_cr3,
+                        caller_boot_staging_va,
+                        host_tmp.as_mut_ptr(),
+                        host_tmp.len(),
+                        before,
+                    ));
+                    assert!(!copy_to_guest_va_guarded(
+                        caller_cr3,
+                        slat_cr3,
+                        caller_boot_staging_va,
+                        kernel_payload.as_ptr(),
+                        64,
+                        before,
+                    ));
+                    assert!(!probe_kernel_va_with_slat_and_guard(
+                        target_cr3,
+                        slat_cr3,
+                        target_boot_va,
+                        before,
+                    ));
+                }
+            });
+            // Boot image and heap canaries must remain untouched before release.
+            assert!(
+                world
+                    .ram
+                    .read_vec(boot_pa as usize, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xB7)
+            );
+            assert!(
+                world
+                    .ram
+                    .read_vec(heap_pa as usize, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xCC)
+            );
+
+            // 2. AFTER WIPE/RELEASE: simulate wipe zeroing, then release `boot_img` protection.
+            world.ram.fill_page(boot_img_page, 0x00);
+            release_boot_img_guard();
+            assert!(is_boot_img_guard_released());
+
+            let after = active_phys_mem_guard();
+            assert_eq!(after.boot_img, PhysGuardRange::EMPTY);
+            assert_eq!(
+                after.heap_range,
+                PhysGuardRange::from_start_end(heap_pa, heap_pa + PAGE_SIZE as u64)
+            );
+            assert_eq!(after.ram_ranges, before.ram_ranges);
+            assert!(after.is_phys_range_allowed(boot_pa, PAGE_SIZE as u64));
+            assert!(!after.is_phys_range_allowed(heap_pa, PAGE_SIZE as u64));
+            assert!(!after.is_phys_range_allowed(mmio_pa, PAGE_SIZE as u64));
+
+            // Caller staging buffer landing in reclaimed `boot_img` now succeeds for MemRead.
+            let resp_staging_read = world.with_mapped(|| {
+                // SAFETY: Reclaimed `boot_img` is now permitted; both pages are mapped in `world`.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, staging_in_boot_req) }
+            });
+            assert_eq!(resp_staging_read, MemOpResponse::new(HcMemStatus::Ok, 256));
+            assert_eq!(world.ram.read_vec(boot_pa as usize, 256), kernel_payload);
+
+            // Caller staging buffer landing in reclaimed `boot_img` now succeeds for MemWrite.
+            let write_back = pattern_bytes(256, 77);
+            world.ram.write_bytes(boot_pa as usize, &write_back);
+            let resp_staging_write = world.with_mapped(|| {
+                // SAFETY: Reclaimed `boot_img` is now permitted; both pages are mapped in `world`.
+                unsafe { mem_write_with_slat(caller_cr3, slat_cr3, staging_in_boot_req) }
+            });
+            assert_eq!(resp_staging_write, MemOpResponse::new(HcMemStatus::Ok, 256));
+            assert_eq!(world.ram.read_vec(ram_pa as usize, 256), write_back);
+
+            // Virtual and physical targets in former `boot_img` also succeed.
+            let resp_virt_target = world.with_mapped(|| {
+                // SAFETY: Reclaimed `boot_img` is permitted and mapped.
+                unsafe { mem_read_with_slat(caller_cr3, slat_cr3, target_in_boot_virt_req) }
+            });
+            assert_eq!(resp_virt_target, MemOpResponse::new(HcMemStatus::Ok, 256));
+            assert_eq!(world.ram.read_vec(caller_pa as usize, 256), write_back);
+
+            let phys_write_data = pattern_bytes(256, 111);
+            world.ram.write_bytes(caller_pa as usize, &phys_write_data);
+            let resp_phys_target = world.with_mapped(|| {
+                // SAFETY: Reclaimed `boot_img` is permitted and mapped.
+                unsafe { mem_write_with_slat(caller_cr3, slat_cr3, target_in_boot_phys_req) }
+            });
+            assert_eq!(resp_phys_target, MemOpResponse::new(HcMemStatus::Ok, 256));
+            assert_eq!(world.ram.read_vec(boot_pa as usize, 256), phys_write_data);
+
+            // Other guard consumers (`copy_from_guest_va_guarded`, `copy_to_guest_va_guarded`,
+            // `probe_kernel_va_with_slat_and_guard`) now accept former `boot_img` via
+            // `active_phys_mem_guard()`.
+            world.with_mapped(|| {
+                // SAFETY: Reclaimed `boot_img` is permitted and mapped in `world`.
+                unsafe {
+                    assert!(copy_from_guest_va_guarded(
+                        caller_cr3,
+                        slat_cr3,
+                        caller_boot_staging_va,
+                        host_tmp.as_mut_ptr(),
+                        host_tmp.len(),
+                        after,
+                    ));
+                    assert_eq!(&host_tmp[..], &phys_write_data[..64]);
+
+                    let flush_bytes = pattern_bytes(64, 145);
+                    assert!(copy_to_guest_va_guarded(
+                        caller_cr3,
+                        slat_cr3,
+                        caller_boot_staging_va,
+                        flush_bytes.as_ptr(),
+                        flush_bytes.len(),
+                        after,
+                    ));
+                    assert_eq!(world.ram.read_vec(boot_pa as usize, 64), flush_bytes);
+
+                    assert!(probe_kernel_va_with_slat_and_guard(
+                        target_cr3,
+                        slat_cr3,
+                        target_boot_va,
+                        after,
+                    ));
+                }
+            });
+
+            // 3. `heap_range` and MMIO MUST remain permanently rejected after release.
+            let permanent_rejects = [
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_heap_va,
+                    buf_va: caller_ram_va,
+                    len: 64,
+                    flags: 0,
+                },
+                MemOpRequest {
+                    target_cr3: 0,
+                    target_addr: heap_pa,
+                    buf_va: caller_ram_va,
+                    len: 64,
+                    flags: MEM_OP_FLAG_PHYSICAL,
+                },
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_ram_va,
+                    buf_va: caller_heap_staging_va,
+                    len: 64,
+                    flags: 0,
+                },
+                MemOpRequest {
+                    target_cr3: target_cr3.raw(),
+                    target_addr: target_mmio_va,
+                    buf_va: caller_ram_va,
+                    len: 64,
+                    flags: 0,
+                },
+            ];
+            for req in permanent_rejects {
+                world.with_mapped(|| {
+                    // SAFETY: Guard rejects `heap_range` and MMIO before dereferencing.
+                    unsafe {
+                        assert_eq!(
+                            mem_read_with_slat(caller_cr3, slat_cr3, req),
+                            MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                        );
+                        assert_eq!(
+                            mem_write_with_slat(caller_cr3, slat_cr3, req),
+                            MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                        );
+                    }
+                });
+            }
+            // Upfront `mem_read`/`mem_write` physical precheck still rejects `heap_range` before
+            // reading `arch::{guest,slat}_cr3`.
+            let heap_phys_req = MemOpRequest {
+                target_cr3: 0,
+                target_addr: heap_pa,
+                buf_va: caller_ram_va,
+                len: 64,
+                flags: MEM_OP_FLAG_PHYSICAL,
+            };
+            // SAFETY: Upfront `precheck_request` rejects `heap_range` before any `arch` read.
+            unsafe {
+                assert_eq!(
+                    mem_read(heap_phys_req),
+                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                );
+                assert_eq!(
+                    mem_write(heap_phys_req),
+                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                );
+            }
+            world.with_mapped(|| {
+                // SAFETY: Guard rejects `heap_range` and MMIO before dereferencing.
+                unsafe {
+                    assert!(!copy_from_guest_va_guarded(
+                        caller_cr3,
+                        slat_cr3,
+                        caller_heap_staging_va,
+                        host_tmp.as_mut_ptr(),
+                        host_tmp.len(),
+                        after,
+                    ));
+                    assert!(!copy_to_guest_va_guarded(
+                        caller_cr3,
+                        slat_cr3,
+                        caller_heap_staging_va,
+                        kernel_payload.as_ptr(),
+                        64,
+                        after,
+                    ));
+                    assert!(!probe_kernel_va_with_slat_and_guard(
+                        target_cr3,
+                        slat_cr3,
+                        target_heap_va,
+                        after,
+                    ));
+                    assert!(!probe_kernel_va_with_slat_and_guard(
+                        target_cr3,
+                        slat_cr3,
+                        target_mmio_va,
+                        after,
+                    ));
+                }
+            });
+            assert!(
+                world
+                    .ram
+                    .read_vec(heap_pa as usize, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xCC)
+            );
+            assert!(
+                world
+                    .ram
+                    .read_vec(mmio_pa as usize, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xDF)
+            );
+
+            // 4. Repeated `release_boot_img_guard()` calls are strictly idempotent.
+            for _ in 0..3 {
+                release_boot_img_guard();
+                assert!(is_boot_img_guard_released());
+                assert_eq!(active_phys_mem_guard(), after);
+            }
+            assert!(active_phys_mem_guard().is_phys_range_allowed(boot_pa, PAGE_SIZE as u64));
+            assert!(!active_phys_mem_guard().is_phys_range_allowed(heap_pa, PAGE_SIZE as u64));
+            assert!(!active_phys_mem_guard().is_phys_range_allowed(mmio_pa, PAGE_SIZE as u64));
+
+            // 5. Re-running `init_phys_mem_guard` resets `BOOT_IMG_WIPED` back to `false`.
+            let no_map_bi = BootInfo {
+                heap_range: bi.heap_range,
+                boot_img: bi.boot_img,
+                ..BootInfo::default()
+            };
+            // SAFETY: Serialized exclusively; `ram_map_phys == 0` so no memory is read.
+            unsafe { init_phys_mem_guard(&no_map_bi) };
+            assert!(!is_boot_img_guard_released());
+            assert_eq!(active_phys_mem_guard().boot_img, before.boot_img);
+            assert!(!active_phys_mem_guard().is_phys_range_allowed(boot_pa, PAGE_SIZE as u64));
+            assert!(!active_phys_mem_guard().is_phys_range_allowed(heap_pa, PAGE_SIZE as u64));
+        });
+    }
+
+    #[test]
+    fn boot_img_guard_concurrent_mem_ops_and_double_release_are_monotonic_and_safe() {
+        #[cfg(miri)]
+        const READER_THREADS: usize = 3;
+        #[cfg(not(miri))]
+        const READER_THREADS: usize = 6;
+
+        #[cfg(miri)]
+        const POST_RELEASE_ITERS: usize = 4;
+        #[cfg(not(miri))]
+        const POST_RELEASE_ITERS: usize = 32;
+
+        #[derive(Clone, Copy)]
+        struct SyncRamBase(*mut u8);
+        impl SyncRamBase {
+            fn as_ptr(self) -> *mut u8 {
+                self.0
+            }
+        }
+        // SAFETY: `world.ram` lives for the entire `std::thread::scope`; page tables and
+        // `ram_ok_page` are strictly read-only during worker execution, and each worker writes
+        // exclusively to its own disjoint 64-byte slot in `boot_img_page`.
+        unsafe impl Send for SyncRamBase {}
+        unsafe impl Sync for SyncRamBase {}
+
+        test_guard_sync::with_exclusive_phys_mem_guard(|| {
+            let mut world = TestWorld::new(64);
+            let slat_root = world.new_slat_root();
+            let slat_cr3 = TestWorld::slat_cr3(slat_root, 0x01e);
+            let (target_root_gpa, _) = world.new_guest_root(slat_root);
+            let (caller_root_gpa, _) = world.new_guest_root(slat_root);
+            let target_cr3 = TestWorld::guest_cr3(target_root_gpa, 0x018);
+            let caller_cr3 = TestWorld::guest_cr3(caller_root_gpa, 0x008);
+
+            let heap_table_page = world.alloc_page();
+            let ram_ok_page = world.alloc_page();
+            let boot_img_page = world.alloc_page();
+            let mmio_page = world.alloc_page();
+            assert_eq!(boot_img_page, ram_ok_page + 1);
+
+            let heap_pa = (heap_table_page * PAGE_SIZE) as u64;
+            let ram_pa = (ram_ok_page * PAGE_SIZE) as u64;
+            let boot_pa = (boot_img_page * PAGE_SIZE) as u64;
+            let mmio_pa = (mmio_page * PAGE_SIZE) as u64;
+
+            let ram_descriptors = [PhysRange {
+                base: ram_ok_page * PAGE_SIZE,
+                size: 2 * PAGE_SIZE,
+            }];
+            // SAFETY: `heap_pa` is 4 KiB-aligned inside `world.ram` with room for 1 entry.
+            unsafe {
+                world
+                    .ram
+                    .base()
+                    .add(heap_pa as usize)
+                    .cast::<PhysRange>()
+                    .write(ram_descriptors[0]);
+            }
+
+            let bi = BootInfo {
+                heap_range: PhysRange {
+                    base: heap_pa as usize,
+                    size: PAGE_SIZE,
+                },
+                boot_img: PhysRange {
+                    base: boot_pa as usize,
+                    size: PAGE_SIZE,
+                },
+                ram_map_phys: heap_pa as usize,
+                ram_map_count: ram_descriptors.len(),
+                ..BootInfo::default()
+            };
+            world.with_mapped(|| {
+                // SAFETY: Serialized exclusively; `heap_pa` holds 1 initialized `PhysRange`.
+                unsafe { init_phys_mem_guard(&bi) };
+            });
+
+            world.ram.fill_page(heap_table_page, 0xCC);
+            world.ram.fill_page(boot_img_page, 0x00);
+            let src_payload = pattern_bytes(64, 53);
+            world.ram.write_bytes(ram_pa as usize, &src_payload);
+
+            let gpa_ram = 0x0080_0000usize;
+            let gpa_boot = 0x0080_1000usize;
+            let gpa_heap = 0x0080_2000usize;
+            world.map_slat_4k(slat_root, gpa_ram, ram_pa, 0x7);
+            world.map_slat_4k(slat_root, gpa_boot, boot_pa, 0x7);
+            world.map_slat_4k(slat_root, gpa_heap, heap_pa, 0x7);
+
+            let target_ram_va = make_va(0x140, 0x01, 0x01, 0x00, 0) as u64;
+            let target_heap_va = target_ram_va + PAGE_SIZE as u64;
+            let caller_boot_va = make_va(0x040, 0x01, 0x01, 0x00, 0) as u64;
+            world.map_guest_4k(slat_root, target_root_gpa, target_ram_va as usize, gpa_ram as u64, 0x3);
+            world.map_guest_4k(
+                slat_root,
+                target_root_gpa,
+                target_heap_va as usize,
+                gpa_heap as u64,
+                0x3,
+            );
+            world.map_guest_4k(
+                slat_root,
+                caller_root_gpa,
+                caller_boot_va as usize,
+                gpa_boot as u64,
+                0x3,
+            );
+
+            let ram_base = SyncRamBase(world.ram.base());
+            let observed_pre_reject = AtomicUsize::new(0);
+
+            std::thread::scope(|s| {
+                let mut readers = Vec::with_capacity(READER_THREADS);
+                for worker_id in 0..READER_THREADS {
+                    let slot_off = (worker_id * 64) as u64;
+                    let observed_ref = &observed_pre_reject;
+                    let expected = &src_payload;
+
+                    readers.push(s.spawn(move || {
+                        let boot_staging_req = MemOpRequest {
+                            target_cr3: target_cr3.raw(),
+                            target_addr: target_ram_va,
+                            buf_va: caller_boot_va + slot_off,
+                            len: 64,
+                            flags: 0,
+                        };
+                        let heap_req = MemOpRequest {
+                            target_cr3: target_cr3.raw(),
+                            target_addr: target_heap_va,
+                            buf_va: caller_boot_va + slot_off,
+                            len: 64,
+                            flags: 0,
+                        };
+
+                        // SAFETY: `ram_base` stays live for the scope; all page tables and
+                        // `ram_ok_page` are read-only, and `[boot_pa + slot_off..+64)` is
+                        // exclusively owned by this worker.
+                        let base_ptr = ram_base.as_ptr();
+                        unsafe {
+                            with_identity_map(base_ptr, || {
+                                // First observe pre-release rejection at least once.
+                                let g0 = active_phys_mem_guard();
+                                assert_eq!(
+                                    mem_read_with_slat_and_guard(
+                                        caller_cr3,
+                                        slat_cr3,
+                                        boot_staging_req,
+                                        g0,
+                                    ),
+                                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                                );
+                                assert_eq!(
+                                    mem_read_with_slat_and_guard(
+                                        caller_cr3,
+                                        slat_cr3,
+                                        heap_req,
+                                        g0,
+                                    ),
+                                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                                );
+                                observed_ref.fetch_add(1, Ordering::Release);
+
+                                let mut saw_ok = false;
+                                let mut post_ok_count = 0usize;
+                                while post_ok_count < POST_RELEASE_ITERS {
+                                    let g = active_phys_mem_guard();
+                                    // `heap_range` and MMIO are always rejected.
+                                    assert!(!g.is_phys_range_allowed(heap_pa, PAGE_SIZE as u64));
+                                    assert!(!g.is_phys_range_allowed(mmio_pa, PAGE_SIZE as u64));
+                                    assert_eq!(
+                                        mem_read_with_slat_and_guard(
+                                            caller_cr3,
+                                            slat_cr3,
+                                            heap_req,
+                                            g,
+                                        ),
+                                        MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                                    );
+
+                                    let resp = mem_read_with_slat_and_guard(
+                                        caller_cr3,
+                                        slat_cr3,
+                                        boot_staging_req,
+                                        g,
+                                    );
+                                    if resp == MemOpResponse::new(HcMemStatus::Ok, 64) {
+                                        saw_ok = true;
+                                        post_ok_count += 1;
+                                    } else {
+                                        assert!(
+                                            !saw_ok,
+                                            "boot_img guard must be monotonic once released"
+                                        );
+                                        assert_eq!(
+                                            resp,
+                                            MemOpResponse::new(HcMemStatus::InvalidAddress, 0)
+                                        );
+                                        std::thread::yield_now();
+                                    }
+                                }
+
+                                // Verify our private staging slot in former `boot_img` received
+                                // exact bytes from `ram_ok_page`.
+                                let slot_ptr = base_ptr.add(boot_pa as usize + slot_off as usize);
+                                let got = core::slice::from_raw_parts(slot_ptr, 64);
+                                assert_eq!(got, expected.as_slice());
+                            });
+                        }
+                    }));
+                }
+
+                // Wait until every reader thread has observed pre-release rejection.
+                while observed_pre_reject.load(Ordering::Acquire) < READER_THREADS {
+                    std::thread::yield_now();
+                }
+
+                // Two releaser threads race to call `release_boot_img_guard()` concurrently to
+                // validate concurrent double-release idempotency.
+                let rel1 = s.spawn(|| {
+                    release_boot_img_guard();
+                    release_boot_img_guard();
+                });
+                let rel2 = s.spawn(|| {
+                    release_boot_img_guard();
+                    release_boot_img_guard();
+                });
+
+                rel1.join().expect("releaser 1 panicked");
+                rel2.join().expect("releaser 2 panicked");
+                for reader in readers {
+                    reader.join().expect("concurrent reader panicked");
+                }
+            });
+
+            assert!(is_boot_img_guard_released());
+            assert!(
+                world
+                    .ram
+                    .read_vec(heap_pa as usize, PAGE_SIZE)
+                    .iter()
+                    .all(|&b| b == 0xCC)
+            );
         });
     }
 }

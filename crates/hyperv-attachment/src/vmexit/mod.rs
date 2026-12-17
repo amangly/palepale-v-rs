@@ -517,7 +517,8 @@ pub(crate) mod test_support {
     /// Runs `f` with [`ORIG_HANDLER`] and `first` globals serialized, asserted clean on entry,
     /// and unconditionally reset on normal return or panic unwind.
     ///
-    /// Lock order: `VMEXIT_TEST_LOCK` -> `FIRST_TEST_LOCK`.
+    /// Lock order: `VMEXIT_TEST_LOCK` -> `FIRST_TEST_LOCK` ->
+    /// `mem::guest::test_guard_sync::GUARD_LOCK`.
     ///
     /// # Safety
     /// - No code outside `test_support` may concurrently access [`ORIG_HANDLER`] or `first`

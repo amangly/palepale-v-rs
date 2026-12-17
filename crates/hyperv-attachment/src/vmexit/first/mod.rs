@@ -56,23 +56,28 @@ static FIRST_ONCE: Once = Once::new();
 /// (`first.cpp:46-61`).
 static NON_BSP_ONCE: AtomicBool = AtomicBool::new(false);
 
-/// Zeroes the physical byte range recorded in `boot_img` through `map_phys`, skipping
-/// zero-size ranges without calling `map_phys` or dereferencing any pointer.
+/// Zeroes the physical byte range recorded in `boot_img` through `map_phys` and invokes
+/// `on_wiped` strictly after all bytes have been zeroed, skipping both `map_phys` and `on_wiped`
+/// for zero-size ranges without dereferencing any pointer.
 ///
 /// # Safety
 /// - Initialization of `boot_img` must have happened-before this call, with no concurrent writers
 ///   to `boot_img`.
 /// - **Zero-size exemption:** When `boot_img.size == 0`, this function returns immediately without
-///   invoking `map_phys` or dereferencing any memory.
+///   invoking `map_phys`, dereferencing any memory, or invoking `on_wiped`.
 /// - When `boot_img.size > 0`:
 ///   - `boot_img.size` must fit within `isize::MAX`.
 ///   - `map_phys(boot_img.base)` must return a non-null, live, writable pointer covering
 ///     `[ptr, ptr + boot_img.size)` within a single mapped object/range with valid raw write
 ///     provenance and exclusive access (no concurrent readers, writers, execution of the boot
 ///     image, or conflicting Rust `&`/`&mut` references).
-unsafe fn wipe_boot_img_with<FMap>(boot_img: &SyncCell<PhysRange>, map_phys: FMap)
-where
+unsafe fn wipe_boot_img_with<FMap, FOnWiped>(
+    boot_img: &SyncCell<PhysRange>,
+    map_phys: FMap,
+    on_wiped: FOnWiped,
+) where
     FMap: FnOnce(usize) -> *mut u8,
+    FOnWiped: FnOnce(),
 {
     // SAFETY: Caller guarantees write-once initialization of `boot_img` happened-before this call
     // and no concurrent writer modifies `boot_img`.
@@ -90,12 +95,16 @@ where
             core::ptr::write_volatile(img_base.add(i), 0u8);
         }
     }
+
+    on_wiped();
 }
 
 /// Wipes the UEFI boot loader image range stored in [`BOOT_IMG`] through the permanent identity
-/// map (`first.cpp:18-23`).
+/// map (`first.cpp:18-23`) and, strictly after all bytes have been zeroed, calls
+/// [`crate::mem::guest::release_boot_img_guard`] so reclaimed Windows RAM in that range is no
+/// longer rejected by `PhysMemGuard` (while `heap_range` remains permanently protected).
 ///
-/// Skips `map_phys` and all memory writes if `BOOT_IMG.size == 0`.
+/// Skips `map_phys`, all memory writes, and guard release if `BOOT_IMG.size == 0`.
 ///
 /// # Safety
 /// - [`init`] must have completed and happened-before this call, with no concurrent writers to
@@ -108,7 +117,11 @@ unsafe fn wipe_boot_img() {
     // writers exist, and any nonzero `BOOT_IMG` range is live, writable, and exclusively owned
     // through `crate::mem::map::map_phys::<u8>`.
     unsafe {
-        wipe_boot_img_with(&BOOT_IMG, crate::mem::map::map_phys::<u8>);
+        wipe_boot_img_with(
+            &BOOT_IMG,
+            crate::mem::map::map_phys::<u8>,
+            crate::mem::guest::release_boot_img_guard,
+        );
     }
 }
 
@@ -180,7 +193,8 @@ pub unsafe fn init(bi: &BootInfo) {
 }
 
 /// Performs global first-VMEXIT initialization once across all logical processors:
-/// 1. Wipes the UEFI boot image physical range (`wipe_boot_img`).
+/// 1. Wipes the UEFI boot image physical range (`wipe_boot_img`) and releases its `PhysMemGuard`
+///    protection once every byte has been zeroed ([`crate::mem::guest::release_boot_img_guard`]).
 /// 2. Captures and publishes Hyper-V's SLAT root pointer ([`crate::slat::init`]).
 /// 3. Initializes the local APIC controller singleton and, on Intel, hooks host IDT\[2\]
 ///    ([`crate::intr::nmi::init`]).
@@ -327,16 +341,19 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Runs `f` with [`BOOT_IMG`] and [`NON_BSP_ONCE`] serialized, asserted clean on entry, and
-    /// unconditionally reset on normal return or panic unwind.
+    /// Runs `f` with [`BOOT_IMG`], [`NON_BSP_ONCE`], and global `PhysMemGuard` statics serialized,
+    /// asserted clean on entry, and unconditionally reset on normal return or panic unwind.
+    ///
+    /// Lock order: `FIRST_TEST_LOCK` -> `mem::guest::test_guard_sync::GUARD_LOCK`.
     ///
     /// # Safety
     /// - No code outside `test_support` may concurrently access [`BOOT_IMG`] or [`NON_BSP_ONCE`].
-    /// - Every worker thread spawned inside `f` that accesses [`BOOT_IMG`] or [`NON_BSP_ONCE`]
-    ///   must be joined before `f` exits or unwinds (for example via `std::thread::scope`).
+    /// - Every worker thread spawned inside `f` that accesses [`BOOT_IMG`], [`NON_BSP_ONCE`], or
+    ///   global `PhysMemGuard` statics must be joined before `f` exits or unwinds (for example via
+    ///   `std::thread::scope`).
     pub(crate) unsafe fn with_clean_first_globals<R>(f: impl FnOnce() -> R) -> R {
         let _guard = FirstGlobalsResetGuard::acquire_clean();
-        f()
+        crate::mem::guest::test_guard_sync::with_exclusive_phys_mem_guard(f)
     }
 }
 
@@ -554,20 +571,29 @@ mod tests {
             );
 
             // 1. Default zero-size BOOT_IMG (`{ base: 0, size: 0 }`) must skip `map_phys` and
-            //    never dereference the unmapped default identity map.
+            //    `on_wiped` and never dereference the unmapped default identity map.
             let map_calls = Cell::new(0usize);
+            let release_calls = Cell::new(0usize);
             // SAFETY: Serialized single-threaded test; zero-size exemption never dereferences.
             unsafe {
-                wipe_boot_img_with(&BOOT_IMG, |_| {
-                    map_calls.set(map_calls.get() + 1);
-                    core::ptr::null_mut()
-                });
+                wipe_boot_img_with(
+                    &BOOT_IMG,
+                    |_| {
+                        map_calls.set(map_calls.get() + 1);
+                        core::ptr::null_mut()
+                    },
+                    || {
+                        release_calls.set(release_calls.get() + 1);
+                    },
+                );
                 wipe_boot_img();
             }
             assert_eq!(map_calls.get(), 0);
+            assert_eq!(release_calls.get(), 0);
+            assert!(!crate::mem::guest::is_boot_img_guard_released());
 
-            // 2. Nonzero unmapped base with `size == 0` must also skip `map_phys` and never
-            //    dereference.
+            // 2. Nonzero unmapped base with `size == 0` must also skip `map_phys` and `on_wiped`
+            //    and never dereference.
             let zero_size_bi = BootInfo {
                 boot_img: PhysRange {
                     base: 0xDEAD_BEEF_1000,
@@ -578,13 +604,21 @@ mod tests {
             // SAFETY: Serialized single-threaded test; `BOOT_IMG.size == 0` skips mapping.
             unsafe {
                 init(&zero_size_bi);
-                wipe_boot_img_with(&BOOT_IMG, |_| {
-                    map_calls.set(map_calls.get() + 1);
-                    core::ptr::null_mut()
-                });
+                wipe_boot_img_with(
+                    &BOOT_IMG,
+                    |_| {
+                        map_calls.set(map_calls.get() + 1);
+                        core::ptr::null_mut()
+                    },
+                    || {
+                        release_calls.set(release_calls.get() + 1);
+                    },
+                );
                 wipe_boot_img();
             }
             assert_eq!(map_calls.get(), 0);
+            assert_eq!(release_calls.get(), 0);
+            assert!(!crate::mem::guest::is_boot_img_guard_released());
 
             // 3. Exact cross-page unaligned zeroing via real `init` -> `wipe_boot_img` ->
             //    `crate::mem::map::map_phys::<u8>` with synthetic 2-page identity-map arena.
@@ -659,8 +693,9 @@ mod tests {
             }
             arena.assert_zeroed_range_and_canaries(0, 17);
 
-            // 6. Direct injectable `wipe_boot_img_with` forwards exact `range.base` once and
-            //    zeroes only `[offset..offset + len)`.
+            // 6. Direct injectable `wipe_boot_img_with` forwards exact `range.base` once, zeroes
+            //    only `[offset..offset + len)`, and invokes `on_wiped` strictly after all bytes
+            //    are zeroed.
             arena.fill_canaries();
             let local_cell = SyncCell::new(PhysRange {
                 base: 0x0042_0025,
@@ -668,18 +703,33 @@ mod tests {
             });
             let observed_base = Cell::new(0usize);
             let local_calls = Cell::new(0usize);
+            let local_releases = Cell::new(0usize);
             let arena_off = 0x25usize;
             // SAFETY: `local_cell` has no concurrent writers, and `arena.ptr.add(0x25)` covers
             // 31 live writable bytes inside `arena`.
             unsafe {
-                wipe_boot_img_with(&local_cell, |base| {
-                    observed_base.set(base);
-                    local_calls.set(local_calls.get() + 1);
-                    // SAFETY: `arena_off + 31 <= arena.len()` stays in-bounds of `arena`.
-                    arena.ptr.add(arena_off)
-                });
+                wipe_boot_img_with(
+                    &local_cell,
+                    |base| {
+                        observed_base.set(base);
+                        local_calls.set(local_calls.get() + 1);
+                        assert_eq!(
+                            local_releases.get(),
+                            0,
+                            "on_wiped must not run before mapping/zeroing"
+                        );
+                        // SAFETY: `arena_off + 31 <= arena.len()` stays in-bounds of `arena`.
+                        arena.ptr.add(arena_off)
+                    },
+                    || {
+                        // Every byte in the boot image must already be zeroed when `on_wiped` runs.
+                        arena.assert_zeroed_range_and_canaries(arena_off, 31);
+                        local_releases.set(local_releases.get() + 1);
+                    },
+                );
             }
             assert_eq!(local_calls.get(), 1);
+            assert_eq!(local_releases.get(), 1);
             assert_eq!(observed_base.get(), 0x0042_0025);
             arena.assert_zeroed_range_and_canaries(arena_off, 31);
         };
@@ -1268,6 +1318,377 @@ mod tests {
         };
         // SAFETY: Serialized fixture; all scoped worker threads join before returning or
         // unwinding, and `FirstGlobalsResetGuard` resets `NON_BSP_ONCE` strictly after joins.
+        unsafe {
+            with_clean_first_globals(run);
+        }
+    }
+
+    #[test]
+    fn wipe_boot_img_releases_phys_mem_guard_after_zeroing_keeps_heap_protected_and_is_idempotent()
+    {
+        use crate::mem::guest::{
+            PhysGuardRange, active_phys_mem_guard, init_phys_mem_guard,
+            is_boot_img_guard_released, release_boot_img_guard,
+        };
+
+        let run = || {
+            // 5-page synthetic physical arena:
+            // - page 0: reserved zero sentinel
+            // - page 1: `boot_img` (inside usable RAM, like EfiLoaderCode/EfiBootServicesCode)
+            // - page 2: `heap_range` (holds handoff `PhysRange` RAM map, permanently protected)
+            // - page 3: ordinary usable RAM
+            // - page 4: MMIO (outside usable RAM)
+            let arena = AlignedArena::new(5);
+            arena.fill_canaries();
+
+            let boot_pa = PAGE_SIZE;
+            let heap_pa = 2 * PAGE_SIZE;
+            let ram_pa = 3 * PAGE_SIZE;
+            let mmio_pa = 4 * PAGE_SIZE;
+
+            let ram_descriptors = [
+                PhysRange {
+                    base: boot_pa,
+                    size: PAGE_SIZE,
+                },
+                PhysRange {
+                    base: ram_pa,
+                    size: PAGE_SIZE,
+                },
+            ];
+            // SAFETY: `heap_pa` is 4 KiB-aligned inside `arena` with room for 2 `PhysRange`s.
+            unsafe {
+                let dst = arena.ptr.add(heap_pa).cast::<PhysRange>();
+                dst.add(0).write(ram_descriptors[0]);
+                dst.add(1).write(ram_descriptors[1]);
+            }
+
+            let bi = BootInfo {
+                boot_img: PhysRange {
+                    base: boot_pa,
+                    size: PAGE_SIZE,
+                },
+                heap_range: PhysRange {
+                    base: heap_pa,
+                    size: PAGE_SIZE,
+                },
+                ram_map_phys: heap_pa,
+                ram_map_count: ram_descriptors.len(),
+                ..BootInfo::default()
+            };
+
+            // SAFETY: Serialized by `with_clean_first_globals` (holds `FIRST_TEST_LOCK` and
+            // `GUARD_LOCK` exclusively); `arena.ptr` is 4 KiB-aligned and live for the closure.
+            unsafe {
+                with_identity_map(arena.ptr, || {
+                    init_phys_mem_guard(&bi);
+                });
+                init(&bi);
+            }
+
+            // 1. Before wipe: `boot_img`, `heap_range`, and MMIO are rejected; ordinary RAM allowed.
+            assert!(!is_boot_img_guard_released());
+            let before = active_phys_mem_guard();
+            assert_eq!(
+                before.boot_img,
+                PhysGuardRange::from_start_end(boot_pa as u64, (boot_pa + PAGE_SIZE) as u64)
+            );
+            assert_eq!(
+                before.heap_range,
+                PhysGuardRange::from_start_end(heap_pa as u64, (heap_pa + PAGE_SIZE) as u64)
+            );
+            assert!(!before.is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64));
+            assert!(!before.is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64));
+            assert!(!before.is_phys_range_allowed(mmio_pa as u64, PAGE_SIZE as u64));
+            assert!(before.is_phys_range_allowed(ram_pa as u64, PAGE_SIZE as u64));
+
+            // 2. Verify ordering via `wipe_boot_img_with`: guard remains locked during `map_phys`
+            //    and every byte of `boot_img` is already zero before `on_wiped` releases it.
+            // SAFETY: `BOOT_IMG` covers page 1 inside `arena` with exclusive access.
+            unsafe {
+                wipe_boot_img_with(
+                    &BOOT_IMG,
+                    |base| {
+                        assert_eq!(base, boot_pa);
+                        assert!(!is_boot_img_guard_released());
+                        assert!(
+                            !active_phys_mem_guard()
+                                .is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64)
+                        );
+                        // SAFETY: `boot_pa + PAGE_SIZE <= arena.len()`.
+                        arena.ptr.add(base)
+                    },
+                    || {
+                        for off in boot_pa..boot_pa + PAGE_SIZE {
+                            assert_eq!(
+                                arena.read_byte(off),
+                                0u8,
+                                "boot_img byte at {off:#x} must be zeroed before guard release"
+                            );
+                        }
+                        assert!(!is_boot_img_guard_released());
+                        release_boot_img_guard();
+                    },
+                );
+            }
+            assert!(is_boot_img_guard_released());
+            assert!(
+                active_phys_mem_guard().is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64)
+            );
+            assert!(
+                !active_phys_mem_guard().is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64)
+            );
+
+            // 3. Re-initialize and execute the real `wipe_boot_img()` path.
+            arena.fill_canaries();
+            // SAFETY: `heap_pa` is 4 KiB-aligned inside `arena` with room for 2 `PhysRange`s.
+            unsafe {
+                let dst = arena.ptr.add(heap_pa).cast::<PhysRange>();
+                dst.add(0).write(ram_descriptors[0]);
+                dst.add(1).write(ram_descriptors[1]);
+                with_identity_map(arena.ptr, || {
+                    init_phys_mem_guard(&bi);
+                });
+                init(&bi);
+            }
+            // Restore canaries across all pages (RAM map was already copied into static storage).
+            arena.fill_canaries();
+            assert!(!is_boot_img_guard_released());
+            assert!(
+                !active_phys_mem_guard().is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64)
+            );
+
+            // SAFETY: `BOOT_IMG` covers page 1 inside `arena` with exclusive access.
+            unsafe {
+                with_identity_map(arena.ptr, || {
+                    wipe_boot_img();
+                });
+            }
+            arena.assert_zeroed_range_and_canaries(boot_pa, PAGE_SIZE);
+            assert!(is_boot_img_guard_released());
+
+            let after = active_phys_mem_guard();
+            assert_eq!(after.boot_img, PhysGuardRange::EMPTY);
+            assert_eq!(after.heap_range, before.heap_range);
+            assert_eq!(after.ram_ranges, before.ram_ranges);
+            assert!(after.is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64));
+            assert!(after.is_phys_range_allowed(ram_pa as u64, PAGE_SIZE as u64));
+            assert!(!after.is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64));
+            assert!(!after.is_phys_range_allowed(mmio_pa as u64, PAGE_SIZE as u64));
+
+            // 4. Double-wipe and repeated `release_boot_img_guard()` are strictly idempotent.
+            // SAFETY: `BOOT_IMG` covers page 1 inside `arena` with exclusive access.
+            unsafe {
+                with_identity_map(arena.ptr, || {
+                    wipe_boot_img();
+                });
+            }
+            release_boot_img_guard();
+            arena.assert_zeroed_range_and_canaries(boot_pa, PAGE_SIZE);
+            assert!(is_boot_img_guard_released());
+            assert_eq!(active_phys_mem_guard(), after);
+            assert!(
+                active_phys_mem_guard().is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64)
+            );
+            assert!(
+                !active_phys_mem_guard().is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64)
+            );
+            assert!(
+                !active_phys_mem_guard().is_phys_range_allowed(mmio_pa as u64, PAGE_SIZE as u64)
+            );
+
+            // 5. Fail-closed zero-size `BOOT_IMG` must NEVER release a non-empty `PhysMemGuard`.
+            let no_map_bi = BootInfo {
+                boot_img: bi.boot_img,
+                heap_range: bi.heap_range,
+                ..BootInfo::default()
+            };
+            let zero_boot_bi = BootInfo {
+                boot_img: PhysRange { base: 0, size: 0 },
+                ..BootInfo::default()
+            };
+            // SAFETY: Serialized exclusively; `ram_map_phys == 0` and `BOOT_IMG.size == 0`.
+            unsafe {
+                init_phys_mem_guard(&no_map_bi);
+                init(&zero_boot_bi);
+                wipe_boot_img();
+            }
+            assert!(!is_boot_img_guard_released());
+            assert!(
+                !active_phys_mem_guard().is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64)
+            );
+            assert!(
+                !active_phys_mem_guard().is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64)
+            );
+        };
+        // SAFETY: Serialized fixture with clean entry and unwind-safe teardown.
+        unsafe {
+            with_clean_first_globals(run);
+        }
+    }
+
+    #[test]
+    fn wipe_boot_img_concurrent_readers_never_observe_unwiped_bytes_and_keep_heap_protected() {
+        use crate::mem::guest::{
+            active_phys_mem_guard, init_phys_mem_guard, is_boot_img_guard_released,
+        };
+
+        #[derive(Clone, Copy)]
+        struct SyncArenaPtr(*mut u8);
+        impl SyncArenaPtr {
+            fn as_ptr(self) -> *mut u8 {
+                self.0
+            }
+        }
+        // SAFETY: `arena` remains live for the full `std::thread::scope`. Only the wiper thread
+        // writes `boot_img`, strictly sequenced-before `release_boot_img_guard()` (`Release`).
+        // Reader threads read `boot_img` strictly after observing `is_phys_range_allowed == true`
+        // (via `active_phys_mem_guard()`'s `Acquire` load of `BOOT_IMG_WIPED`), establishing
+        // happens-before with zero data races.
+        unsafe impl Send for SyncArenaPtr {}
+        unsafe impl Sync for SyncArenaPtr {}
+
+        let run = || {
+            let arena = AlignedArena::new(4);
+            arena.fill_canaries();
+
+            let boot_pa = PAGE_SIZE;
+            let heap_pa = 2 * PAGE_SIZE;
+            let mmio_pa = 3 * PAGE_SIZE;
+
+            let ram_descriptors = [PhysRange {
+                base: boot_pa,
+                size: PAGE_SIZE,
+            }];
+            // SAFETY: `heap_pa` is 4 KiB-aligned inside `arena` with room for 1 `PhysRange`.
+            unsafe {
+                arena
+                    .ptr
+                    .add(heap_pa)
+                    .cast::<PhysRange>()
+                    .write(ram_descriptors[0]);
+            }
+
+            let bi = BootInfo {
+                boot_img: PhysRange {
+                    base: boot_pa,
+                    size: PAGE_SIZE,
+                },
+                heap_range: PhysRange {
+                    base: heap_pa,
+                    size: PAGE_SIZE,
+                },
+                ram_map_phys: heap_pa,
+                ram_map_count: ram_descriptors.len(),
+                ..BootInfo::default()
+            };
+
+            // SAFETY: Serialized by `with_clean_first_globals`; `arena.ptr` is 4 KiB-aligned.
+            unsafe {
+                with_identity_map(arena.ptr, || {
+                    init_phys_mem_guard(&bi);
+                });
+                init(&bi);
+            }
+            assert!(!is_boot_img_guard_released());
+
+            let arena_ptr = SyncArenaPtr(arena.ptr);
+            let start = Rendezvous::new();
+            let total_workers = RACE_WORKERS + 1;
+
+            std::thread::scope(|s| {
+                let mut spawn_guard = RendezvousAbortGuard::new(&start);
+                let mut handles = Vec::with_capacity(total_workers);
+
+                // Wiper thread: runs `wipe_boot_img()` once after all readers are ready.
+                let wiper_start = &start;
+                handles.push(s.spawn(move || {
+                    let mut worker_guard = RendezvousAbortGuard::new(wiper_start);
+                    let ok = wiper_start.arrive_and_wait(total_workers);
+                    worker_guard.disarm();
+                    assert!(ok, "peer aborted before concurrent wipe race");
+
+                    // SAFETY: `arena_ptr` is 4 KiB-aligned, covers `boot_pa..boot_pa+PAGE_SIZE`,
+                    // and no reader touches `boot_img` bytes until after `release_boot_img_guard`
+                    // publishes `BOOT_IMG_WIPED == true` with `Release`.
+                    let raw_ptr = arena_ptr.as_ptr();
+                    unsafe {
+                        with_identity_map(raw_ptr, || {
+                            wipe_boot_img();
+                        });
+                    }
+                }));
+
+                // Reader threads: poll `active_phys_mem_guard()` concurrently with the wipe.
+                for _ in 0..RACE_WORKERS {
+                    let reader_start = &start;
+                    handles.push(s.spawn(move || {
+                        let mut worker_guard = RendezvousAbortGuard::new(reader_start);
+                        let ok = reader_start.arrive_and_wait(total_workers);
+                        worker_guard.disarm();
+                        assert!(ok, "peer aborted before concurrent wipe race");
+
+                        let mut yields = 0usize;
+                        loop {
+                            let guard = active_phys_mem_guard();
+                            assert!(
+                                !guard.is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64),
+                                "heap_range must always remain rejected"
+                            );
+                            assert!(
+                                !guard.is_phys_range_allowed(mmio_pa as u64, PAGE_SIZE as u64),
+                                "MMIO must always remain rejected"
+                            );
+
+                            if guard.is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64) {
+                                // `active_phys_mem_guard()` observed `BOOT_IMG_WIPED == true`
+                                // with `Ordering::Acquire`, synchronizing-with the wiper thread's
+                                // `Ordering::Release` store after all volatile zero writes.
+                                // Every byte in `boot_img` MUST already be zero.
+                                // SAFETY: Happens-before guarantees wiper finished all writes.
+                                let bytes = unsafe {
+                                    core::slice::from_raw_parts(
+                                        arena_ptr.as_ptr().add(boot_pa),
+                                        PAGE_SIZE,
+                                    )
+                                };
+                                assert!(
+                                    bytes.iter().all(|&b| b == 0u8),
+                                    "observed non-zero boot_img byte after guard release"
+                                );
+                                break;
+                            }
+
+                            yields += 1;
+                            assert!(
+                                yields < MAX_WAIT_YIELDS,
+                                "timed out waiting for boot_img guard release"
+                            );
+                            std::thread::yield_now();
+                        }
+
+                        // Post-release monotonicity check.
+                        for _ in 0..8 {
+                            let guard = active_phys_mem_guard();
+                            assert!(guard.is_phys_range_allowed(boot_pa as u64, PAGE_SIZE as u64));
+                            assert!(!guard.is_phys_range_allowed(heap_pa as u64, PAGE_SIZE as u64));
+                            assert!(!guard.is_phys_range_allowed(mmio_pa as u64, PAGE_SIZE as u64));
+                        }
+                    }));
+                }
+
+                spawn_guard.disarm();
+                for handle in handles {
+                    handle.join().expect("concurrent wipe/reader worker panicked");
+                }
+            });
+
+            assert!(is_boot_img_guard_released());
+            for off in boot_pa..boot_pa + PAGE_SIZE {
+                assert_eq!(arena.read_byte(off), 0u8);
+            }
+        };
+        // SAFETY: Serialized fixture; all scoped threads join before reset runs.
         unsafe {
             with_clean_first_globals(run);
         }

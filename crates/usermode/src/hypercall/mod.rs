@@ -37,6 +37,12 @@ use windows_sys::Win32::System::WindowsProgramming::GetFirmwareEnvironmentVariab
 /// Bounded retry budget for [`acquire_kernel_cr3`] / [`acquire_kernel_cr3_refresh`].
 pub const KERNEL_CR3_ACQUIRE_ATTEMPTS: usize = 20;
 
+/// Strictly bounded per-chunk attempt budget for [`mem_read`] / [`mem_write`] recovery on
+/// genuinely transient caller-buffer failures (`LocalLockFailed`,
+/// `HcMemStatus::BufferTranslationFailed`, or `HcMemStatus::InvalidAddress` on a freshly
+/// allocated staging buffer).
+pub const MEM_OP_MAX_ATTEMPTS: usize = 3;
+
 const MAX_MEM_OP_CHUNK: usize = MAX_MEM_OP_LEN as usize;
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 
@@ -297,6 +303,7 @@ const _: () = assert!(HcType::KernelCr3 as u64 == 17);
 const _: () = assert!(KERNEL_CR3_FLAG_REFRESH == 1);
 const _: () = assert!(KERNEL_CR3_FLAG_MASK == KERNEL_CR3_FLAG_REFRESH);
 const _: () = assert!(KERNEL_CR3_ACQUIRE_ATTEMPTS == 20);
+const _: () = assert!(MEM_OP_MAX_ATTEMPTS == 3);
 const _: () = assert!(BIND_SESSION_ACK == 0x4856_4249_4E44_0001);
 const _: () = assert!(UNBIND_SESSION_ACK == 0x4856_554E_4244_0001);
 const _: () = assert!(MAX_MEM_OP_LEN == 64 * 1024);
@@ -1090,31 +1097,147 @@ fn touch_pages_preserve(buf: &mut [u8]) {
     }
 }
 
-/// Allocates a page-aligned, page-rounded [`VirtualAllocBuf`] for a single chunk,
-/// pre-touches every 4 KiB page to commit hardware PTEs, and locks the region into the
-/// process working set via `VirtualLock`.
-fn prepare_chunk_buffer(
-    chunk_len: usize,
-    transferred: usize,
-) -> Result<VirtualAllocBuf, MemOpError> {
-    debug_assert!((1..=MAX_MEM_OP_CHUNK).contains(&chunk_len));
-    let alloc_len = chunk_len.next_multiple_of(PAGE_SIZE_USIZE);
-    let mut staging = VirtualAllocBuf::new(alloc_len)
+/// Per-thread persistent page-aligned, working-set-locked 64 KiB staging buffer reused across
+/// [`mem_read`], [`mem_write`], [`mem_read_phys`], [`mem_write_phys`], and [`mem_copy_chunked`].
+struct PersistentStaging {
+    buf: VirtualAllocBuf,
+    /// Number of leading page-rounded bytes of `buf` that have already completed at least one
+    /// successful Ring -1 memory hypercall. Pages at or beyond `verified_len` are treated as
+    /// freshly allocated for `HcMemStatus::InvalidAddress` retry eligibility.
+    verified_len: usize,
+}
+
+impl PersistentStaging {
+    #[inline]
+    const fn is_fresh_at(&self, offset: usize) -> bool {
+        offset >= self.verified_len
+    }
+
+    #[inline]
+    fn mark_verified(&mut self, touch_len: usize) {
+        if touch_len > self.verified_len {
+            self.verified_len = touch_len;
+        }
+    }
+}
+
+std::thread_local! {
+    /// Per-thread persistent `MAX_MEM_OP_CHUNK` (64 KiB) staging allocation kept locked for reuse
+    /// across memory hypercalls on the same thread.
+    static THREAD_STAGING_BUF: core::cell::RefCell<Option<PersistentStaging>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MEM_RETRY_YIELDS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Opaque saved thread-local staging slot used by `nt::alloc::test_backend` to isolate
+/// per-scope synthetic/custom allocator lifetimes across nested and sequential test scopes.
+#[cfg(test)]
+pub(crate) struct SavedThreadStaging(Option<PersistentStaging>);
+
+#[cfg(test)]
+impl SavedThreadStaging {
+    pub(crate) const fn empty() -> Self {
+        Self(None)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn swap_thread_staging_for_test(next: SavedThreadStaging) -> SavedThreadStaging {
+    SavedThreadStaging(
+        THREAD_STAGING_BUF
+            .try_with(|slot| slot.replace(next.0))
+            .unwrap_or(None),
+    )
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn reset_thread_staging_for_test() {
+    drop(swap_thread_staging_for_test(SavedThreadStaging::empty()));
+}
+
+#[inline]
+fn yield_for_mem_retry() {
+    #[cfg(test)]
+    TEST_MEM_RETRY_YIELDS.with(|c| c.set(c.get().saturating_add(1)));
+    os_yield_cpu();
+}
+
+/// Takes exclusive ownership of the calling thread's persistent staging buffer for the duration
+/// of a transfer without holding any `RefCell` borrow across OS calls or `cpuid`, restoring it
+/// on both normal return and unwind.
+struct StagingSlotGuard {
+    slot: Option<PersistentStaging>,
+}
+
+impl StagingSlotGuard {
+    fn take() -> Self {
+        let slot = THREAD_STAGING_BUF
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+            })
+            .unwrap_or(None);
+        Self { slot }
+    }
+
+    /// Unlocks and quarantines the current staging buffer (if any) so the OS cannot immediately
+    /// recycle its virtual/physical pages on the next allocation without consuming extra
+    /// `VirtualLock` working-set quota, leaving `self.slot` empty.
+    fn quarantine_current(&mut self, quarantine: &mut Vec<VirtualAllocBuf>) {
+        if let Some(stale) = self.slot.take() {
+            let _ = stale.buf.unlock();
+            quarantine.push(stale.buf);
+        }
+    }
+
+    fn discard_current(&mut self) {
+        self.slot = None;
+    }
+}
+
+impl Drop for StagingSlotGuard {
+    fn drop(&mut self) {
+        if let Some(staging) = self.slot.take() {
+            let _ = THREAD_STAGING_BUF.try_with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && guard.is_none()
+                {
+                    *guard = Some(staging);
+                }
+            });
+        }
+    }
+}
+
+/// Allocates a page-aligned [`MAX_MEM_OP_CHUNK`] (64 KiB) [`VirtualAllocBuf`], pre-touches
+/// every 4 KiB page to commit hardware PTEs, and locks the region into the process working set
+/// via `VirtualLock`.
+fn allocate_persistent_staging(transferred: usize) -> Result<PersistentStaging, MemOpError> {
+    let mut buf = VirtualAllocBuf::new(MAX_MEM_OP_CHUNK)
         .ok_or_else(|| MemOpError::local_alloc_failed(transferred))?;
 
     {
-        let Some(dst) = staging.try_as_mut_slice() else {
+        let Some(dst) = buf.try_as_mut_slice() else {
             return Err(MemOpError::local_alloc_failed(transferred));
         };
         touch_pages_zero(dst);
     }
 
-    if !staging.lock() {
+    if !buf.lock() {
         return Err(MemOpError::local_lock_failed(transferred));
     }
 
-    debug_assert_eq!(staging.as_ptr().addr() % PAGE_SIZE_USIZE, 0);
-    Ok(staging)
+    debug_assert_eq!(buf.as_ptr().addr() % PAGE_SIZE_USIZE, 0);
+    Ok(PersistentStaging {
+        buf,
+        verified_len: 0,
+    })
 }
 
 /// Validates a chunk's [`MemOpResponse`].
@@ -1169,13 +1292,247 @@ fn evaluate_chunk_response(
     }
 }
 
+/// Executes a single `<= MAX_MEM_OP_CHUNK` guarded `HcType::MemRead` chunk using the calling
+/// thread's persistent locked staging buffer with strictly bounded retries (up to
+/// [`MEM_OP_MAX_ATTEMPTS`]) for genuinely transient caller-buffer failures.
+///
+/// Retry policy:
+/// - [`MemOpErrorKind::LocalLockFailed`]: yields briefly and retries with a fresh staging buffer.
+/// - [`HcMemStatus::BufferTranslationFailed`]: re-touches the staging pages and retries with the
+///   same staging buffer.
+/// - [`HcMemStatus::InvalidAddress`] on an unverified (freshly allocated) staging page: unlocks
+///   and quarantines the rejected staging buffer, allocates a distinct replacement buffer, and
+///   retries.
+/// - All other failures (including [`MemOpErrorKind::AttachmentNotPresent`],
+///   [`HcMemStatus::TargetTranslationFailed`], and [`HcMemStatus::InvalidAddress`] on an
+///   already-verified staging page) are surfaced immediately without retry.
+///
+/// # Safety
+/// Caller upholds all target-address, CR3, and flag preconditions of [`mem_read_raw`].
+unsafe fn execute_read_chunk(
+    slot: &mut StagingSlotGuard,
+    target_cr3: u64,
+    chunk_addr: u64,
+    flags: u64,
+    out_chunk: &mut [u8],
+    transferred: usize,
+) -> Result<(), MemOpError> {
+    let chunk_len = out_chunk.len();
+    debug_assert!((1..=MAX_MEM_OP_CHUNK).contains(&chunk_len));
+    let touch_len = chunk_len.next_multiple_of(PAGE_SIZE_USIZE);
+    let mut quarantine: Vec<VirtualAllocBuf> = Vec::new();
+
+    for attempt in 0..MEM_OP_MAX_ATTEMPTS {
+        let has_next_attempt = attempt + 1 < MEM_OP_MAX_ATTEMPTS;
+
+        if slot.slot.is_none() {
+            match allocate_persistent_staging(transferred) {
+                Ok(fresh) => {
+                    slot.slot = Some(fresh);
+                }
+                Err(err) => {
+                    if err.kind == MemOpErrorKind::LocalLockFailed && has_next_attempt {
+                        yield_for_mem_retry();
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let staging = slot
+            .slot
+            .as_mut()
+            .expect("persistent staging buffer must be initialized");
+        {
+            let Some(dst) = staging.buf.try_as_mut_slice() else {
+                slot.discard_current();
+                return Err(MemOpError::local_alloc_failed(transferred));
+            };
+            touch_pages_zero(&mut dst[..touch_len]);
+        }
+
+        let buf_va = staging.buf.as_mut_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags,
+        };
+
+        // SAFETY: Forwarded to caller contract; `staging.buf` is a page-aligned, pre-touched,
+        // working-set-locked `VirtualAllocBuf` covering `MAX_MEM_OP_CHUNK >= chunk_len` bytes
+        // with exposed writable provenance and no live Rust references across the call.
+        let resp = unsafe { mem_read_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                staging.mark_verified(touch_len);
+                let Some(src) = staging.buf.try_as_slice() else {
+                    slot.discard_current();
+                    return Err(MemOpError::local_alloc_failed(transferred));
+                };
+                out_chunk.copy_from_slice(&src[..chunk_len]);
+                return Ok(());
+            }
+            Err((partial, err)) => match err.kind {
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed) => {
+                    if has_next_attempt {
+                        continue;
+                    }
+                    if partial > 0
+                        && let Some(src) = staging.buf.try_as_slice()
+                    {
+                        out_chunk[..partial].copy_from_slice(&src[..partial]);
+                    }
+                    slot.discard_current();
+                    return Err(err);
+                }
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidAddress)
+                    if staging.is_fresh_at(partial) =>
+                {
+                    if has_next_attempt {
+                        slot.quarantine_current(&mut quarantine);
+                        continue;
+                    }
+                    if partial > 0
+                        && let Some(src) = staging.buf.try_as_slice()
+                    {
+                        out_chunk[..partial].copy_from_slice(&src[..partial]);
+                    }
+                    slot.discard_current();
+                    return Err(err);
+                }
+                _ => {
+                    if partial > 0
+                        && let Some(src) = staging.buf.try_as_slice()
+                    {
+                        out_chunk[..partial].copy_from_slice(&src[..partial]);
+                    }
+                    return Err(err);
+                }
+            },
+        }
+    }
+
+    unreachable!("MEM_OP_MAX_ATTEMPTS >= 1 always exits inside the loop")
+}
+
+/// Executes a single `<= MAX_MEM_OP_CHUNK` guarded `HcType::MemWrite` chunk using the calling
+/// thread's persistent locked staging buffer with strictly bounded retries (up to
+/// [`MEM_OP_MAX_ATTEMPTS`]) for genuinely transient caller-buffer failures.
+///
+/// # Safety
+/// Caller upholds all target-address, CR3, and flag preconditions of [`mem_write_raw`].
+unsafe fn execute_write_chunk(
+    slot: &mut StagingSlotGuard,
+    target_cr3: u64,
+    chunk_addr: u64,
+    flags: u64,
+    in_chunk: &[u8],
+    transferred: usize,
+) -> Result<(), MemOpError> {
+    let chunk_len = in_chunk.len();
+    debug_assert!((1..=MAX_MEM_OP_CHUNK).contains(&chunk_len));
+    let touch_len = chunk_len.next_multiple_of(PAGE_SIZE_USIZE);
+    let mut quarantine: Vec<VirtualAllocBuf> = Vec::new();
+    let mut payload_loaded = false;
+
+    for attempt in 0..MEM_OP_MAX_ATTEMPTS {
+        let has_next_attempt = attempt + 1 < MEM_OP_MAX_ATTEMPTS;
+
+        if slot.slot.is_none() {
+            match allocate_persistent_staging(transferred) {
+                Ok(fresh) => {
+                    slot.slot = Some(fresh);
+                    payload_loaded = false;
+                }
+                Err(err) => {
+                    if err.kind == MemOpErrorKind::LocalLockFailed && has_next_attempt {
+                        yield_for_mem_retry();
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let staging = slot
+            .slot
+            .as_mut()
+            .expect("persistent staging buffer must be initialized");
+        {
+            let Some(dst) = staging.buf.try_as_mut_slice() else {
+                slot.discard_current();
+                return Err(MemOpError::local_alloc_failed(transferred));
+            };
+            if !payload_loaded {
+                dst[..chunk_len].copy_from_slice(in_chunk);
+                payload_loaded = true;
+            }
+            touch_pages_preserve(&mut dst[..touch_len]);
+        }
+
+        let buf_va = staging.buf.as_ptr().expose_provenance() as u64;
+        let req = MemOpRequest {
+            target_cr3,
+            target_addr: chunk_addr,
+            buf_va,
+            len: chunk_len as u64,
+            flags,
+        };
+
+        // SAFETY: Forwarded to caller contract; `staging.buf` is a page-aligned, pre-touched,
+        // working-set-locked `VirtualAllocBuf` initialized with `in_chunk` in `0..chunk_len`,
+        // with exposed readable provenance and no live Rust references across the call.
+        let resp = unsafe { mem_write_raw(req) };
+
+        match evaluate_chunk_response(resp, chunk_len, transferred) {
+            Ok(()) => {
+                staging.mark_verified(touch_len);
+                return Ok(());
+            }
+            Err((partial, err)) => match err.kind {
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed) => {
+                    if has_next_attempt {
+                        continue;
+                    }
+                    slot.discard_current();
+                    return Err(err);
+                }
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidAddress)
+                    if staging.is_fresh_at(partial) =>
+                {
+                    if has_next_attempt {
+                        slot.quarantine_current(&mut quarantine);
+                        payload_loaded = false;
+                        continue;
+                    }
+                    slot.discard_current();
+                    return Err(err);
+                }
+                _ => {
+                    return Err(err);
+                }
+            },
+        }
+    }
+
+    unreachable!("MEM_OP_MAX_ATTEMPTS >= 1 always exits inside the loop")
+}
+
 /// Reads `out.len()` bytes from virtual address `(target_cr3, target_addr)` in chunks of
 /// at most [`MAX_MEM_OP_LEN`] (64 KiB) via `HcType::MemRead` (`11`).
 ///
-/// For each chunk, allocates a page-aligned [`VirtualAllocBuf`], pre-touches every 4 KiB
-/// page, locks it with `VirtualLock`, issues [`mem_read_raw`], validates the ACK bit and
-/// [`HcMemStatus`], and copies the transferred bytes into `out`. Stops on the first error
-/// and reports the cumulative number of bytes transferred in [`MemOpError::bytes_transferred`].
+/// Reuses a per-thread persistent page-aligned, working-set-locked 64 KiB [`VirtualAllocBuf`]
+/// across chunks and repeated calls, pre-touching every spanned 4 KiB page before each
+/// [`mem_read_raw`] dispatch, applying strictly bounded retries ([`MEM_OP_MAX_ATTEMPTS`]) for
+/// transient caller-buffer failures (`LocalLockFailed`, `BufferTranslationFailed`, or
+/// `InvalidAddress` on a freshly allocated staging page), validating the ACK bit and
+/// [`HcMemStatus`], and copying the transferred bytes into `out`. Stops on the first
+/// unrecovered error and reports the cumulative number of bytes transferred in
+/// [`MemOpError::bytes_transferred`].
 ///
 /// Note: [`MemOpRequest`] carries 5 register arguments (`target_cr3`, `target_addr`,
 /// `buf_va`, `len`, `flags`), and Ring -1 resolves `buf_va` under the calling vCPU's active
@@ -1196,72 +1553,21 @@ pub unsafe fn mem_read(
     out: &mut [u8],
 ) -> Result<(), MemOpError> {
     let _ = writer_cr3;
-    if out.is_empty() {
-        return Ok(());
-    }
-    if !check_target_span(target_addr, out.len()) {
-        return Err(MemOpError::address_overflow(0));
-    }
-
-    let mut transferred = 0usize;
-    for out_chunk in out.chunks_mut(MAX_MEM_OP_CHUNK) {
-        let chunk_len = out_chunk.len();
-        let chunk_addr = target_addr
-            .checked_add(transferred as u64)
-            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
-
-        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
-        {
-            let Some(dst) = staging.try_as_mut_slice() else {
-                return Err(MemOpError::local_alloc_failed(transferred));
-            };
-            touch_pages_zero(dst);
-        }
-
-        let buf_va = staging.as_mut_ptr().expose_provenance() as u64;
-        let req = MemOpRequest {
-            target_cr3,
-            target_addr: chunk_addr,
-            buf_va,
-            len: chunk_len as u64,
-            flags: 0,
-        };
-
-        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
-        // working-set-locked, zero-initialized `VirtualAllocBuf` covering `chunk_len` bytes
-        // with exposed writable provenance and no live Rust references across the call.
-        let resp = unsafe { mem_read_raw(req) };
-
-        match evaluate_chunk_response(resp, chunk_len, transferred) {
-            Ok(()) => {
-                let Some(src) = staging.try_as_slice() else {
-                    return Err(MemOpError::local_alloc_failed(transferred));
-                };
-                out_chunk.copy_from_slice(&src[..chunk_len]);
-                transferred += chunk_len;
-            }
-            Err((partial, err)) => {
-                if partial > 0
-                    && let Some(src) = staging.try_as_slice()
-                {
-                    out_chunk[..partial].copy_from_slice(&src[..partial]);
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    Ok(())
+    // SAFETY: Forwarded to caller contract.
+    unsafe { mem_read_flagged(target_cr3, target_addr, 0, out) }
 }
 
 /// Writes `data` to virtual address `(target_cr3, target_addr)` in chunks of at most
 /// [`MAX_MEM_OP_LEN`] (64 KiB) via `HcType::MemWrite` (`12`).
 ///
-/// For each chunk, allocates a page-aligned [`VirtualAllocBuf`], pre-touches every 4 KiB
-/// page, locks it with `VirtualLock`, copies the chunk payload into the locked buffer,
-/// re-touches every page without altering payload bytes, issues [`mem_write_raw`], and
-/// validates the ACK bit and [`HcMemStatus`]. Stops on the first error and reports the
-/// cumulative number of bytes transferred in [`MemOpError::bytes_transferred`].
+/// Reuses a per-thread persistent page-aligned, working-set-locked 64 KiB [`VirtualAllocBuf`]
+/// across chunks and repeated calls, copies each chunk payload into the locked buffer,
+/// re-touches every spanned 4 KiB page without altering payload bytes, applies strictly
+/// bounded retries ([`MEM_OP_MAX_ATTEMPTS`]) for transient caller-buffer failures
+/// (`LocalLockFailed`, `BufferTranslationFailed`, or `InvalidAddress` on a freshly allocated
+/// staging page), issues [`mem_write_raw`], and validates the ACK bit and [`HcMemStatus`].
+/// Stops on the first unrecovered error and reports the cumulative number of bytes
+/// transferred in [`MemOpError::bytes_transferred`].
 ///
 /// Note: [`MemOpRequest`] carries 5 register arguments (`target_cr3`, `target_addr`,
 /// `buf_va`, `len`, `flags`), and Ring -1 resolves `buf_va` under the calling vCPU's active
@@ -1283,54 +1589,8 @@ pub unsafe fn mem_write(
     data: &[u8],
 ) -> Result<(), MemOpError> {
     let _ = writer_cr3;
-    if data.is_empty() {
-        return Ok(());
-    }
-    if !check_target_span(target_addr, data.len()) {
-        return Err(MemOpError::address_overflow(0));
-    }
-
-    let mut transferred = 0usize;
-    for in_chunk in data.chunks(MAX_MEM_OP_CHUNK) {
-        let chunk_len = in_chunk.len();
-        let chunk_addr = target_addr
-            .checked_add(transferred as u64)
-            .ok_or_else(|| MemOpError::address_overflow(transferred))?;
-
-        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
-        {
-            let Some(dst) = staging.try_as_mut_slice() else {
-                return Err(MemOpError::local_alloc_failed(transferred));
-            };
-            dst[..chunk_len].copy_from_slice(in_chunk);
-            touch_pages_preserve(dst);
-        }
-
-        let buf_va = staging.as_ptr().expose_provenance() as u64;
-        let req = MemOpRequest {
-            target_cr3,
-            target_addr: chunk_addr,
-            buf_va,
-            len: chunk_len as u64,
-            flags: 0,
-        };
-
-        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
-        // working-set-locked `VirtualAllocBuf` initialized with `in_chunk` in `0..chunk_len`,
-        // with exposed readable provenance and no live Rust references across the call.
-        let resp = unsafe { mem_write_raw(req) };
-
-        match evaluate_chunk_response(resp, chunk_len, transferred) {
-            Ok(()) => {
-                transferred += chunk_len;
-            }
-            Err((_, err)) => {
-                return Err(err);
-            }
-        }
-    }
-
-    Ok(())
+    // SAFETY: Forwarded to caller contract.
+    unsafe { mem_write_flagged(target_cr3, target_addr, 0, data) }
 }
 
 /// Reads `staging_out.len()` bytes from virtual address `(target_cr3, target_addr)` in
@@ -1490,6 +1750,7 @@ unsafe fn mem_read_flagged(
         return Err(MemOpError::address_overflow(0));
     }
 
+    let mut slot = StagingSlotGuard::take();
     let mut transferred = 0usize;
     for out_chunk in out.chunks_mut(MAX_MEM_OP_CHUNK) {
         let chunk_len = out_chunk.len();
@@ -1497,45 +1758,18 @@ unsafe fn mem_read_flagged(
             .checked_add(transferred as u64)
             .ok_or_else(|| MemOpError::address_overflow(transferred))?;
 
-        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
-        {
-            let Some(dst) = staging.try_as_mut_slice() else {
-                return Err(MemOpError::local_alloc_failed(transferred));
-            };
-            touch_pages_zero(dst);
+        // SAFETY: Forwarded to caller contract.
+        unsafe {
+            execute_read_chunk(
+                &mut slot,
+                target_cr3,
+                chunk_addr,
+                flags,
+                out_chunk,
+                transferred,
+            )?;
         }
-
-        let buf_va = staging.as_mut_ptr().expose_provenance() as u64;
-        let req = MemOpRequest {
-            target_cr3,
-            target_addr: chunk_addr,
-            buf_va,
-            len: chunk_len as u64,
-            flags,
-        };
-
-        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
-        // working-set-locked, zero-initialized `VirtualAllocBuf` covering `chunk_len` bytes
-        // with exposed writable provenance and no live Rust references across the call.
-        let resp = unsafe { mem_read_raw(req) };
-
-        match evaluate_chunk_response(resp, chunk_len, transferred) {
-            Ok(()) => {
-                let Some(src) = staging.try_as_slice() else {
-                    return Err(MemOpError::local_alloc_failed(transferred));
-                };
-                out_chunk.copy_from_slice(&src[..chunk_len]);
-                transferred += chunk_len;
-            }
-            Err((partial, err)) => {
-                if partial > 0
-                    && let Some(src) = staging.try_as_slice()
-                {
-                    out_chunk[..partial].copy_from_slice(&src[..partial]);
-                }
-                return Err(err);
-            }
-        }
+        transferred += chunk_len;
     }
 
     Ok(())
@@ -1556,6 +1790,7 @@ unsafe fn mem_write_flagged(
         return Err(MemOpError::address_overflow(0));
     }
 
+    let mut slot = StagingSlotGuard::take();
     let mut transferred = 0usize;
     for in_chunk in data.chunks(MAX_MEM_OP_CHUNK) {
         let chunk_len = in_chunk.len();
@@ -1563,37 +1798,18 @@ unsafe fn mem_write_flagged(
             .checked_add(transferred as u64)
             .ok_or_else(|| MemOpError::address_overflow(transferred))?;
 
-        let mut staging = prepare_chunk_buffer(chunk_len, transferred)?;
-        {
-            let Some(dst) = staging.try_as_mut_slice() else {
-                return Err(MemOpError::local_alloc_failed(transferred));
-            };
-            dst[..chunk_len].copy_from_slice(in_chunk);
-            touch_pages_preserve(dst);
+        // SAFETY: Forwarded to caller contract.
+        unsafe {
+            execute_write_chunk(
+                &mut slot,
+                target_cr3,
+                chunk_addr,
+                flags,
+                in_chunk,
+                transferred,
+            )?;
         }
-
-        let buf_va = staging.as_ptr().expose_provenance() as u64;
-        let req = MemOpRequest {
-            target_cr3,
-            target_addr: chunk_addr,
-            buf_va,
-            len: chunk_len as u64,
-            flags,
-        };
-
-        // SAFETY: Forwarded to caller contract; `staging` is a page-aligned, pre-touched,
-        // working-set-locked `VirtualAllocBuf` initialized with `in_chunk` in `0..chunk_len`,
-        // with exposed readable provenance and no live Rust references across the call.
-        let resp = unsafe { mem_write_raw(req) };
-
-        match evaluate_chunk_response(resp, chunk_len, transferred) {
-            Ok(()) => {
-                transferred += chunk_len;
-            }
-            Err((_, err)) => {
-                return Err(err);
-            }
-        }
+        transferred += chunk_len;
     }
 
     Ok(())
@@ -1656,7 +1872,8 @@ pub unsafe fn mem_copy_virt(
     unsafe { mem_copy_chunked(src_cr3, src_va, dest_cr3, dest_va, size, 0) }
 }
 
-/// Shared chunked copy core backed strictly by guarded `HcType::MemRead` + `HcType::MemWrite`.
+/// Shared chunked copy core backed strictly by guarded `HcType::MemRead` + `HcType::MemWrite`,
+/// reusing the calling thread's persistent locked staging buffer with bounded transient retries.
 unsafe fn mem_copy_chunked(
     src_cr3: u64,
     src_addr: u64,
@@ -1673,15 +1890,12 @@ unsafe fn mem_copy_chunked(
         return false;
     }
 
-    let first_chunk = usize::try_from(size.min(MAX_MEM_OP_LEN)).unwrap_or(MAX_MEM_OP_CHUNK);
-    let Ok(mut staging) = prepare_chunk_buffer(first_chunk, 0) else {
-        return false;
-    };
-
+    let mut slot = StagingSlotGuard::take();
     let mut copied: u64 = 0;
     while copied < size {
         let remaining = size - copied;
         let chunk_len = usize::try_from(remaining.min(MAX_MEM_OP_LEN)).unwrap_or(MAX_MEM_OP_CHUNK);
+        let touch_len = chunk_len.next_multiple_of(PAGE_SIZE_USIZE);
         let Some(curr_src) = src_addr.checked_add(copied) else {
             return false;
         };
@@ -1689,32 +1903,125 @@ unsafe fn mem_copy_chunked(
             return false;
         };
 
-        let buf_va = staging.as_mut_ptr().expose_provenance() as u64;
-        let read_req = MemOpRequest {
-            target_cr3: src_cr3,
-            target_addr: curr_src,
-            buf_va,
-            len: chunk_len as u64,
-            flags,
-        };
-        // SAFETY: `staging` is page-aligned, pre-touched, and `VirtualLock`ed with exposed
-        // writable provenance for at least `chunk_len` bytes.
-        let read_resp = unsafe { mem_read_raw(read_req) };
-        if evaluate_chunk_response(read_resp, chunk_len, 0).is_err() {
+        let mut quarantine: Vec<VirtualAllocBuf> = Vec::new();
+        let mut read_ok = false;
+        for attempt in 0..MEM_OP_MAX_ATTEMPTS {
+            let has_next_attempt = attempt + 1 < MEM_OP_MAX_ATTEMPTS;
+            if slot.slot.is_none() {
+                match allocate_persistent_staging(0) {
+                    Ok(fresh) => {
+                        slot.slot = Some(fresh);
+                    }
+                    Err(err) => {
+                        if err.kind == MemOpErrorKind::LocalLockFailed && has_next_attempt {
+                            yield_for_mem_retry();
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            let staging = slot
+                .slot
+                .as_mut()
+                .expect("persistent staging buffer must be initialized");
+            {
+                let Some(dst) = staging.buf.try_as_mut_slice() else {
+                    slot.discard_current();
+                    return false;
+                };
+                touch_pages_zero(&mut dst[..touch_len]);
+            }
+
+            let buf_va = staging.buf.as_mut_ptr().expose_provenance() as u64;
+            let read_req = MemOpRequest {
+                target_cr3: src_cr3,
+                target_addr: curr_src,
+                buf_va,
+                len: chunk_len as u64,
+                flags,
+            };
+            // SAFETY: `staging.buf` is page-aligned, pre-touched, and `VirtualLock`ed with
+            // exposed writable provenance for at least `chunk_len` bytes.
+            let read_resp = unsafe { mem_read_raw(read_req) };
+            match evaluate_chunk_response(read_resp, chunk_len, 0) {
+                Ok(()) => {
+                    staging.mark_verified(touch_len);
+                    read_ok = true;
+                    break;
+                }
+                Err((partial, err)) => match err.kind {
+                    MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed) => {
+                        if has_next_attempt {
+                            continue;
+                        }
+                        slot.discard_current();
+                        return false;
+                    }
+                    MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidAddress)
+                        if staging.is_fresh_at(partial) =>
+                    {
+                        if has_next_attempt {
+                            slot.quarantine_current(&mut quarantine);
+                            continue;
+                        }
+                        slot.discard_current();
+                        return false;
+                    }
+                    _ => return false,
+                },
+            }
+        }
+        drop(quarantine);
+        if !read_ok {
             return false;
         }
 
-        let write_req = MemOpRequest {
-            target_cr3: dest_cr3,
-            target_addr: curr_dest,
-            buf_va,
-            len: chunk_len as u64,
-            flags,
-        };
-        // SAFETY: `staging` remains page-aligned, `VirtualLock`ed, and initialized with the
-        // `chunk_len` bytes written by `mem_read_raw`.
-        let write_resp = unsafe { mem_write_raw(write_req) };
-        if evaluate_chunk_response(write_resp, chunk_len, 0).is_err() {
+        let mut write_ok = false;
+        for attempt in 0..MEM_OP_MAX_ATTEMPTS {
+            let has_next_attempt = attempt + 1 < MEM_OP_MAX_ATTEMPTS;
+            let staging = slot
+                .slot
+                .as_mut()
+                .expect("persistent staging buffer must be initialized");
+            {
+                let Some(dst) = staging.buf.try_as_mut_slice() else {
+                    slot.discard_current();
+                    return false;
+                };
+                touch_pages_preserve(&mut dst[..touch_len]);
+            }
+
+            let buf_va = staging.buf.as_ptr().expose_provenance() as u64;
+            let write_req = MemOpRequest {
+                target_cr3: dest_cr3,
+                target_addr: curr_dest,
+                buf_va,
+                len: chunk_len as u64,
+                flags,
+            };
+            // SAFETY: `staging.buf` remains page-aligned, `VirtualLock`ed, and initialized with
+            // the `chunk_len` bytes written by `mem_read_raw`.
+            let write_resp = unsafe { mem_write_raw(write_req) };
+            match evaluate_chunk_response(write_resp, chunk_len, 0) {
+                Ok(()) => {
+                    write_ok = true;
+                    break;
+                }
+                Err((_, err)) => match err.kind {
+                    MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed) => {
+                        if has_next_attempt {
+                            continue;
+                        }
+                        slot.discard_current();
+                        return false;
+                    }
+                    _ => return false,
+                },
+            }
+        }
+        if !write_ok {
             return false;
         }
 
@@ -1816,14 +2123,16 @@ mod tests {
     };
 
     use super::{
-        BootKeyError, KERNEL_CR3_ACQUIRE_ATTEMPTS, MAX_MEM_OP_CHUNK, MemOpError, MemOpErrorKind,
-        PAGE_SIZE_USIZE, WIN32_ERROR_ACCESS_DENIED, WIN32_ERROR_ENVVAR_NOT_FOUND,
-        WIN32_ERROR_FILE_NOT_FOUND, WIN32_ERROR_PRIVILEGE_NOT_HELD, acquire_kernel_cr3_with,
-        active_key, bind_session, bind_session_with_cr3, build_params, build_params_with_key,
-        curr_cr3, flush_logs, flush_logs_slice, hide_page, hook_add, hook_remove, hook_swap,
-        hook_swap_pair, kernel_cr3, load_boot_key_with, mem_copy_phys, mem_copy_virt, mem_read,
-        mem_read_locked, mem_read_phys, mem_read_raw, mem_write, mem_write_locked, mem_write_phys,
-        mem_write_raw, rem_heap_size, test as hc_test, translate_va, unbind_session, with_test_key,
+        BootKeyError, KERNEL_CR3_ACQUIRE_ATTEMPTS, MAX_MEM_OP_CHUNK, MEM_OP_MAX_ATTEMPTS,
+        MemOpError, MemOpErrorKind, PAGE_SIZE_USIZE, TEST_MEM_RETRY_YIELDS,
+        WIN32_ERROR_ACCESS_DENIED, WIN32_ERROR_ENVVAR_NOT_FOUND, WIN32_ERROR_FILE_NOT_FOUND,
+        WIN32_ERROR_PRIVILEGE_NOT_HELD, acquire_kernel_cr3_with, active_key, bind_session,
+        bind_session_with_cr3, build_params, build_params_with_key, curr_cr3, flush_logs,
+        flush_logs_slice, hide_page, hook_add, hook_remove, hook_swap, hook_swap_pair, kernel_cr3,
+        load_boot_key_with, mem_copy_phys, mem_copy_virt, mem_read, mem_read_locked, mem_read_phys,
+        mem_read_raw, mem_write, mem_write_locked, mem_write_phys, mem_write_raw, rem_heap_size,
+        reset_thread_staging_for_test, test as hc_test, translate_va, unbind_session,
+        with_test_key,
     };
 
     // Per-test injected 48-bit key (distinct from retired static constant).
@@ -3153,23 +3462,30 @@ mod tests {
                 cursor += expected_len;
             }
 
-            // Every chunk must perform Alloc -> Lock -> Free with page-rounded size.
+            // Non-empty reads allocate & lock the persistent MAX_MEM_OP_CHUNK staging buffer
+            // exactly once across all chunks and release it on test-scope teardown.
             let events = read_model.events();
-            assert_eq!(events.len(), expected_chunks.len() * 3);
-            for (chunk_idx, &expected_len) in expected_chunks.iter().enumerate() {
-                let expected_alloc = expected_len.next_multiple_of(PAGE_SIZE_USIZE);
-                match &events[chunk_idx * 3] {
-                    ModelEvent::Alloc { size, .. } => assert_eq!(*size, expected_alloc),
+            if expected_chunks.is_empty() {
+                assert!(events.is_empty());
+            } else {
+                let first_buf_va = recorded_reads[0].1.buf_va;
+                assert!(
+                    recorded_reads.iter().all(|(_, req)| req.buf_va == first_buf_va),
+                    "multi-chunk mem_read must reuse one persistent staging buffer across chunks"
+                );
+                assert_eq!(events.len(), 3);
+                match &events[0] {
+                    ModelEvent::Alloc { size, .. } => assert_eq!(*size, MAX_MEM_OP_CHUNK),
                     other => panic!("expected Alloc event, got {other:?}"),
                 }
-                match &events[chunk_idx * 3 + 1] {
+                match &events[1] {
                     ModelEvent::Lock { size, result, .. } => {
-                        assert_eq!(*size, expected_alloc);
+                        assert_eq!(*size, MAX_MEM_OP_CHUNK);
                         assert_ne!(*result, 0);
                     }
                     other => panic!("expected Lock event, got {other:?}"),
                 }
-                match &events[chunk_idx * 3 + 2] {
+                match &events[2] {
                     ModelEvent::Free { result, .. } => assert_ne!(*result, 0),
                     other => panic!("expected Free event, got {other:?}"),
                 }
@@ -3233,7 +3549,18 @@ mod tests {
                 assert_eq!(req.flags, 0);
                 write_cursor += expected_len;
             }
-            assert_eq!(write_model.events().len(), expected_chunks.len() * 3);
+            if expected_chunks.is_empty() {
+                assert!(write_model.events().is_empty());
+            } else {
+                let first_buf_va = recorded_writes[0].1.buf_va;
+                assert!(
+                    recorded_writes
+                        .iter()
+                        .all(|(_, req)| req.buf_va == first_buf_va),
+                    "multi-chunk mem_write must reuse one persistent staging buffer across chunks"
+                );
+                assert_eq!(write_model.events().len(), 3);
+            }
         }
     }
 
@@ -3348,7 +3675,8 @@ mod tests {
         let len = MAX_MEM_OP_CHUNK + 1;
         let payload: Vec<u8> = (0..len).map(|idx| pattern_byte(idx, 0x71) | 1).collect();
 
-        // Check mem_read pre-touch across 16 pages (chunk 0) + 1 page (chunk 1) = 17 pages.
+        // Check mem_read pre-touch across all 16 pages of the persistent 64 KiB staging buffer
+        // (locked once) plus per-chunk page re-touching before chunk 1's hypercall.
         let read_backend = Rc::new(PreTouchCheckBackend::new());
         let mut read_out = vec![0u8; len];
         let run_read = || {
@@ -3387,7 +3715,7 @@ mod tests {
             unsafe { with_custom_backend(20, None, Rc::clone(&read_backend) as _, run_read) };
         assert_eq!(read_res, Ok(()));
         assert_eq!(read_out, payload);
-        assert_eq!(read_backend.locked_pages.get(), 17);
+        assert_eq!(read_backend.locked_pages.get(), MAX_MEM_OP_CHUNK / PAGE_SIZE_USIZE);
         assert_eq!(read_backend.live.borrow().len(), 0);
 
         // Check mem_write pre-touch before VirtualLock AND exact payload preservation at page starts.
@@ -3417,7 +3745,7 @@ mod tests {
             unsafe { with_custom_backend(21, None, Rc::clone(&write_backend) as _, run_write) };
         assert_eq!(write_res, Ok(()));
         assert_eq!(captured.into_inner(), payload);
-        assert_eq!(write_backend.locked_pages.get(), 17);
+        assert_eq!(write_backend.locked_pages.get(), MAX_MEM_OP_CHUNK / PAGE_SIZE_USIZE);
         assert_eq!(write_backend.live.borrow().len(), 0);
     }
 
@@ -3510,8 +3838,9 @@ mod tests {
             "tail bytes beyond partial failure must remain untouched"
         );
 
-        // B. mem_write: chunk 0 succeeds (64 KiB), chunk 1 fails with BufferTranslationFailed
-        // and 0x2000 partial bytes -> stops before chunk 2, reports 65536 + 0x2000.
+        // B. mem_write: chunk 0 succeeds (64 KiB), chunk 1 fails repeatedly with
+        // BufferTranslationFailed and 0x2000 partial bytes -> retries up to MEM_OP_MAX_ATTEMPTS
+        // on chunk 1, then stops before chunk 2 and reports 65536 + 0x2000.
         let write_model = SyntheticModel::new();
         let write_call_count = Cell::new(0usize);
         let write_err_resp = MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0x2000);
@@ -3528,7 +3857,7 @@ mod tests {
                             assert_eq!(req.len, MAX_MEM_OP_LEN);
                             MemOpResponse::new(HcMemStatus::Ok, MAX_MEM_OP_LEN as u32).raw()
                         }
-                        1 => {
+                        1..=MEM_OP_MAX_ATTEMPTS => {
                             assert_eq!(req.target_addr, base_addr + MAX_MEM_OP_LEN);
                             assert_eq!(req.len, MAX_MEM_OP_LEN);
                             write_err_resp.raw()
@@ -3544,7 +3873,7 @@ mod tests {
         })
         .expect_err("mid-chunk write failure must return Err");
 
-        assert_eq!(write_call_count.get(), 2);
+        assert_eq!(write_call_count.get(), 1 + MEM_OP_MAX_ATTEMPTS);
         assert_eq!(write_model.live_count(), 0);
         assert_eq!(
             write_err,
@@ -3786,10 +4115,10 @@ mod tests {
         assert_eq!(alloc_err.raw_response, MemOpResponse(0));
         assert_eq!(alloc_err.bytes_transferred, 0);
 
-        // 2. Local VirtualLock failure on chunk 1 after chunk 0 succeeded.
+        // 2. Persistent Local VirtualLock failure retries up to MEM_OP_MAX_ATTEMPTS then stops
+        //    before dispatching any hypercall.
         let lock_fail_model = SyntheticModel::new();
-        lock_fail_model.push_lock_result(1);
-        lock_fail_model.push_lock_result(0);
+        lock_fail_model.set_default_lock_result(0);
         let lock_calls = Cell::new(0usize);
         let data = vec![0x77u8; MAX_MEM_OP_CHUNK + 1];
         let lock_err = with_synthetic_backend(51, None, &lock_fail_model, || {
@@ -3804,12 +4133,13 @@ mod tests {
                 },
             )
         })
-        .expect_err("chunk-1 lock failure must return Err");
-        assert_eq!(lock_calls.get(), 1);
+        .expect_err("persistent lock failure must return Err");
+        assert_eq!(lock_calls.get(), 0);
         assert_eq!(lock_fail_model.live_count(), 0);
+        assert_eq!(lock_fail_model.events().len(), MEM_OP_MAX_ATTEMPTS * 3);
         assert!(!lock_err.is_attachment_not_present());
         assert_eq!(lock_err.kind, MemOpErrorKind::LocalLockFailed);
-        assert_eq!(lock_err.bytes_transferred, MAX_MEM_OP_CHUNK);
+        assert_eq!(lock_err.bytes_transferred, 0);
 
         // 3. Target address wraparound rejected before any allocation or hypercall.
         let ovf_model = SyntheticModel::new();
@@ -4441,5 +4771,541 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn persistent_staging_buffer_reused_across_repeated_reads_and_writes_without_extra_alloc_or_lock() {
+        let model = SyntheticModel::new();
+        let observed_buf_vas = RefCell::new(Vec::<u64>::new());
+        let observed_first_bytes_on_read = RefCell::new(Vec::<u8>::new());
+
+        with_synthetic_backend(70, None, &model, || {
+            with_mock_transport(
+                |params| {
+                    // SAFETY: `send` passes a live, aligned, initialized `HcParams`.
+                    let p = unsafe { *params };
+                    let hc = p.info.hc_type().expect("valid HcType");
+                    let req = MemOpRequest::from_args(p.args);
+                    assert_eq!(req.buf_va % (PAGE_SIZE_USIZE as u64), 0);
+                    observed_buf_vas.borrow_mut().push(req.buf_va);
+                    let len = usize::try_from(req.len).unwrap();
+                    match hc {
+                        HcType::MemRead => {
+                            let dst: *mut u8 =
+                                core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                            // SAFETY: `mem_read` pre-touched page 0 and exposed writable provenance.
+                            unsafe {
+                                observed_first_bytes_on_read.borrow_mut().push(*dst);
+                                core::ptr::write_bytes(dst, 0xA5, len);
+                            }
+                            MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                        }
+                        HcType::MemWrite => {
+                            MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                        }
+                        other => panic!("unexpected hc type {other:?}"),
+                    }
+                },
+                || {
+                    // 1. First small read allocates & locks ONE 64 KiB persistent buffer.
+                    let mut small = [0u8; 8];
+                    unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut small) }
+                        .expect("first read must succeed");
+                    assert_eq!(small, [0xA5; 8]);
+                    assert_eq!(model.live_count(), 1);
+                    let events_after_first = model.events();
+                    assert_eq!(events_after_first.len(), 2);
+                    assert!(matches!(
+                        events_after_first[0],
+                        ModelEvent::Alloc {
+                            size: MAX_MEM_OP_CHUNK,
+                            ..
+                        }
+                    ));
+                    assert!(matches!(
+                        events_after_first[1],
+                        ModelEvent::Lock {
+                            size: MAX_MEM_OP_CHUNK,
+                            result,
+                            ..
+                        } if result != 0
+                    ));
+
+                    // 2. Repeated reads & writes of varying sizes (including > 64 KiB) MUST
+                    //    reuse the exact same buffer with ZERO additional alloc/lock/free events.
+                    for size in [8usize, 64, 4096, 8192, MAX_MEM_OP_CHUNK + 32] {
+                        let mut rbuf = vec![0u8; size];
+                        unsafe { mem_read(0x1000, 0x2000, 0x4000, &mut rbuf) }
+                            .expect("repeated read must succeed");
+                        assert!(rbuf.iter().all(|&b| b == 0xA5));
+
+                        let wbuf = vec![0x5Au8; size];
+                        unsafe { mem_write(0x1000, 0x2000, 0x5000, &wbuf) }
+                            .expect("repeated write must succeed");
+                    }
+
+                    assert_eq!(model.live_count(), 1);
+                    assert_eq!(
+                        model.events().len(),
+                        2,
+                        "repeated mem_read/mem_write must trigger ZERO per-call alloc/lock/free events"
+                    );
+                },
+            );
+        });
+
+        // Scope teardown releases the persistent staging buffer cleanly.
+        assert_eq!(model.live_count(), 0);
+        assert_eq!(model.events().len(), 3);
+        assert!(matches!(model.events()[2], ModelEvent::Free { result, .. } if result != 0));
+
+        let vas = observed_buf_vas.into_inner();
+        assert!(vas.len() > 10);
+        assert!(
+            vas.iter().all(|&va| va == vas[0]),
+            "every repeated read/write chunk must reuse the exact same staging buf_va"
+        );
+        // Even though each read wrote 0xA5 into staging[0], every subsequent read re-touched
+        // page 0 back to 0x00 before invoking the hypercall.
+        assert!(
+            observed_first_bytes_on_read
+                .into_inner()
+                .iter()
+                .all(|&b| b == 0x00),
+            "reused staging buffer must still be page-touched before every mem_read"
+        );
+
+        // Verify per-thread isolation: a worker thread allocates and reuses its own distinct
+        // persistent staging buffer independently of the main thread.
+        let main_va = vas[0];
+        let worker_vas = std::thread::spawn(|| {
+            let worker_model = SyntheticModel::new();
+            let seen = RefCell::new(Vec::<u64>::new());
+            with_synthetic_backend(71, None, &worker_model, || {
+                with_mock_transport(
+                    |params| {
+                        let req = MemOpRequest::from_args(unsafe { (*params).args });
+                        seen.borrow_mut().push(req.buf_va);
+                        MemOpResponse::new(HcMemStatus::Ok, req.len as u32).raw()
+                    },
+                    || {
+                        let mut b = [0u8; 8];
+                        unsafe {
+                            mem_read(0x1000, 0x2000, 0x3000, &mut b).unwrap();
+                            mem_read(0x1000, 0x2000, 0x3000, &mut b).unwrap();
+                        }
+                        assert_eq!(worker_model.events().len(), 2);
+                    },
+                );
+            });
+            assert_eq!(worker_model.live_count(), 0);
+            seen.into_inner()
+        })
+        .join()
+        .expect("worker thread must not panic");
+        assert_eq!(worker_vas.len(), 2);
+        assert_eq!(worker_vas[0], worker_vas[1]);
+        assert_ne!(worker_vas[0], 0);
+        let _ = main_va;
+    }
+
+    #[test]
+    fn mem_read_and_write_retry_buffer_translation_failed_retouches_and_bounds_attempts() {
+        // 1. mem_read: fails attempt 0 with BufferTranslationFailed (mock stamps 0xDE at page 0),
+        //    re-touches staging page 0 back to 0x00 and succeeds on attempt 1 with SAME buf_va
+        //    and ZERO extra alloc/lock events.
+        let read_model = SyntheticModel::new();
+        let read_attempts = Cell::new(0usize);
+        let read_vas = RefCell::new(Vec::<u64>::new());
+        let expected = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut out = [0u8; 8];
+
+        let read_res = with_synthetic_backend(80, None, &read_model, || {
+            with_mock_transport(
+                |params| {
+                    let attempt = read_attempts.get();
+                    read_attempts.set(attempt + 1);
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    read_vas.borrow_mut().push(req.buf_va);
+                    let dst: *mut u8 = core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                    // SAFETY: `mem_read` pre-touched page 0 and exposed writable provenance.
+                    unsafe {
+                        assert_eq!(
+                            *dst, 0x00,
+                            "attempt {attempt} must observe zero-touched page 0 before hypercall"
+                        );
+                        if attempt == 0 {
+                            *dst = 0xDE;
+                            return MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0)
+                                .raw();
+                        }
+                        core::ptr::copy_nonoverlapping(expected.as_ptr(), dst, expected.len());
+                    }
+                    MemOpResponse::new(HcMemStatus::Ok, expected.len() as u32).raw()
+                },
+                || unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut out) },
+            )
+        });
+        assert_eq!(read_res, Ok(()));
+        assert_eq!(out, expected);
+        assert_eq!(read_attempts.get(), 2);
+        let read_vas = read_vas.into_inner();
+        assert_eq!(read_vas[0], read_vas[1]);
+        assert_eq!(read_model.events().len(), 3); // 1 Alloc + 1 Lock + 1 Free (no realloc)
+        assert_eq!(read_model.live_count(), 0);
+
+        // 2. mem_write: fails attempts 0 & 1 with BufferTranslationFailed, succeeds on attempt 2
+        //    (3rd attempt) with exact payload intact, SAME buf_va, and ZERO extra alloc/lock.
+        let write_model = SyntheticModel::new();
+        let write_attempts = Cell::new(0usize);
+        let write_vas = RefCell::new(Vec::<u64>::new());
+        let captured = RefCell::new(Vec::<u8>::new());
+
+        let write_res = with_synthetic_backend(81, None, &write_model, || {
+            with_mock_transport(
+                |params| {
+                    let attempt = write_attempts.get();
+                    write_attempts.set(attempt + 1);
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    write_vas.borrow_mut().push(req.buf_va);
+                    let src: *const u8 = core::ptr::with_exposed_provenance(req.buf_va as usize);
+                    let bytes = unsafe { core::slice::from_raw_parts(src, req.len as usize) };
+                    assert_eq!(bytes, expected.as_slice());
+                    if attempt < MEM_OP_MAX_ATTEMPTS - 1 {
+                        return MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0).raw();
+                    }
+                    captured.borrow_mut().extend_from_slice(bytes);
+                    MemOpResponse::new(HcMemStatus::Ok, expected.len() as u32).raw()
+                },
+                || unsafe { mem_write(0x1000, 0x2000, 0x4000, &expected) },
+            )
+        });
+        assert_eq!(write_res, Ok(()));
+        assert_eq!(captured.into_inner(), expected);
+        assert_eq!(write_attempts.get(), MEM_OP_MAX_ATTEMPTS);
+        let write_vas = write_vas.into_inner();
+        assert!(write_vas.iter().all(|&va| va == write_vas[0]));
+        assert_eq!(write_model.events().len(), 3);
+        assert_eq!(write_model.live_count(), 0);
+
+        // 3. Exhaustion: persistent BufferTranslationFailed stops strictly at MEM_OP_MAX_ATTEMPTS
+        //    and surfaces MemOpErrorKind::HypervisorStatus(BufferTranslationFailed).
+        let exhaust_model = SyntheticModel::new();
+        let exhaust_attempts = Cell::new(0usize);
+        let mut exhaust_out = [0xAAu8; 8];
+        let exhaust_err = with_synthetic_backend(82, None, &exhaust_model, || {
+            with_mock_transport(
+                |_params| {
+                    exhaust_attempts.set(exhaust_attempts.get() + 1);
+                    MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 0).raw()
+                },
+                || unsafe { mem_read(0x1000, 0x2000, 0x5000, &mut exhaust_out) },
+            )
+        })
+        .expect_err("persistent BufferTranslationFailed must fail after bounded retries");
+        assert_eq!(exhaust_attempts.get(), MEM_OP_MAX_ATTEMPTS);
+        assert_eq!(
+            exhaust_err.kind,
+            MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed)
+        );
+        assert_eq!(exhaust_err.status, Some(HcMemStatus::BufferTranslationFailed));
+        assert_eq!(exhaust_err.bytes_transferred, 0);
+        assert_eq!(exhaust_model.live_count(), 0);
+    }
+
+    #[test]
+    fn mem_read_and_write_retry_invalid_address_only_on_fresh_staging_with_different_buffer() {
+        // 1. Fresh staging buffer gets InvalidAddress on attempt 0 -> quarantines bad buffer,
+        //    allocates a DIFFERENT staging buffer on attempt 1, succeeds, frees bad buffer,
+        //    and reuses the new verified buffer on subsequent calls.
+        let model = SyntheticModel::new();
+        let seen_vas = RefCell::new(Vec::<u64>::new());
+        let expected = [0x90u8, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97];
+        let mut out = [0u8; 8];
+
+        with_synthetic_backend(90, None, &model, || {
+            with_mock_transport(
+                |params| {
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    let mut vas = seen_vas.borrow_mut();
+                    let call_idx = vas.len();
+                    vas.push(req.buf_va);
+                    drop(vas);
+                    if call_idx == 0 {
+                        return MemOpResponse::new(HcMemStatus::InvalidAddress, 0).raw();
+                    }
+                    let dst: *mut u8 = core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(expected.as_ptr(), dst, expected.len());
+                    }
+                    MemOpResponse::new(HcMemStatus::Ok, expected.len() as u32).raw()
+                },
+                || {
+                    unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut out) }
+                        .expect("fresh-staging InvalidAddress should recover with new buffer");
+                    assert_eq!(out, expected);
+                    // Quarantined buffer 0 was freed on return; only verified buffer 1 stays live.
+                    assert_eq!(model.live_count(), 1);
+
+                    // Next read reuses verified buffer 1 with zero extra alloc/lock events.
+                    let events_before_second = model.events().len();
+                    out.fill(0);
+                    unsafe { mem_read(0x1000, 0x2000, 0x3008, &mut out) }
+                        .expect("subsequent read must reuse verified buffer");
+                    assert_eq!(out, expected);
+                    assert_eq!(model.events().len(), events_before_second);
+                },
+            );
+
+            // 2. Once staging buffer is ALREADY verified, InvalidAddress (e.g., guarded target
+            //    HPA) must NOT retry and must NOT allocate a replacement buffer.
+            let verified_events_before = model.events().len();
+            let verified_attempts = Cell::new(0usize);
+            let verified_err = with_mock_transport(
+                |params| {
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    verified_attempts.set(verified_attempts.get() + 1);
+                    assert_eq!(req.buf_va, seen_vas.borrow()[1]);
+                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0).raw()
+                },
+                || unsafe { mem_read(0x1000, 0x2000, 0xDEAD_0000, &mut out) },
+            )
+            .expect_err("InvalidAddress on already-verified staging buffer must surface immediately");
+            assert_eq!(verified_attempts.get(), 1);
+            assert_eq!(
+                verified_err.kind,
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidAddress)
+            );
+            assert_eq!(model.events().len(), verified_events_before);
+            assert_eq!(model.live_count(), 1);
+
+            // 3. Same for mem_write: explicitly reset staging to fresh, reject attempts 0 & 1
+            //    with InvalidAddress, succeed on attempt 2 with 3 pairwise distinct buf_vas.
+            reset_thread_staging_for_test();
+            assert_eq!(model.live_count(), 0);
+            let write_vas = RefCell::new(Vec::<u64>::new());
+            with_mock_transport(
+                |params| {
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    let mut vas = write_vas.borrow_mut();
+                    let idx = vas.len();
+                    vas.push(req.buf_va);
+                    drop(vas);
+                    let src: *const u8 = core::ptr::with_exposed_provenance(req.buf_va as usize);
+                    let bytes = unsafe { core::slice::from_raw_parts(src, req.len as usize) };
+                    assert_eq!(bytes, expected.as_slice());
+                    if idx < MEM_OP_MAX_ATTEMPTS - 1 {
+                        return MemOpResponse::new(HcMemStatus::InvalidAddress, 0).raw();
+                    }
+                    MemOpResponse::new(HcMemStatus::Ok, expected.len() as u32).raw()
+                },
+                || {
+                    unsafe { mem_write(0x1000, 0x2000, 0x4000, &expected) }
+                        .expect("fresh-staging mem_write InvalidAddress should recover on 3rd buf");
+                },
+            );
+            let wvas = write_vas.into_inner();
+            assert_eq!(wvas.len(), MEM_OP_MAX_ATTEMPTS);
+            assert_ne!(wvas[0], wvas[1]);
+            assert_ne!(wvas[1], wvas[2]);
+            assert_ne!(wvas[0], wvas[2]);
+            assert_eq!(model.live_count(), 1);
+
+            // 4. Exhaustion on fresh staging buffer: stops strictly at MEM_OP_MAX_ATTEMPTS with
+            //    distinct buffers, frees all rejected buffers, and surfaces InvalidAddress.
+            reset_thread_staging_for_test();
+            let exhaust_vas = RefCell::new(Vec::<u64>::new());
+            let exhaust_err = with_mock_transport(
+                |params| {
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    exhaust_vas.borrow_mut().push(req.buf_va);
+                    MemOpResponse::new(HcMemStatus::InvalidAddress, 0).raw()
+                },
+                || unsafe { mem_read(0x1000, 0x2000, 0x5000, &mut out) },
+            )
+            .expect_err("persistent fresh-staging InvalidAddress must fail after bound");
+            let evas = exhaust_vas.into_inner();
+            assert_eq!(evas.len(), MEM_OP_MAX_ATTEMPTS);
+            assert_ne!(evas[0], evas[1]);
+            assert_ne!(evas[1], evas[2]);
+            assert_ne!(evas[0], evas[2]);
+            assert_eq!(
+                exhaust_err.kind,
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidAddress)
+            );
+            assert_eq!(model.live_count(), 0);
+        });
+
+        let vas = seen_vas.into_inner();
+        assert_eq!(vas.len(), 3);
+        assert_ne!(vas[0], vas[1], "retry must use a distinct staging buffer");
+        assert_eq!(vas[1], vas[2], "post-recovery read must reuse verified buffer");
+        assert_eq!(model.live_count(), 0);
+    }
+
+    #[test]
+    fn mem_read_and_write_retry_local_lock_failed_yields_and_retries_fresh_buffer() {
+        // 1. Transient LocalLockFailed (fail once, succeed on attempt 1) on mem_read.
+        let read_model = SyntheticModel::new();
+        read_model.push_lock_result(0);
+        read_model.push_lock_result(1);
+        let yields_before = TEST_MEM_RETRY_YIELDS.with(Cell::get);
+        let mut out = [0u8; 16];
+
+        let read_res = with_synthetic_backend(100, None, &read_model, || {
+            with_mock_transport(
+                |params| {
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    MemOpResponse::new(HcMemStatus::Ok, req.len as u32).raw()
+                },
+                || unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut out) },
+            )
+        });
+        assert_eq!(read_res, Ok(()));
+        assert_eq!(TEST_MEM_RETRY_YIELDS.with(Cell::get) - yields_before, 1);
+        assert_eq!(read_model.live_count(), 0);
+        // Attempt 0: Alloc -> Lock(0) -> Free; Attempt 1: Alloc -> Lock(1) -> scope Free.
+        assert_eq!(read_model.events().len(), 6);
+
+        // 2. Transient LocalLockFailed failing twice (0, 0, 1) on mem_write succeeds on 3rd attempt.
+        let write_model = SyntheticModel::new();
+        write_model.push_lock_result(0);
+        write_model.push_lock_result(0);
+        write_model.push_lock_result(1);
+        let yields_before_w = TEST_MEM_RETRY_YIELDS.with(Cell::get);
+
+        let write_res = with_synthetic_backend(101, None, &write_model, || {
+            with_mock_transport(
+                |params| {
+                    let req = MemOpRequest::from_args(unsafe { (*params).args });
+                    MemOpResponse::new(HcMemStatus::Ok, req.len as u32).raw()
+                },
+                || unsafe { mem_write(0x1000, 0x2000, 0x4000, &[0x42u8; 16]) },
+            )
+        });
+        assert_eq!(write_res, Ok(()));
+        assert_eq!(
+            TEST_MEM_RETRY_YIELDS.with(Cell::get) - yields_before_w,
+            MEM_OP_MAX_ATTEMPTS - 1
+        );
+        assert_eq!(write_model.live_count(), 0);
+        assert_eq!(write_model.events().len(), MEM_OP_MAX_ATTEMPTS * 3);
+
+        // 3. Exhausted LocalLockFailed: strictly bounded to MEM_OP_MAX_ATTEMPTS with
+        //    MEM_OP_MAX_ATTEMPTS - 1 yields, zero hypercalls, and zero leaked buffers.
+        let fail_model = SyntheticModel::new();
+        fail_model.set_default_lock_result(0);
+        let yields_before_fail = TEST_MEM_RETRY_YIELDS.with(Cell::get);
+        let hypercall_count = Cell::new(0usize);
+
+        let err = with_synthetic_backend(102, None, &fail_model, || {
+            with_mock_transport(
+                |_params| {
+                    hypercall_count.set(hypercall_count.get() + 1);
+                    0
+                },
+                || unsafe { mem_read(0x1000, 0x2000, 0x5000, &mut out) },
+            )
+        })
+        .expect_err("persistent LocalLockFailed must fail after bounded retries");
+        assert_eq!(err.kind, MemOpErrorKind::LocalLockFailed);
+        assert_eq!(err.status, None);
+        assert_eq!(err.bytes_transferred, 0);
+        assert_eq!(hypercall_count.get(), 0);
+        assert_eq!(
+            TEST_MEM_RETRY_YIELDS.with(Cell::get) - yields_before_fail,
+            MEM_OP_MAX_ATTEMPTS - 1
+        );
+        assert_eq!(fail_model.live_count(), 0);
+        assert_eq!(fail_model.events().len(), MEM_OP_MAX_ATTEMPTS * 3);
+    }
+
+    #[test]
+    fn mem_read_and_write_do_not_retry_non_transient_failures() {
+        let non_retryable_responses: [(u64, MemOpErrorKind); 6] = [
+            (0x0000_0000_0000_0016, MemOpErrorKind::AttachmentNotPresent),
+            (
+                MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0).raw(),
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+            ),
+            (
+                MemOpResponse::new(HcMemStatus::InvalidLength, 0).raw(),
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidLength),
+            ),
+            (
+                MemOpResponse::new(HcMemStatus::InvalidFlags, 0).raw(),
+                MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidFlags),
+            ),
+            (
+                MemOpResponse::from_raw(MEM_OP_RESP_ACK_BIT | 0x0077).raw(),
+                MemOpErrorKind::UnknownStatus(0x0077),
+            ),
+            (
+                MemOpResponse::new(HcMemStatus::Ok, 4).raw(),
+                MemOpErrorKind::UnexpectedByteCount {
+                    expected: 16,
+                    actual: 4,
+                },
+            ),
+        ];
+
+        for (idx, (raw_resp, expected_kind)) in non_retryable_responses.into_iter().enumerate() {
+            // mem_read must invoke transport exactly once (zero retries).
+            let r_model = SyntheticModel::new();
+            let r_calls = Cell::new(0usize);
+            let mut r_buf = [0u8; 16];
+            let r_err = with_synthetic_backend(110 + idx as u64, None, &r_model, || {
+                with_mock_transport(
+                    |_params| {
+                        r_calls.set(r_calls.get() + 1);
+                        raw_resp
+                    },
+                    || unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut r_buf) },
+                )
+            })
+            .expect_err("non-retryable mem_read response must return Err");
+            assert_eq!(
+                r_calls.get(),
+                1,
+                "mem_read must NOT retry {expected_kind:?}"
+            );
+            assert_eq!(r_err.kind, expected_kind);
+            assert_eq!(r_model.live_count(), 0);
+
+            // mem_write must invoke transport exactly once (zero retries).
+            let w_model = SyntheticModel::new();
+            let w_calls = Cell::new(0usize);
+            let w_err = with_synthetic_backend(120 + idx as u64, None, &w_model, || {
+                with_mock_transport(
+                    |_params| {
+                        w_calls.set(w_calls.get() + 1);
+                        raw_resp
+                    },
+                    || unsafe { mem_write(0x1000, 0x2000, 0x3000, &[0x7Au8; 16]) },
+                )
+            })
+            .expect_err("non-retryable mem_write response must return Err");
+            assert_eq!(
+                w_calls.get(),
+                1,
+                "mem_write must NOT retry {expected_kind:?}"
+            );
+            assert_eq!(w_err.kind, expected_kind);
+            assert_eq!(w_model.live_count(), 0);
+        }
+
+        // LocalAllocFailed also does not retry (single Alloc attempt, zero hypercalls).
+        let alloc_model = SyntheticModel::new();
+        alloc_model.set_force_alloc_null(true);
+        let alloc_err = with_synthetic_backend(130, None, &alloc_model, || {
+            with_mock_transport(
+                |_params| panic!("LocalAllocFailed must not dispatch hypercalls"),
+                || unsafe { mem_read(0x1000, 0x2000, 0x3000, &mut [0u8; 8]) },
+            )
+        })
+        .expect_err("LocalAllocFailed must fail");
+        assert_eq!(alloc_err.kind, MemOpErrorKind::LocalAllocFailed);
+        assert_eq!(alloc_model.events().len(), 1);
+        assert_eq!(alloc_model.live_count(), 0);
     }
 }

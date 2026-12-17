@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READWRITE,
 };
 #[cfg(any(not(test), not(miri)))]
-use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualLock};
+use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualLock, VirtualUnlock};
 use windows_sys::core::BOOL;
 
 #[cfg(any(not(test), not(miri)))]
@@ -29,6 +29,12 @@ unsafe extern "system" fn native_virtual_alloc(
 unsafe extern "system" fn native_virtual_lock(address: *const c_void, size: usize) -> BOOL {
     // SAFETY: Caller upholds the Win32 `VirtualLock` contract.
     unsafe { VirtualLock(address, size) }
+}
+
+#[cfg(any(not(test), not(miri)))]
+unsafe extern "system" fn native_virtual_unlock(address: *const c_void, size: usize) -> BOOL {
+    // SAFETY: Caller upholds the Win32 `VirtualUnlock` contract.
+    unsafe { VirtualUnlock(address, size) }
 }
 
 #[cfg(any(not(test), not(miri)))]
@@ -78,6 +84,20 @@ unsafe fn dispatch_lock(ctx: &TransportCtx, address: *const c_void, size: usize)
     {
         // SAFETY: Caller upholds the `AllocBackend::virtual_lock` contract.
         unsafe { ctx.virtual_lock(address, size) }
+    }
+}
+
+unsafe fn dispatch_unlock(ctx: &TransportCtx, address: *const c_void, size: usize) -> BOOL {
+    #[cfg(not(test))]
+    {
+        let () = *ctx;
+        // SAFETY: Caller upholds the Win32 `VirtualUnlock` contract.
+        unsafe { native_virtual_unlock(address, size) }
+    }
+    #[cfg(test)]
+    {
+        // SAFETY: Caller upholds the `AllocBackend::virtual_unlock` contract.
+        unsafe { ctx.virtual_unlock(address, size) }
     }
 }
 
@@ -214,6 +234,27 @@ impl VirtualAllocBuf {
         // SAFETY: `ptr` is a live allocation covering `self.size` bytes owned by
         // the selected transport.
         unsafe { dispatch_lock(ctx, ptr.as_ptr().cast_const().cast::<c_void>(), self.size) != 0 }
+    }
+
+    /// Attempts to unlock the exact requested byte range from the process working set
+    /// via `VirtualUnlock`.
+    ///
+    /// Returns `false` without invoking the OS when the buffer is empty; otherwise
+    /// treats any non-zero `BOOL` result as `true`.
+    pub fn unlock(&self) -> bool {
+        let Some(ptr) = self.ptr else {
+            return false;
+        };
+        #[cfg(not(test))]
+        let ctx: &TransportCtx = &();
+        #[cfg(test)]
+        let ctx: &TransportCtx = self
+            .backend
+            .as_ref()
+            .expect("live test VirtualAllocBuf must retain its allocating backend");
+        // SAFETY: `ptr` is a live allocation covering `self.size` bytes owned by
+        // the selected transport.
+        unsafe { dispatch_unlock(ctx, ptr.as_ptr().cast_const().cast::<c_void>(), self.size) != 0 }
     }
 
     /// Relinquishes ownership without freeing, returning the original
@@ -385,7 +426,9 @@ pub(crate) mod test_backend {
     use windows_sys::core::BOOL;
 
     #[cfg(not(miri))]
-    use super::{native_virtual_alloc, native_virtual_free, native_virtual_lock};
+    use super::{
+        native_virtual_alloc, native_virtual_free, native_virtual_lock, native_virtual_unlock,
+    };
 
     pub(super) const ABSENT_BACKEND_PANIC: &str =
         "VirtualAllocBuf test backend is not installed; select an explicit transport scope";
@@ -416,6 +459,10 @@ pub(crate) mod test_backend {
         ) -> *mut c_void;
 
         unsafe fn virtual_lock(&self, address: *const c_void, size: usize) -> BOOL;
+
+        unsafe fn virtual_unlock(&self, _address: *const c_void, _size: usize) -> BOOL {
+            1
+        }
 
         unsafe fn virtual_free(&self, address: *mut c_void, size: usize, free_type: u32) -> BOOL;
     }
@@ -456,14 +503,22 @@ pub(crate) mod test_backend {
 
     struct BackendScopeGuard {
         prev: Option<InstalledScope>,
+        prev_mem_staging: crate::hypercall::SavedThreadStaging,
     }
 
     impl Drop for BackendScopeGuard {
         fn drop(&mut self) {
             let prev = self.prev.take();
-            // Restore TLS and end the `RefCell` borrow BEFORE dropping `old` so any
-            // installed-context destructor observes the already-restored TLS slot.
+            let prev_staging = core::mem::replace(
+                &mut self.prev_mem_staging,
+                crate::hypercall::SavedThreadStaging::empty(),
+            );
+            // Restore TLS and end the `RefCell` borrow BEFORE dropping any inner-scope
+            // cached hypercall staging buffer or `old` scope so any installed-context
+            // destructor observes the already-restored TLS slot and zero leaked staging.
             let old = ACTIVE_BACKEND.with(|slot| slot.replace(prev));
+            let inner_staging = crate::hypercall::swap_thread_staging_for_test(prev_staging);
+            drop(inner_staging);
             drop(old);
         }
     }
@@ -502,8 +557,14 @@ pub(crate) mod test_backend {
             backend,
             _drop_probe: drop_records.map(|records| DropStateRecorder { scope_id, records }),
         };
+        let prev_mem_staging = crate::hypercall::swap_thread_staging_for_test(
+            crate::hypercall::SavedThreadStaging::empty(),
+        );
         let prev = ACTIVE_BACKEND.with(|slot| slot.replace(Some(installed)));
-        let _guard = BackendScopeGuard { prev };
+        let _guard = BackendScopeGuard {
+            prev,
+            prev_mem_staging,
+        };
         f()
     }
 
@@ -527,6 +588,11 @@ pub(crate) mod test_backend {
         unsafe fn virtual_lock(&self, address: *const c_void, size: usize) -> BOOL {
             // SAFETY: Caller upholds the `AllocBackend` / Win32 `VirtualLock` contract.
             unsafe { native_virtual_lock(address, size) }
+        }
+
+        unsafe fn virtual_unlock(&self, address: *const c_void, size: usize) -> BOOL {
+            // SAFETY: Caller upholds the `AllocBackend` / Win32 `VirtualUnlock` contract.
+            unsafe { native_virtual_unlock(address, size) }
         }
 
         unsafe fn virtual_free(&self, address: *mut c_void, size: usize, free_type: u32) -> BOOL {
@@ -799,7 +865,7 @@ pub(crate) mod test_backend {
             self.state.borrow_mut().lock_results.push_back(result);
         }
 
-        pub(super) fn set_default_lock_result(&self, result: BOOL) {
+        pub(crate) fn set_default_lock_result(&self, result: BOOL) {
             self.state.borrow_mut().default_lock_result = result;
         }
 

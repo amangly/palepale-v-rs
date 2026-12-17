@@ -30,6 +30,7 @@ use iced_x86::{
 };
 pub use shared::hypercall::{CR3_PAGE_TABLE_MASK, normalize_cr3};
 
+use crate::hypercall::MemOpError;
 use crate::sys::kernel::KernelState;
 
 /// Default maximum number of `ActiveProcessLinks` nodes visited before aborting a walk.
@@ -100,7 +101,11 @@ pub enum ProcessResolveError {
     /// Required `ntoskrnl.exe` export is missing from the cached export table.
     MissingExport(&'static str),
     /// Reading guest kernel virtual memory failed.
-    KernelReadFailed { va: u64, len: usize },
+    KernelReadFailed {
+        va: u64,
+        len: usize,
+        detail: Option<MemOpError>,
+    },
     /// `*PsInitialSystemProcess` resolved to null or an invalid address.
     InvalidSystemProcessPointer(u64),
     /// Disassembly/dataflow analysis could not derive a required offset from an export.
@@ -155,9 +160,10 @@ impl fmt::Display for ProcessResolveError {
             }
             Self::MissingNtoskrnl => write!(f, "ntoskrnl.exe metadata is not cached in KernelState"),
             Self::MissingExport(name) => write!(f, "ntoskrnl.exe export missing: {name}"),
-            Self::KernelReadFailed { va, len } => {
-                write!(f, "kernel read failed at va=0x{va:016x} len={len}")
-            }
+            Self::KernelReadFailed { va, len, detail } => match detail {
+                Some(err) => write!(f, "kernel read failed at va=0x{va:016x} len={len}: {err}"),
+                None => write!(f, "kernel read failed at va=0x{va:016x} len={len}"),
+            },
             Self::InvalidSystemProcessPointer(va) => {
                 write!(f, "PsInitialSystemProcess pointer is invalid: 0x{va:016x}")
             }
@@ -215,15 +221,28 @@ impl fmt::Display for ProcessResolveError {
     }
 }
 
-impl std::error::Error for ProcessResolveError {}
+impl std::error::Error for ProcessResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::KernelReadFailed {
+                detail: Some(err), ..
+            } => Some(err),
+            _ => None,
+        }
+    }
+}
 
 fn read_u64<FRead>(va: u64, read_virt: &mut FRead) -> Result<u64, ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
 {
     let mut bytes = [0u8; 8];
-    if !read_virt(va, &mut bytes) {
-        return Err(ProcessResolveError::KernelReadFailed { va, len: 8 });
+    if let Err(detail) = read_virt(va, &mut bytes) {
+        return Err(ProcessResolveError::KernelReadFailed {
+            va,
+            len: 8,
+            detail,
+        });
     }
     Ok(u64::from_le_bytes(bytes))
 }
@@ -239,33 +258,45 @@ fn read_code_window<FRead>(
     read_virt: &mut FRead,
 ) -> Result<Vec<u8>, ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
 {
     let mut full = vec![0u8; max_len];
-    if read_virt(va, &mut full) {
-        return Ok(full);
-    }
+    let first_err = match read_virt(va, &mut full) {
+        Ok(()) => return Ok(full),
+        Err(detail) => detail,
+    };
 
     let mut out = Vec::new();
     let mut offset = 0usize;
     let mut chunk_size = ATTACH_CHUNK_SIZE.min(max_len);
     let mut scratch = [0u8; ATTACH_CHUNK_SIZE];
+    let mut last_err = first_err;
 
     while offset < max_len && chunk_size > 0 {
         let step = (max_len - offset).min(chunk_size);
         let Some(chunk_va) = va.checked_add(offset as u64) else {
             break;
         };
-        if read_virt(chunk_va, &mut scratch[..step]) {
-            out.extend_from_slice(&scratch[..step]);
-            offset += step;
-        } else {
-            chunk_size /= 2;
+        match read_virt(chunk_va, &mut scratch[..step]) {
+            Ok(()) => {
+                out.extend_from_slice(&scratch[..step]);
+                offset += step;
+            }
+            Err(detail) => {
+                if detail.is_some() {
+                    last_err = detail;
+                }
+                chunk_size /= 2;
+            }
         }
     }
 
     if out.is_empty() {
-        return Err(ProcessResolveError::KernelReadFailed { va, len: max_len });
+        return Err(ProcessResolveError::KernelReadFailed {
+            va,
+            len: max_len,
+            detail: last_err.or(first_err),
+        });
     }
     Ok(out)
 }
@@ -402,7 +433,7 @@ fn derive_getter_qword_offset<FRead>(
     read_virt: &mut FRead,
 ) -> Result<usize, ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
 {
     let code = read_code_window(export_va, GETTER_SCAN_WINDOW, read_virt)?;
     let mut decoder = Decoder::with_ip(64, &code, export_va, DecoderOptions::NONE);
@@ -594,7 +625,7 @@ fn scan_attach_for_dtb_offset<FRead>(
     read_virt: &mut FRead,
 ) -> Result<Option<usize>, ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
 {
     let code = read_code_window(func_va, ATTACH_SCAN_WINDOW, read_virt)?;
     let code_end_va = func_va.saturating_add(code.len() as u64);
@@ -717,7 +748,7 @@ fn derive_dtb_offset<FRead>(
     read_virt: &mut FRead,
 ) -> Result<usize, ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
 {
     let candidates: [(&'static str, &[u8]); 2] = [
         ("KeStackAttachProcess", EXPORT_KE_STACK_ATTACH_PROCESS),
@@ -778,7 +809,7 @@ fn walk_process_list<FRead>(
     read_virt: &mut FRead,
 ) -> Result<ResolvedProcess, ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
 {
     if target_pid == 0 {
         return Err(ProcessResolveError::InvalidPid(target_pid));
@@ -887,7 +918,7 @@ where
 ///   verifies `translate_va(self_proc.cr3, sentinel_va) == translate_va(user_cr3, sentinel_va) != 0`
 ///   for a live resident stack sentinel VA and
 ///   `translate_va(self_proc.cr3, nt.base) == translate_va(kernel_cr3, nt.base) != 0`.
-pub fn derive_offsets_and_self_with_translate<FRead, FTranslate>(
+fn derive_offsets_and_self_core<FRead, FTranslate>(
     kernel: &KernelState,
     current_pid: u32,
     max_steps: usize,
@@ -895,7 +926,7 @@ pub fn derive_offsets_and_self_with_translate<FRead, FTranslate>(
     mut translate_va: FTranslate,
 ) -> Result<(EprocessOffsets, ResolvedProcess), ProcessResolveError>
 where
-    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), Option<MemOpError>>,
     FTranslate: FnMut(u64, u64) -> u64,
 {
     if current_pid == 0 {
@@ -1054,6 +1085,63 @@ where
     Ok((offsets, self_proc))
 }
 
+/// Derives `EPROCESS` / `KPROCESS` offsets from cached `ntoskrnl.exe` exports via an
+/// injectable `Result<(), MemOpError>` kernel virtual-memory reader and VA translator,
+/// preserving the underlying [`MemOpError`] detail inside
+/// [`ProcessResolveError::KernelReadFailed`].
+pub fn derive_offsets_and_self_with_result<FRead, FTranslate>(
+    kernel: &KernelState,
+    current_pid: u32,
+    max_steps: usize,
+    mut read_virt: FRead,
+    translate_va: FTranslate,
+) -> Result<(EprocessOffsets, ResolvedProcess), ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), MemOpError>,
+    FTranslate: FnMut(u64, u64) -> u64,
+{
+    derive_offsets_and_self_core(
+        kernel,
+        current_pid,
+        max_steps,
+        |va, buf| read_virt(va, buf).map_err(Some),
+        translate_va,
+    )
+}
+
+/// Derives `EPROCESS` / `KPROCESS` offsets from cached `ntoskrnl.exe` exports via an
+/// injectable kernel virtual-memory reader and VA translator, validates them against
+/// `current_pid`, and returns both the derived [`EprocessOffsets`] and the controller's own
+/// [`ResolvedProcess`] (so [`KernelState::init`] can pin `kernel_cr3` to
+/// `KPROCESS.DirectoryTableBase` under KVA Shadow).
+///
+/// Self-check policy:
+/// - Unified (`normalize_cr3(kernel.user_cr3) == normalize_cr3(kernel.kernel_cr3)`):
+///   enforces exact equality `self_proc.cr3 == user_cr3` without calling `translate_va`.
+/// - Split (`normalize_cr3(kernel.user_cr3) != normalize_cr3(kernel.kernel_cr3)`):
+///   verifies `translate_va(self_proc.cr3, sentinel_va) == translate_va(user_cr3, sentinel_va) != 0`
+///   for a live resident stack sentinel VA and
+///   `translate_va(self_proc.cr3, nt.base) == translate_va(kernel_cr3, nt.base) != 0`.
+pub fn derive_offsets_and_self_with_translate<FRead, FTranslate>(
+    kernel: &KernelState,
+    current_pid: u32,
+    max_steps: usize,
+    mut read_virt: FRead,
+    translate_va: FTranslate,
+) -> Result<(EprocessOffsets, ResolvedProcess), ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> bool,
+    FTranslate: FnMut(u64, u64) -> u64,
+{
+    derive_offsets_and_self_core(
+        kernel,
+        current_pid,
+        max_steps,
+        |va, buf| if read_virt(va, buf) { Ok(()) } else { Err(None) },
+        translate_va,
+    )
+}
+
 /// Derives and self-checks [`EprocessOffsets`] using injectable virtual-memory read and VA
 /// translation callbacks (supporting both unified and split KVA Shadow CR3 configurations).
 pub fn derive_offsets_with_translate<FRead, FTranslate>(
@@ -1089,6 +1177,25 @@ where
 }
 
 /// Resolves `target_pid` using previously derived and self-checked [`EprocessOffsets`] and
+/// an injectable `Result<(), MemOpError>` virtual-memory reader, preserving the underlying
+/// [`MemOpError`] detail inside [`ProcessResolveError::KernelReadFailed`].
+pub fn resolve_process_with_offsets_result<FRead>(
+    kernel: &KernelState,
+    offsets: &EprocessOffsets,
+    target_pid: u32,
+    max_steps: usize,
+    mut read_virt: FRead,
+) -> Result<ResolvedProcess, ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), MemOpError>,
+{
+    let nt_range = nt_image_range(kernel);
+    walk_process_list(offsets, nt_range, target_pid, max_steps, &mut |va, buf| {
+        read_virt(va, buf).map_err(Some)
+    })
+}
+
+/// Resolves `target_pid` using previously derived and self-checked [`EprocessOffsets`] and
 /// an injectable virtual-memory reader.
 pub fn resolve_process_with_offsets<FRead>(
     kernel: &KernelState,
@@ -1101,11 +1208,46 @@ where
     FRead: FnMut(u64, &mut [u8]) -> bool,
 {
     let nt_range = nt_image_range(kernel);
-    walk_process_list(offsets, nt_range, target_pid, max_steps, &mut read_virt)
+    walk_process_list(offsets, nt_range, target_pid, max_steps, &mut |va, buf| {
+        if read_virt(va, buf) {
+            Ok(())
+        } else {
+            Err(None)
+        }
+    })
 }
 
 /// Derives `EPROCESS` offsets from `kernel`'s cached `ntoskrnl.exe` exports, performs the
-/// current-process self-check (unified equality or split translation verification), and resolves
+/// current-process self-check, and resolves `target_pid`'s page-table root using a
+/// `Result<(), MemOpError>` reader so [`ProcessResolveError::KernelReadFailed`] retains
+/// underlying [`MemOpError`] diagnostics.
+pub fn resolve_process_cr3_with_result<FRead, FTranslate>(
+    kernel: &KernelState,
+    current_pid: u32,
+    target_pid: u32,
+    max_steps: usize,
+    mut read_virt: FRead,
+    translate_va: FTranslate,
+) -> Result<ResolvedProcess, ProcessResolveError>
+where
+    FRead: FnMut(u64, &mut [u8]) -> Result<(), MemOpError>,
+    FTranslate: FnMut(u64, u64) -> u64,
+{
+    if target_pid == 0 {
+        return Err(ProcessResolveError::InvalidPid(target_pid));
+    }
+    let (offsets, _) = derive_offsets_and_self_with_result(
+        kernel,
+        current_pid,
+        max_steps,
+        &mut read_virt,
+        translate_va,
+    )?;
+    resolve_process_with_offsets_result(kernel, &offsets, target_pid, max_steps, &mut read_virt)
+}
+
+/// Derives `EPROCESS` offsets from `kernel`'s cached `ntoskrnl.exe` exports, performs the
+/// current-process self-check (unified or split translation verification), and resolves
 /// `target_pid`'s page-table root using `read_virt` bounded by `max_steps`.
 pub fn resolve_process_cr3_with_translate<FRead, FTranslate>(
     kernel: &KernelState,
@@ -1148,25 +1290,25 @@ where
 }
 
 /// Derives and self-checks [`EprocessOffsets`] alongside the controller's own
-/// [`ResolvedProcess`] against the live kernel via [`KernelState::read_bytes_curr`] (reading
-/// under `kernel.kernel_cr3`), [`crate::hypercall::translate_va`], and
+/// [`ResolvedProcess`] against the live kernel via [`KernelState::read_bytes_curr_result`]
+/// (reading under `kernel.kernel_cr3`), [`crate::hypercall::translate_va`], and
 /// [`crate::nt::process::current_pid`].
 ///
 /// # Safety
-/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`] and
+/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr_result`] and
 /// [`crate::hypercall::translate_va`] (valid live `kernel.user_cr3`, `kernel.kernel_cr3`, and
 /// Ring -1 hypercall attachment).
 pub unsafe fn derive_offsets_and_self(
     kernel: &KernelState,
 ) -> Result<(EprocessOffsets, ResolvedProcess), ProcessResolveError> {
     let pid = crate::nt::process::current_pid();
-    derive_offsets_and_self_with_translate(
+    derive_offsets_and_self_with_result(
         kernel,
         pid,
         DEFAULT_MAX_PROCESS_WALK,
         |va, buf| {
             // SAFETY: Forwarded to caller's `derive_offsets_and_self` contract.
-            unsafe { kernel.read_bytes_curr(va, buf) }
+            unsafe { kernel.read_bytes_curr_result(va, buf) }
         },
         |cr3, va| {
             // SAFETY: Forwarded to caller's `derive_offsets_and_self` contract.
@@ -1189,16 +1331,22 @@ pub unsafe fn derive_offsets(kernel: &KernelState) -> Result<EprocessOffsets, Pr
 /// [`EprocessOffsets`] under `kernel.kernel_cr3`.
 ///
 /// # Safety
-/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`].
+/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr_result`].
 pub unsafe fn resolve_process_cr3_cached(
     kernel: &KernelState,
     offsets: &EprocessOffsets,
     target_pid: u32,
 ) -> Result<ResolvedProcess, ProcessResolveError> {
-    resolve_process_with_offsets(kernel, offsets, target_pid, DEFAULT_MAX_PROCESS_WALK, |va, buf| {
-        // SAFETY: Forwarded to caller's `resolve_process_cr3_cached` contract.
-        unsafe { kernel.read_bytes_curr(va, buf) }
-    })
+    resolve_process_with_offsets_result(
+        kernel,
+        offsets,
+        target_pid,
+        DEFAULT_MAX_PROCESS_WALK,
+        |va, buf| {
+            // SAFETY: Forwarded to caller's `resolve_process_cr3_cached` contract.
+            unsafe { kernel.read_bytes_curr_result(va, buf) }
+        },
+    )
 }
 
 /// One-shot live-kernel helper that derives offsets from `ntoskrnl.exe` exports, runs the
@@ -1206,21 +1354,21 @@ pub unsafe fn resolve_process_cr3_cached(
 /// page-table root (CR3) under `kernel.kernel_cr3`.
 ///
 /// # Safety
-/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr`] and
+/// Caller must uphold all preconditions of [`KernelState::read_bytes_curr_result`] and
 /// [`crate::hypercall::translate_va`].
 pub unsafe fn resolve_process_cr3(
     kernel: &KernelState,
     target_pid: u32,
 ) -> Result<ResolvedProcess, ProcessResolveError> {
     let pid = crate::nt::process::current_pid();
-    resolve_process_cr3_with_translate(
+    resolve_process_cr3_with_result(
         kernel,
         pid,
         target_pid,
         DEFAULT_MAX_PROCESS_WALK,
         |va, buf| {
             // SAFETY: Forwarded to caller's `resolve_process_cr3` contract.
-            unsafe { kernel.read_bytes_curr(va, buf) }
+            unsafe { kernel.read_bytes_curr_result(va, buf) }
         },
         |cr3, va| {
             // SAFETY: Forwarded to caller's `resolve_process_cr3` contract.
@@ -1976,5 +2124,406 @@ mod tests {
             }),
             Err(ProcessResolveError::SelfCheckSplitTranslationMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn kernel_read_failed_surfaces_mem_op_error_detail_and_formatting() {
+        use std::error::Error as _;
+
+        use shared::hypercall::{HcMemStatus, MemOpResponse};
+
+        use crate::hypercall::{MemOpError, MemOpErrorKind};
+        use super::{
+            derive_offsets_and_self_with_result, resolve_process_cr3_with_result,
+            resolve_process_with_offsets_result,
+        };
+
+        let procs = [
+            SynthProc {
+                eprocess: 0xFFFF_C000_0010_0000,
+                pid: 4,
+                raw_dtb: 0x0000_0000_001A_D000,
+            },
+            SynthProc {
+                eprocess: 0xFFFF_C000_0020_0000,
+                pid: 1200,
+                raw_dtb: 0x0000_0001_4455_6000,
+            },
+        ];
+        let (kernel, mem) =
+            build_synthetic_fixture(0x1D0, 0x28, &procs, true, 0x0000_0001_4455_6000);
+
+        let sample_errors = [
+            (
+                MemOpError {
+                    kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+                    status: Some(HcMemStatus::TargetTranslationFailed),
+                    raw_response: MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0),
+                    bytes_transferred: 0,
+                },
+                "TargetTranslationFailed",
+            ),
+            (
+                MemOpError {
+                    kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::BufferTranslationFailed),
+                    status: Some(HcMemStatus::BufferTranslationFailed),
+                    raw_response: MemOpResponse::new(HcMemStatus::BufferTranslationFailed, 4),
+                    bytes_transferred: 4,
+                },
+                "BufferTranslationFailed",
+            ),
+            (
+                MemOpError {
+                    kind: MemOpErrorKind::AttachmentNotPresent,
+                    status: None,
+                    raw_response: MemOpResponse::from_raw(0x16),
+                    bytes_transferred: 0,
+                },
+                "attachment not present",
+            ),
+            (
+                MemOpError {
+                    kind: MemOpErrorKind::LocalLockFailed,
+                    status: None,
+                    raw_response: MemOpResponse(0),
+                    bytes_transferred: 0,
+                },
+                "local staging lock failed",
+            ),
+        ];
+
+        // 1. PsInitialSystemProcess read failure propagates exact MemOpError detail & Display.
+        for (expected_detail, expected_substr) in sample_errors {
+            let err = derive_offsets_and_self_with_result(
+                &kernel,
+                1200,
+                DEFAULT_MAX_PROCESS_WALK,
+                |va, out| {
+                    if va == PS_INITIAL_SYSTEM_PROCESS_VA {
+                        Err(expected_detail)
+                    } else if mem.read(va, out) {
+                        Ok(())
+                    } else {
+                        Err(expected_detail)
+                    }
+                },
+                |_, _| 0,
+            )
+            .expect_err("PsInitialSystemProcess read failure must surface detail");
+
+            assert_eq!(
+                err,
+                ProcessResolveError::KernelReadFailed {
+                    va: PS_INITIAL_SYSTEM_PROCESS_VA,
+                    len: 8,
+                    detail: Some(expected_detail),
+                }
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("va=0x{PS_INITIAL_SYSTEM_PROCESS_VA:016x} len=8")),
+                "Display must include va and len: {msg}"
+            );
+            assert!(
+                msg.contains(expected_substr),
+                "Display must include underlying failure kind '{expected_substr}': {msg}"
+            );
+            assert!(
+                msg.contains(&format!("bytes_transferred={}", expected_detail.bytes_transferred)),
+                "Display must include bytes_transferred: {msg}"
+            );
+            assert!(
+                err.source().is_some(),
+                "Error::source must return underlying MemOpError when detail is Some"
+            );
+        }
+
+        // 2. Code window read failure on PsGetProcessId surfaces MemOpError detail.
+        let code_err_detail = MemOpError {
+            kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::InvalidAddress),
+            status: Some(HcMemStatus::InvalidAddress),
+            raw_response: MemOpResponse::new(HcMemStatus::InvalidAddress, 0),
+            bytes_transferred: 0,
+        };
+        let code_err = resolve_process_cr3_with_result(
+            &kernel,
+            1200,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| {
+                if va == PS_GET_PROCESS_ID_VA {
+                    Err(code_err_detail)
+                } else if mem.read(va, out) {
+                    Ok(())
+                } else {
+                    Err(code_err_detail)
+                }
+            },
+            |_, _| 0,
+        )
+        .expect_err("PsGetProcessId code read failure must surface detail");
+        assert_eq!(
+            code_err,
+            ProcessResolveError::KernelReadFailed {
+                va: PS_GET_PROCESS_ID_VA,
+                len: 64,
+                detail: Some(code_err_detail),
+            }
+        );
+        assert!(code_err.to_string().contains("InvalidAddress"));
+
+        // 3. Process-list walk failure via resolve_process_with_offsets_result preserves detail.
+        let offsets = derive_offsets_with(&kernel, 1200, DEFAULT_MAX_PROCESS_WALK, |va, out| {
+            mem.read(va, out)
+        })
+        .expect("baseline offsets");
+        let walk_detail = MemOpError {
+            kind: MemOpErrorKind::HypervisorStatus(HcMemStatus::TargetTranslationFailed),
+            status: Some(HcMemStatus::TargetTranslationFailed),
+            raw_response: MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 2),
+            bytes_transferred: 2,
+        };
+        let target_pid_va = procs[1].eprocess + 0x1D0;
+        let walk_err = resolve_process_with_offsets_result(
+            &kernel,
+            &offsets,
+            1200,
+            DEFAULT_MAX_PROCESS_WALK,
+            |va, out| {
+                if va == target_pid_va {
+                    Err(walk_detail)
+                } else if mem.read(va, out) {
+                    Ok(())
+                } else {
+                    Err(walk_detail)
+                }
+            },
+        )
+        .expect_err("walk read failure must surface detail");
+        assert_eq!(
+            walk_err,
+            ProcessResolveError::KernelReadFailed {
+                va: target_pid_va,
+                len: 8,
+                detail: Some(walk_detail),
+            }
+        );
+        assert!(walk_err.to_string().contains("TargetTranslationFailed"));
+        assert!(walk_err.to_string().contains("bytes_transferred=2"));
+
+        // 4. Existing bool-returning wrapper preserves detail=None and clean Display/source.
+        let bool_err = derive_offsets_with(&kernel, 1200, DEFAULT_MAX_PROCESS_WALK, |va, out| {
+            va != PS_INITIAL_SYSTEM_PROCESS_VA && mem.read(va, out)
+        })
+        .expect_err("bool wrapper failure must return KernelReadFailed");
+        assert_eq!(
+            bool_err,
+            ProcessResolveError::KernelReadFailed {
+                va: PS_INITIAL_SYSTEM_PROCESS_VA,
+                len: 8,
+                detail: None,
+            }
+        );
+        assert_eq!(
+            bool_err.to_string(),
+            format!("kernel read failed at va=0x{PS_INITIAL_SYSTEM_PROCESS_VA:016x} len=8")
+        );
+        assert!(bool_err.source().is_none());
+    }
+
+    #[test]
+    fn live_resolve_process_cr3_surfaces_hypercall_mem_op_error_and_recovers_transient() {
+        use core::cell::Cell;
+
+        use shared::hypercall::{HcMemStatus, MemOpRequest, MemOpResponse};
+        use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::MODULEENTRY32W;
+        use windows_sys::core::BOOL;
+
+        use crate::hypercall::test_transport::with_mock_transport;
+        use crate::hypercall::{MemOpError, MemOpErrorKind, with_test_key};
+        use crate::nt::alloc::test_backend::{SyntheticModel, with_synthetic_backend};
+        use crate::nt::process::{ProcessBackend, test_backend::with_mock as with_process_mock};
+        use super::{derive_offsets_and_self, resolve_process_cr3};
+
+        struct MockCurrentPid(u32);
+        impl ProcessBackend for MockCurrentPid {
+            fn open_process(&self, _: u32, _: bool, _: u32) -> HANDLE {
+                unreachable!("unexpected open_process")
+            }
+            unsafe fn close_handle(&self, _: HANDLE) -> BOOL {
+                unreachable!("unexpected close_handle")
+            }
+            unsafe fn get_exit_code_process(&self, _: HANDLE, _: &mut u32) -> BOOL {
+                unreachable!("unexpected get_exit_code_process")
+            }
+            unsafe fn wait_for_single_object(&self, _: HANDLE, _: u32) -> u32 {
+                unreachable!("unexpected wait_for_single_object")
+            }
+            unsafe fn get_process_times(
+                &self,
+                _: HANDLE,
+                _: &mut FILETIME,
+                _: &mut FILETIME,
+                _: &mut FILETIME,
+                _: &mut FILETIME,
+            ) -> BOOL {
+                unreachable!("unexpected get_process_times")
+            }
+            unsafe fn is_wow64_process(&self, _: HANDLE, _: &mut BOOL) -> BOOL {
+                unreachable!("unexpected is_wow64_process")
+            }
+            fn get_current_process_id(&self) -> u32 {
+                self.0
+            }
+            fn create_toolhelp32_snapshot(&self, _: u32, _: u32) -> HANDLE {
+                unreachable!("unexpected create_toolhelp32_snapshot")
+            }
+            unsafe fn module32_first_w(&self, _: HANDLE, _: &mut MODULEENTRY32W) -> BOOL {
+                unreachable!("unexpected module32_first_w")
+            }
+            unsafe fn module32_next_w(&self, _: HANDLE, _: &mut MODULEENTRY32W) -> BOOL {
+                unreachable!("unexpected module32_next_w")
+            }
+            fn get_last_error(&self) -> u32 {
+                0
+            }
+        }
+
+        const TEST_KEY: u64 = 0x0000_B4E1_92D3_47A5;
+        let my_pid = 1200u32;
+        let target_pid = 4444u32;
+
+        with_process_mock(MockCurrentPid(my_pid), || {
+            let procs = [
+                SynthProc {
+                    eprocess: 0xFFFF_C000_0010_0000,
+                    pid: 4,
+                    raw_dtb: 0x0000_0000_001A_D000,
+                },
+                SynthProc {
+                    eprocess: 0xFFFF_C000_0020_0000,
+                    pid: my_pid,
+                    raw_dtb: 0x0000_0001_4455_6000,
+                },
+                SynthProc {
+                    eprocess: 0xFFFF_C000_0030_0000,
+                    pid: target_pid,
+                    raw_dtb: 0x0000_0002_CAFE_B000,
+                },
+            ];
+            let (kernel, mem) =
+                build_synthetic_fixture(0x1D0, 0x28, &procs, true, 0x0000_0001_4455_6000);
+
+            // 1. Live `resolve_process_cr3` surfaces TargetTranslationFailed detail at PsInitialSystemProcess.
+            let model_ttf = SyntheticModel::new();
+            let ttf_resp = MemOpResponse::new(HcMemStatus::TargetTranslationFailed, 0);
+            let err_ttf = with_synthetic_backend(301, None, &model_ttf, || {
+                with_test_key(Some(TEST_KEY), || {
+                    with_mock_transport(
+                        |_params| ttf_resp.raw(),
+                        || unsafe { resolve_process_cr3(&kernel, target_pid) },
+                    )
+                })
+            })
+            .expect_err("live TargetTranslationFailed must fail with detail");
+            assert_eq!(
+                err_ttf,
+                ProcessResolveError::KernelReadFailed {
+                    va: PS_INITIAL_SYSTEM_PROCESS_VA,
+                    len: 8,
+                    detail: Some(MemOpError {
+                        kind: MemOpErrorKind::HypervisorStatus(
+                            HcMemStatus::TargetTranslationFailed
+                        ),
+                        status: Some(HcMemStatus::TargetTranslationFailed),
+                        raw_response: ttf_resp,
+                        bytes_transferred: 0,
+                    }),
+                }
+            );
+            assert!(err_ttf.to_string().contains("TargetTranslationFailed"));
+            assert_eq!(model_ttf.live_count(), 0);
+
+            // 2. Live `derive_offsets_and_self` surfaces LocalLockFailed detail after bounded retries.
+            let model_lock = SyntheticModel::new();
+            model_lock.set_default_lock_result(0);
+            let err_lock = with_synthetic_backend(302, None, &model_lock, || {
+                with_test_key(Some(TEST_KEY), || {
+                    with_mock_transport(
+                        |_params| panic!("LocalLockFailed must not dispatch hypercall"),
+                        || unsafe { derive_offsets_and_self(&kernel) },
+                    )
+                })
+            })
+            .expect_err("live LocalLockFailed must fail with detail");
+            assert_eq!(
+                err_lock,
+                ProcessResolveError::KernelReadFailed {
+                    va: PS_INITIAL_SYSTEM_PROCESS_VA,
+                    len: 8,
+                    detail: Some(MemOpError {
+                        kind: MemOpErrorKind::LocalLockFailed,
+                        status: None,
+                        raw_response: MemOpResponse(0),
+                        bytes_transferred: 0,
+                    }),
+                }
+            );
+            assert!(err_lock.to_string().contains("local staging lock failed"));
+            assert_eq!(model_lock.live_count(), 0);
+
+            // 3. Live `resolve_process_cr3` recovers transparently from a one-off transient
+            //    BufferTranslationFailed at PsInitialSystemProcess and reuses ONE persistent
+            //    staging buffer across the entire offset derivation + process list walk.
+            let model_ok = SyntheticModel::new();
+            let injected_transient = Cell::new(false);
+            let resolved = with_synthetic_backend(303, None, &model_ok, || {
+                with_test_key(Some(TEST_KEY), || {
+                    with_mock_transport(
+                        |params| {
+                            let req = MemOpRequest::from_args(unsafe { (*params).args });
+                            if req.target_addr == PS_INITIAL_SYSTEM_PROCESS_VA
+                                && !injected_transient.replace(true)
+                            {
+                                return MemOpResponse::new(
+                                    HcMemStatus::BufferTranslationFailed,
+                                    0,
+                                )
+                                .raw();
+                            }
+                            let len = usize::try_from(req.len).unwrap();
+                            let mut tmp = vec![0u8; len];
+                            if !mem.read(req.target_addr, &mut tmp) {
+                                return MemOpResponse::new(
+                                    HcMemStatus::TargetTranslationFailed,
+                                    0,
+                                )
+                                .raw();
+                            }
+                            let dst: *mut u8 =
+                                core::ptr::with_exposed_provenance_mut(req.buf_va as usize);
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, len);
+                            }
+                            MemOpResponse::new(HcMemStatus::Ok, len as u32).raw()
+                        },
+                        || {
+                            let res = unsafe { resolve_process_cr3(&kernel, target_pid) };
+                            // Entire resolution (PsInitialSystemProcess + retries + stubs + walk)
+                            // allocated and locked the persistent staging buffer only ONCE.
+                            assert_eq!(model_ok.events().len(), 2);
+                            res
+                        },
+                    )
+                })
+            })
+            .expect("live resolve_process_cr3 must recover from transient BufferTranslationFailed");
+            assert!(injected_transient.get());
+            assert_eq!(resolved.pid, target_pid);
+            assert_eq!(resolved.cr3, 0x0000_0002_CAFE_B000);
+            assert_eq!(model_ok.live_count(), 0);
+            assert_eq!(model_ok.events().len(), 3);
+        });
     }
 }
