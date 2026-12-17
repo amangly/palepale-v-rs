@@ -10,17 +10,20 @@
 //! - Zero global `static` owners with `Drop`; the active-session registry uses a plain atomic
 //!   PID slot (thread-local in `#[cfg(test)]` to isolate parallel unit tests).
 //! - [`TargetSession`] is move-only and declares fields in strict teardown order:
-//!   `thread_guard` -> `loaded_modules` -> `regions` -> `process_handle` -> metadata/state.
+//!   `thread_guard` -> `mapped_modules` -> `loaded_modules` -> `regions` -> `process_handle` ->
+//!   metadata/state.
 //! - [`TargetSession::close`] is idempotent, restores any suspended/hijacked thread first,
 //!   verifies process liveness, skips all remote operations if the target process has exited,
-//!   and otherwise unloads recorded modules LIFO before releasing recorded regions LIFO and
-//!   closing OS handles. `Drop` delegates to [`TargetSession::close`].
+//!   and otherwise releases manually mapped images LIFO, unloads recorded modules LIFO, releases
+//!   recorded regions LIFO, and closes OS handles. `Drop` delegates to [`TargetSession::close`].
 
 use core::fmt;
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 #[cfg(not(test))]
 use core::sync::atomic::{AtomicU32, Ordering};
+use std::collections::HashMap;
 
+use pe::ImportLookup;
 use shared::hypercall::{HcMemStatus, MAX_MEM_OP_LEN};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{
@@ -39,7 +42,11 @@ use crate::nt::thread::{
     AlignedContext, CONTEXT_FULL_AMD64, INFINITE, OwnedThreadHandle, ThreadBackend, ThreadError,
     create_remote_thread,
 };
+use crate::sys::dump::ImgDump;
 use crate::sys::kernel::KernelState;
+use crate::sys::pe_map::{
+    MappedDll, PeMapError, ValidationOptions, validate_and_map_with, validate_dll_pe64_with,
+};
 use crate::sys::process::{ProcessResolveError, ResolvedProcess, normalize_cr3};
 
 #[cfg(any(not(test), not(miri)))]
@@ -51,6 +58,12 @@ use crate::nt::thread::NativeThreadBackend;
 
 /// Default bounded timeout (in milliseconds) for remote invocations.
 pub const DEFAULT_INVOKE_TIMEOUT_MS: u32 = 5_000;
+
+/// Win32 `DLL_PROCESS_DETACH` (`0`) reason passed to `DllMain` and TLS callbacks.
+pub const DLL_PROCESS_DETACH: u32 = 0;
+
+/// Win32 `DLL_PROCESS_ATTACH` (`1`) reason passed to `DllMain` and TLS callbacks.
+pub const DLL_PROCESS_ATTACH: u32 = 1;
 
 const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 const PAGE_MASK_U64: u64 = PAGE_SIZE - 1;
@@ -64,6 +77,9 @@ const HIJACK_SCRATCH_SIZE: usize = HIJACK_SCRATCH_PAGES * PAGE_SIZE_USIZE;
 const HIJACK_DATA_OFFSET: u64 = PAGE_SIZE;
 const HIJACK_DONE_OFFSET: u64 = HIJACK_DATA_OFFSET;
 const HIJACK_RETVAL_OFFSET: u64 = HIJACK_DATA_OFFSET + 8;
+const THREE_ARG_SCRATCH_PAGES: usize = 2;
+const THREE_ARG_SCRATCH_SIZE: usize = THREE_ARG_SCRATCH_PAGES * PAGE_SIZE_USIZE;
+const THREE_ARG_DATA_OFFSET: u64 = PAGE_SIZE;
 const EFLAGS_DIRECTION_FLAG: u32 = 1 << 10;
 
 /// Position-independent x64 trampoline stub placed at `scratch_base + 0x0000` (Page 0, RX)
@@ -97,6 +113,111 @@ const HIJACK_TRAMPOLINE_STUB: [u8; 33] = [
     0xEB, 0xFC, // jmp -4
 ];
 
+/// Parameter and result block placed on Page 1 (`scratch_base + 0x1000`, RW) of the temporary
+/// 2-page W^X adapter region used by [`TargetSession::invoke_three_arg`].
+///
+/// The RX adapter stub ([`THREE_ARG_ADAPTER_STUB`]) receives a pointer to this block in `RCX`,
+/// calls `target_va(arg1, arg2, arg3)` using the Win64 ABI (`RCX`, `RDX`, `R8`), stores the full
+/// 64-bit `RAX` return value into `result`, and then publishes `completed = 1` via an atomic
+/// `XCHG` barrier so timeouts and unhandled aborts (where `completed` remains `0`) are reliably
+/// distinguishable from normal returns.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThreeArgParamBlock {
+    /// Target function virtual address loaded into `RAX` before `call rax`.
+    pub target_va: u64,
+    /// First Win64 argument loaded into `RCX`.
+    pub arg1: u64,
+    /// Second Win64 argument loaded into `RDX`.
+    pub arg2: u64,
+    /// Third Win64 argument loaded into `R8`.
+    pub arg3: u64,
+    /// Completion word written atomically to `1` via `XCHG` only after `call rax` returns.
+    pub completed: u64,
+    /// Full 64-bit `RAX` return value captured immediately after `call rax` returns.
+    pub result: u64,
+}
+
+impl ThreeArgParamBlock {
+    /// Serialized byte size of [`ThreeArgParamBlock`].
+    pub const SIZE: usize = 48;
+
+    /// Encodes this parameter block as little-endian bytes for remote memory staging.
+    #[inline]
+    pub fn to_le_bytes(self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0x00..0x08].copy_from_slice(&self.target_va.to_le_bytes());
+        out[0x08..0x10].copy_from_slice(&self.arg1.to_le_bytes());
+        out[0x10..0x18].copy_from_slice(&self.arg2.to_le_bytes());
+        out[0x18..0x20].copy_from_slice(&self.arg3.to_le_bytes());
+        out[0x20..0x28].copy_from_slice(&self.completed.to_le_bytes());
+        out[0x28..0x30].copy_from_slice(&self.result.to_le_bytes());
+        out
+    }
+
+    /// Decodes a little-endian byte buffer read back from remote memory.
+    #[inline]
+    pub fn from_le_bytes(bytes: &[u8; Self::SIZE]) -> Self {
+        let read_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes(bytes[off..off + 8].try_into().expect("8-byte slice"))
+        };
+        Self {
+            target_va: read_u64(0x00),
+            arg1: read_u64(0x08),
+            arg2: read_u64(0x10),
+            arg3: read_u64(0x18),
+            completed: read_u64(0x20),
+            result: read_u64(0x28),
+        }
+    }
+}
+
+/// Position-independent Win64 x64 3-argument call adapter stub placed at `scratch_base + 0x0000`
+/// (Page 0, RX) paired with [`ThreeArgParamBlock`] at `scratch_base + 0x1000` (Page 1, RW).
+///
+/// Entry ABI state (satisfied by both `CreateRemoteThread` and [`HIJACK_TRAMPOLINE_STUB`]):
+/// - `RCX` = pointer to [`ThreeArgParamBlock`]
+/// - `RSP % 16 == 8` (Win64 function-entry stack alignment after `call`)
+///
+/// Preserves all Win64 nonvolatile registers (saves/restores `RBX`), clears `EFlags.DF`,
+/// maintains 16-byte stack alignment with 32 bytes of Win64 shadow space before `call rax`,
+/// stores the full 64-bit `RAX` return value at `[rbx + 0x28]`, publishes `completed = 1` at
+/// `[rbx + 0x20]` via an atomic `XCHG` barrier, and returns with `RAX` preserved.
+///
+/// Instruction layout (45 bytes):
+/// - `+0x00` `53`             `push rbx`                       (save nonvolatile RBX; RSP % 16 == 0)
+/// - `+0x01` `48 83 EC 20`    `sub rsp, 0x20`                  (32B Win64 shadow space; RSP % 16 == 0)
+/// - `+0x05` `FC`             `cld`                            (ensure DF = 0 per Win64 ABI)
+/// - `+0x06` `48 89 CB`       `mov rbx, rcx`                   (RBX = &ThreeArgParamBlock)
+/// - `+0x09` `48 8B 03`       `mov rax, qword ptr [rbx]`       (RAX = target_va)
+/// - `+0x0C` `48 8B 4B 08`    `mov rcx, qword ptr [rbx+0x08]`  (RCX = arg1)
+/// - `+0x10` `48 8B 53 10`    `mov rdx, qword ptr [rbx+0x10]`  (RDX = arg2)
+/// - `+0x14` `4C 8B 43 18`    `mov r8, qword ptr [rbx+0x18]`   (R8  = arg3)
+/// - `+0x18` `FF D0`          `call rax`                       (callee sees RSP % 16 == 8 + 32B shadow)
+/// - `+0x1A` `48 89 43 28`    `mov qword ptr [rbx+0x28], rax`  (store full 64-bit return value)
+/// - `+0x1E` `BA 01 00 00 00` `mov edx, 1`                     (zero-extended RDX = 1)
+/// - `+0x23` `48 87 53 20`    `xchg qword ptr [rbx+0x20], rdx` (atomic barrier publish completed = 1)
+/// - `+0x27` `48 83 C4 20`    `add rsp, 0x20`                  (release shadow space; RSP % 16 == 0)
+/// - `+0x2B` `5B`             `pop rbx`                        (restore nonvolatile RBX; RSP % 16 == 8)
+/// - `+0x2C` `C3`             `ret`                            (return to caller with RAX preserved)
+pub const THREE_ARG_ADAPTER_STUB: [u8; 45] = [
+    0x53, // push rbx
+    0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+    0xFC, // cld
+    0x48, 0x89, 0xCB, // mov rbx, rcx
+    0x48, 0x8B, 0x03, // mov rax, [rbx]
+    0x48, 0x8B, 0x4B, 0x08, // mov rcx, [rbx + 0x08]
+    0x48, 0x8B, 0x53, 0x10, // mov rdx, [rbx + 0x10]
+    0x4C, 0x8B, 0x43, 0x18, // mov r8, [rbx + 0x18]
+    0xFF, 0xD0, // call rax
+    0x48, 0x89, 0x43, 0x28, // mov [rbx + 0x28], rax
+    0xBA, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+    0x48, 0x87, 0x53, 0x20, // xchg [rbx + 0x20], rdx
+    0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
+    0x5B, // pop rbx
+    0xC3, // ret
+];
+
 const _: () = {
     assert!(size_of::<usize>() == 8);
     assert!(cfg!(target_endian = "little"));
@@ -111,6 +232,16 @@ const _: () = {
     // Verify RIP-relative displacements inside `HIJACK_TRAMPOLINE_STUB`.
     assert!(0x11u64 + 0x0FF7 == HIJACK_RETVAL_OFFSET);
     assert!(0x1Du64 + 0x0FE3 == HIJACK_DONE_OFFSET);
+    // Verify `ThreeArgParamBlock` and `THREE_ARG_ADAPTER_STUB` layout invariants.
+    assert!(THREE_ARG_ADAPTER_STUB.len() == 45);
+    assert!(THREE_ARG_DATA_OFFSET == 0x1000);
+    assert!(size_of::<ThreeArgParamBlock>() == ThreeArgParamBlock::SIZE);
+    assert!(offset_of!(ThreeArgParamBlock, target_va) == 0x00);
+    assert!(offset_of!(ThreeArgParamBlock, arg1) == 0x08);
+    assert!(offset_of!(ThreeArgParamBlock, arg2) == 0x10);
+    assert!(offset_of!(ThreeArgParamBlock, arg3) == 0x18);
+    assert!(offset_of!(ThreeArgParamBlock, completed) == 0x20);
+    assert!(offset_of!(ThreeArgParamBlock, result) == 0x28);
 };
 
 // ============================================================================
@@ -293,12 +424,299 @@ pub struct SessionStatus {
     pub module_count: usize,
     /// Number of tracked remote allocations currently owned by the session.
     pub region_count: usize,
+    /// Number of manually mapped PE32+ images currently resident in this session.
+    pub mapped_module_count: usize,
     /// Number of DLLs currently recorded as loaded by this session.
     pub loaded_module_count: usize,
     /// Suspended thread ID if a scoped thread-control guard is attached.
     pub suspended_tid: Option<u32>,
     /// Current lifecycle state.
     pub state: SessionState,
+}
+
+/// Policy options controlling [`TargetSession::map_image`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapImageOptions {
+    /// Optional preferred remote base address.
+    ///
+    /// - `None`: try the PE optional header's `ImageBase` first.
+    /// - `Some(0)`: skip the PE preferred base and let the OS choose any address.
+    /// - `Some(addr)`: try `addr` first (must be aligned to the PE `SectionAlignment`).
+    pub preferred_base: Option<u64>,
+    /// When `true`, refuses OS-chosen fallback if the requested preferred base is unavailable
+    /// or cannot be allocated at the exact requested address. Defaults to `false`.
+    pub strict_base: bool,
+    /// When `true` (default), invokes extracted TLS callbacks and the PE entry point (if non-zero)
+    /// with `(image_base, DLL_PROCESS_ATTACH, NULL)` after staging, writing, and protecting the
+    /// image. Set to `false` (`--no-entry`) for residency-only mapping without code execution.
+    pub run_entry: bool,
+    /// Remote execution strategy used when `run_entry` is `true` ([`InvokeMode::RemoteThread`]
+    /// by default, or [`InvokeMode::ThreadHijack`]).
+    pub invoke_mode: InvokeMode,
+    /// Bounded timeout in milliseconds for each remote initializer invocation (defaults to
+    /// [`DEFAULT_INVOKE_TIMEOUT_MS`]; must not be [`INFINITE`]).
+    pub timeout_ms: u32,
+    /// Offline PE32+ validation policy forwarded to [`crate::sys::pe_map::validate_and_map_with`].
+    pub validation: ValidationOptions,
+}
+
+impl Default for MapImageOptions {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            preferred_base: None,
+            strict_base: false,
+            run_entry: true,
+            invoke_mode: InvokeMode::RemoteThread,
+            timeout_ms: DEFAULT_INVOKE_TIMEOUT_MS,
+            validation: ValidationOptions::default(),
+        }
+    }
+}
+
+impl MapImageOptions {
+    /// Returns options for residency-only mapping (`run_entry = false`, matching `--no-entry`).
+    #[inline]
+    pub fn no_entry() -> Self {
+        Self {
+            run_entry: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Policy options controlling [`TargetSession::unmap_image_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnmapImageOptions {
+    /// When `true` (default) and the mapped image was initialized (`attached == true`), invokes
+    /// the entry point (if non-zero) with `(image_base, DLL_PROCESS_DETACH, NULL)` and then any
+    /// TLS callbacks in reverse order before freeing the allocation. Set to `false`
+    /// (`--no-detach`) to skip detach execution and only free the mapping.
+    pub run_detach: bool,
+    /// Remote execution strategy used when detach runs ([`InvokeMode::RemoteThread`] by default,
+    /// or [`InvokeMode::ThreadHijack`]).
+    pub invoke_mode: InvokeMode,
+    /// Bounded timeout in milliseconds for each remote detach invocation (defaults to
+    /// [`DEFAULT_INVOKE_TIMEOUT_MS`]; must not be [`INFINITE`]).
+    pub timeout_ms: u32,
+}
+
+impl Default for UnmapImageOptions {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            run_detach: true,
+            invoke_mode: InvokeMode::RemoteThread,
+            timeout_ms: DEFAULT_INVOKE_TIMEOUT_MS,
+        }
+    }
+}
+
+impl UnmapImageOptions {
+    /// Returns options that skip remote `DLL_PROCESS_DETACH` execution (`run_detach = false`).
+    #[inline]
+    pub const fn no_detach() -> Self {
+        Self {
+            run_detach: false,
+            invoke_mode: InvokeMode::RemoteThread,
+            timeout_ms: DEFAULT_INVOKE_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Selector identifying a manually mapped module for [`TargetSession::unmap_image`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmapTarget<'a> {
+    /// Match by exact remote base address (`MappedModuleRecord::base`).
+    Base(u64),
+    /// Match by case-insensitive basename or full path (most recent / LIFO match).
+    Name(&'a str),
+}
+
+impl From<u64> for UnmapTarget<'_> {
+    #[inline]
+    fn from(base: u64) -> Self {
+        Self::Base(base)
+    }
+}
+
+impl<'a> From<&'a str> for UnmapTarget<'a> {
+    #[inline]
+    fn from(name: &'a str) -> Self {
+        Self::Name(name)
+    }
+}
+
+impl<'a> From<&'a String> for UnmapTarget<'a> {
+    #[inline]
+    fn from(name: &'a String) -> Self {
+        Self::Name(name.as_str())
+    }
+}
+
+/// Cloneable metadata snapshot of a manually mapped PE32+ image tracked by a [`TargetSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedModuleInfo {
+    /// Full or relative path supplied to [`TargetSession::map_image`].
+    pub path: String,
+    /// Basename component extracted from `path`.
+    pub name: String,
+    /// Declared PE `OptionalHeader64::size_of_image` in bytes.
+    pub size: u32,
+    /// Actual remote base address where the image is mapped.
+    pub base: u64,
+    /// Total remote allocation size in bytes (aligned to `SectionAlignment`).
+    pub alloc_size: usize,
+    /// Preferred `OptionalHeader64::image_base` from the PE optional header.
+    pub preferred_base: u64,
+    /// `OptionalHeader64::address_of_entry_point` (`0` for `/NOENTRY` DLLs).
+    pub entry_rva: u32,
+    /// Relocated entry point VA (`base + entry_rva`), or `None` if `entry_rva == 0`.
+    pub entry_va: Option<u64>,
+    /// Relocated TLS callback VAs extracted during mapping (in attach execution order).
+    pub tls_callbacks: Vec<u64>,
+    /// Number of `DIR64` base relocations applied (`0` when mapped at preferred base).
+    pub reloc_count: usize,
+    /// Total number of resolved IAT import thunks patched.
+    pub import_count: usize,
+    /// Whether the module initializer (`DLL_PROCESS_ATTACH` TLS callbacks and/or entry point)
+    /// ran (`false` when `--no-entry` was set or the image had neither entry point nor TLS
+    /// callbacks).
+    pub attached: bool,
+    /// Return value returned by the image entry point during `DLL_PROCESS_ATTACH`, or `None` if
+    /// `--no-entry` was set or the image had no entry point (`entry_va == None`).
+    pub entry_result: Option<u64>,
+}
+
+/// Owned record of a manually mapped PE32+ image resident in the target process.
+///
+/// Owns the backing [`RemoteAlloc`] so Rust's drop order guarantees the remote allocation is
+/// released strictly before `process_handle` is closed. Tracks whether the module's initializer
+/// ran (`attached`) and any recorded entry-point return value (`entry_result`) so
+/// [`TargetSession::unmap_image_with`] and [`TargetSession::close`] invoke `DLL_PROCESS_DETACH`
+/// only for initialized images.
+#[derive(Debug)]
+pub struct MappedModuleRecord {
+    path: String,
+    name: String,
+    size: u32,
+    base: u64,
+    alloc_size: usize,
+    preferred_base: u64,
+    entry_rva: u32,
+    entry_va: Option<u64>,
+    tls_callbacks: Vec<u64>,
+    reloc_count: usize,
+    import_count: usize,
+    attached: bool,
+    entry_result: Option<u64>,
+    alloc: RemoteAlloc,
+}
+
+impl MappedModuleRecord {
+    /// Full or relative path supplied to [`TargetSession::map_image`].
+    #[inline]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Basename component extracted from `path`.
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Declared PE `OptionalHeader64::size_of_image` in bytes.
+    #[inline]
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Actual remote base address where the image is mapped.
+    #[inline]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Total remote allocation size in bytes (aligned to `SectionAlignment`).
+    #[inline]
+    pub fn alloc_size(&self) -> usize {
+        self.alloc_size
+    }
+
+    /// Preferred `OptionalHeader64::image_base` from the PE optional header.
+    #[inline]
+    pub fn preferred_base(&self) -> u64 {
+        self.preferred_base
+    }
+
+    /// `OptionalHeader64::address_of_entry_point` (`0` for `/NOENTRY` DLLs).
+    #[inline]
+    pub fn entry_rva(&self) -> u32 {
+        self.entry_rva
+    }
+
+    /// Relocated entry point VA (`base + entry_rva`), or `None` if `entry_rva == 0`.
+    #[inline]
+    pub fn entry_va(&self) -> Option<u64> {
+        self.entry_va
+    }
+
+    /// Relocated TLS callback VAs extracted during mapping (in attach execution order).
+    #[inline]
+    pub fn tls_callbacks(&self) -> &[u64] {
+        &self.tls_callbacks
+    }
+
+    /// Number of `DIR64` base relocations applied (`0` when mapped at preferred base).
+    #[inline]
+    pub fn reloc_count(&self) -> usize {
+        self.reloc_count
+    }
+
+    /// Total number of resolved IAT import thunks patched.
+    #[inline]
+    pub fn import_count(&self) -> usize {
+        self.import_count
+    }
+
+    /// Whether the module initializer (`DLL_PROCESS_ATTACH`) ran (`false` for `--no-entry` or
+    /// `/NOENTRY` images without TLS callbacks).
+    #[inline]
+    pub fn attached(&self) -> bool {
+        self.attached
+    }
+
+    /// Alias for [`Self::attached`] indicating whether the image was initialized.
+    #[inline]
+    pub fn initialized(&self) -> bool {
+        self.attached
+    }
+
+    /// Return value from the image entry point during `DLL_PROCESS_ATTACH`, if it ran.
+    #[inline]
+    pub fn entry_result(&self) -> Option<u64> {
+        self.entry_result
+    }
+
+    /// Returns a cloneable metadata snapshot of this mapped module record.
+    pub fn info(&self) -> MappedModuleInfo {
+        MappedModuleInfo {
+            path: self.path.clone(),
+            name: self.name.clone(),
+            size: self.size,
+            base: self.base,
+            alloc_size: self.alloc_size,
+            preferred_base: self.preferred_base,
+            entry_rva: self.entry_rva,
+            entry_va: self.entry_va,
+            tls_callbacks: self.tls_callbacks.clone(),
+            reloc_count: self.reloc_count,
+            import_count: self.import_count,
+            attached: self.attached,
+            entry_result: self.entry_result,
+        }
+    }
 }
 
 /// Record of a module loaded into the target process by a [`TargetSession`].
@@ -367,6 +785,71 @@ impl InvokeRequest {
     }
 }
 
+/// Parameters for [`TargetSession::invoke_three_arg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreeArgInvokeRequest {
+    /// Target function virtual address in the target process.
+    pub target_va: u64,
+    /// First Win64 integer/pointer argument (`RCX`).
+    pub arg1: u64,
+    /// Second Win64 integer/pointer argument (`RDX`).
+    pub arg2: u64,
+    /// Third Win64 integer/pointer argument (`R8`).
+    pub arg3: u64,
+    /// Bounded timeout in milliseconds (must not be [`INFINITE`]).
+    pub timeout_ms: u32,
+    /// Execution path to use (`RemoteThread` or `ThreadHijack { tid }`).
+    pub mode: InvokeMode,
+}
+
+impl ThreeArgInvokeRequest {
+    /// Builds a default remote-thread 3-argument invocation with [`DEFAULT_INVOKE_TIMEOUT_MS`].
+    #[inline]
+    pub const fn new(target_va: u64, arg1: u64, arg2: u64, arg3: u64) -> Self {
+        Self::remote_thread(target_va, arg1, arg2, arg3, DEFAULT_INVOKE_TIMEOUT_MS)
+    }
+
+    /// Builds a remote-thread 3-argument invocation with an explicit bounded `timeout_ms`.
+    #[inline]
+    pub const fn remote_thread(
+        target_va: u64,
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+        timeout_ms: u32,
+    ) -> Self {
+        Self {
+            target_va,
+            arg1,
+            arg2,
+            arg3,
+            timeout_ms,
+            mode: InvokeMode::RemoteThread,
+        }
+    }
+
+    /// Builds a thread-hijack 3-argument invocation targeting `tid` with an explicit bounded
+    /// `timeout_ms`.
+    #[inline]
+    pub const fn thread_hijack(
+        tid: u32,
+        target_va: u64,
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+        timeout_ms: u32,
+    ) -> Self {
+        Self {
+            target_va,
+            arg1,
+            arg2,
+            arg3,
+            timeout_ms,
+            mode: InvokeMode::ThreadHijack { tid },
+        }
+    }
+}
+
 /// Result returned by a completed [`TargetSession::invoke_in_session`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvokeResult {
@@ -392,6 +875,8 @@ pub struct TeardownReport {
     pub skipped_tainted: bool,
     /// `true` when an attached scoped thread-control guard was restored during teardown.
     pub thread_restored: bool,
+    /// Manually mapped PE32+ images unmapped (freed) in LIFO order.
+    pub mapped_modules: Vec<MappedModuleInfo>,
     /// Recorded modules unloaded in LIFO order.
     pub unloaded_modules: Vec<LoadedModuleRecord>,
     /// Base addresses of recorded remote regions released in LIFO order.
@@ -485,6 +970,12 @@ pub enum SessionError {
         timeout_ms: u32,
         context_restored: bool,
     },
+    /// Remote 3-argument invocation exited without reaching adapter completion (e.g., unhandled
+    /// exception or abnormal thread termination).
+    InvokeAborted {
+        target_va: u64,
+        exit_code: u64,
+    },
     /// Module path was empty, lacked a filename component, or contained interior NULs.
     InvalidModulePath { path: String },
     /// Remote `LoadLibraryW` returned null and the module did not appear in the snapshot.
@@ -493,6 +984,28 @@ pub enum SessionError {
     LoadedModuleNotFound { name: String },
     /// Remote `FreeLibrary` returned `FALSE` (`0`).
     ModuleUnloadFailed { name: String, handle: u64 },
+    /// Error from offline PE32+ validation, staging, relocation, import patching, or TLS inspection.
+    PeMap(PeMapError),
+    /// Strict preferred base address could not be honored because allocation landed elsewhere.
+    BaseAddressMismatch { requested: u64, actual: u64 },
+    /// Manually mapped image entry point returned `FALSE` (`0`) during `DLL_PROCESS_ATTACH`.
+    ImageInitFailed {
+        name: String,
+        base: u64,
+        entry_va: u64,
+        result: u64,
+    },
+    /// Requested mapped module target is not in this session's recorded mapped-module list.
+    MappedModuleNotFound { target: String },
+    /// Remote region base belongs to a manually mapped image; caller must use `unmap_image`.
+    RegionOwnedByMappedModule { base: u64, name: String },
+}
+
+impl From<PeMapError> for SessionError {
+    #[inline]
+    fn from(err: PeMapError) -> Self {
+        Self::PeMap(err)
+    }
 }
 
 impl From<ProcessError> for SessionError {
@@ -630,6 +1143,13 @@ impl fmt::Display for SessionError {
                 f,
                 "invocation at 0x{target_va:016x} timed out after {timeout_ms} ms (context_restored={context_restored})"
             ),
+            Self::InvokeAborted {
+                target_va,
+                exit_code,
+            } => write!(
+                f,
+                "invocation at 0x{target_va:016x} aborted without completing (exit_code=0x{exit_code:x})"
+            ),
             Self::InvalidModulePath { path } => write!(f, "invalid module path: {path:?}"),
             Self::ModuleLoadFailed { path } => {
                 write!(f, "LoadLibraryW failed for module path: {path}")
@@ -640,6 +1160,27 @@ impl fmt::Display for SessionError {
             Self::ModuleUnloadFailed { name, handle } => {
                 write!(f, "FreeLibrary failed for module {name} (handle=0x{handle:016x})")
             }
+            Self::PeMap(err) => write!(f, "PE mapping error: {err}"),
+            Self::BaseAddressMismatch { requested, actual } => write!(
+                f,
+                "strict preferred base 0x{requested:016x} unavailable (allocated at 0x{actual:016x})"
+            ),
+            Self::ImageInitFailed {
+                name,
+                base,
+                entry_va,
+                result,
+            } => write!(
+                f,
+                "mapped image {name} (base=0x{base:016x}) entry 0x{entry_va:016x} returned FALSE (result=0x{result:x})"
+            ),
+            Self::MappedModuleNotFound { target } => {
+                write!(f, "mapped module {target} is not recorded in this session")
+            }
+            Self::RegionOwnedByMappedModule { base, name } => write!(
+                f,
+                "region 0x{base:016x} is owned by mapped module {name}; use unmap_image instead"
+            ),
         }
     }
 }
@@ -1491,6 +2032,14 @@ fn read_ascii_cstr(image: &[u8], rva: u32) -> Option<&str> {
     core::str::from_utf8(&tail[..nul]).ok()
 }
 
+/// Export symbol selector used by internal export resolution helpers (supports both named and
+/// 16-bit ordinal lookups, including forwarded exports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportLookup<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
 /// Resolves a module name from a Toolhelp snapshot case-insensitively (matching basename first,
 /// then full path when a path separator is present).
 fn lookup_module_in_slice<'a>(
@@ -1511,6 +2060,71 @@ fn lookup_module_in_slice<'a>(
     None
 }
 
+/// Internal error classification for [`TargetSession::invoke_three_arg_internal`] distinguishing
+/// pre-launch setup failures (stub freed, zero remote code ran) from post-launch timeouts,
+/// unhandled aborts, or indeterminate wait/restore failures (stub released without
+/// `VirtualFreeEx`; callers owning referenced target pages must taint the session and release
+/// allocations without `VirtualFreeEx`).
+enum ThreeArgError {
+    PreLaunch(SessionError),
+    PostLaunch(SessionError),
+}
+
+impl ThreeArgError {
+    #[inline]
+    fn into_session_error(self) -> SessionError {
+        match self {
+            Self::PreLaunch(err) | Self::PostLaunch(err) => err,
+        }
+    }
+}
+
+fn is_pre_launch_invoke_error(err: &SessionError) -> bool {
+    matches!(
+        err,
+        SessionError::InvalidTargetAddress(_)
+            | SessionError::InvalidTimeout(_)
+            | SessionError::ThreadGuardActive { .. }
+            | SessionError::InvalidStackPointer { .. }
+            | SessionError::RemoteAlloc(_)
+            | SessionError::MemoryWrite { .. }
+            | SessionError::PageNotPresent { .. }
+            | SessionError::AddressOverflow { .. }
+            | SessionError::LocalAllocFailed { .. }
+            | SessionError::LocalLockFailed { .. }
+            | SessionError::Thread(
+                ThreadError::InvalidThreadId(_)
+                    | ThreadError::InvalidHandle
+                    | ThreadError::InvalidStartAddress
+                    | ThreadError::OpenFailed { .. }
+                    | ThreadError::GetContextFailed { .. }
+                    | ThreadError::CreateRemoteThreadFailed { .. }
+            )
+    )
+}
+
+/// Validates timeout and thread-hijack preconditions before allocating remote memory.
+fn validate_invoke_preconditions(
+    mode: InvokeMode,
+    timeout_ms: u32,
+    thread_guard: Option<&ThreadControlGuard>,
+) -> Result<(), SessionError> {
+    if timeout_ms == INFINITE {
+        return Err(SessionError::InvalidTimeout(timeout_ms));
+    }
+    if let InvokeMode::ThreadHijack { tid } = mode {
+        if let Some(existing) = thread_guard {
+            return Err(SessionError::ThreadGuardActive {
+                tid: existing.tid(),
+            });
+        }
+        if tid == 0 {
+            return Err(SessionError::Thread(ThreadError::InvalidThreadId(0)));
+        }
+    }
+    Ok(())
+}
+
 // ============================================================================
 // TargetSession
 // ============================================================================
@@ -1519,12 +2133,14 @@ fn lookup_module_in_slice<'a>(
 ///
 /// Field declaration order is load-bearing as defense-in-depth alongside [`Drop`]:
 /// 1. `thread_guard` (restores any suspended thread first)
-/// 2. `loaded_modules` (metadata of modules loaded through this session)
-/// 3. `regions` (remote allocations released strictly before closing `process_handle`)
-/// 4. `process_handle` (owned Win32 process handle)
-/// 5. session identity, CR3, module snapshot, lifecycle state, and test backend handle.
+/// 2. `mapped_modules` (manually mapped image allocations released before loaded modules/regions)
+/// 3. `loaded_modules` (metadata of modules loaded through this session)
+/// 4. `regions` (remote allocations released strictly before closing `process_handle`)
+/// 5. `process_handle` (owned Win32 process handle)
+/// 6. session identity, CR3, module snapshot, lifecycle state, and test backend handle.
 pub struct TargetSession {
     thread_guard: Option<ThreadControlGuard>,
+    mapped_modules: Vec<MappedModuleRecord>,
     loaded_modules: Vec<LoadedModuleRecord>,
     regions: Vec<TrackedRegion>,
     process_handle: Option<OwnedProcessHandle>,
@@ -1553,6 +2169,7 @@ impl fmt::Debug for TargetSession {
             .field("main_module", &self.main_module.name)
             .field("module_count", &self.modules.len())
             .field("region_count", &self.regions.len())
+            .field("mapped_module_count", &self.mapped_modules.len())
             .field("loaded_module_count", &self.loaded_modules.len())
             .field("thread_guard_active", &self.thread_guard.is_some())
             .field("tainted", &self.taint_reason.is_some())
@@ -1745,6 +2362,7 @@ impl TargetSession {
         // cleanly drops `OwnedProcessHandle` without running full remote teardown.
         let session = Self {
             thread_guard: None,
+            mapped_modules: Vec::new(),
             loaded_modules: Vec::new(),
             regions: Vec::new(),
             process_handle: Some(process_handle),
@@ -1843,6 +2461,21 @@ impl TargetSession {
     #[inline]
     pub fn regions(&self) -> &[TrackedRegion] {
         &self.regions
+    }
+
+    /// Modules currently recorded as manually mapped by this session (in map order; teardown is LIFO).
+    #[inline]
+    pub fn mapped_modules(&self) -> &[MappedModuleRecord] {
+        &self.mapped_modules
+    }
+
+    /// Returns cloneable metadata snapshots for all manually mapped modules currently resident in
+    /// this session.
+    pub fn mapped_module_infos(&self) -> Vec<MappedModuleInfo> {
+        self.mapped_modules
+            .iter()
+            .map(MappedModuleRecord::info)
+            .collect()
     }
 
     /// Modules currently recorded as loaded by this session (in load order; teardown is LIFO).
@@ -2013,6 +2646,7 @@ impl TargetSession {
             main_module: self.main_module.clone(),
             module_count: self.modules.len(),
             region_count: self.regions.len(),
+            mapped_module_count: self.mapped_modules.len(),
             loaded_module_count: self.loaded_modules.len(),
             suspended_tid: self.thread_guard.as_ref().map(ThreadControlGuard::tid),
             state: self.state,
@@ -2081,8 +2715,8 @@ impl TargetSession {
         Ok(())
     }
 
-    /// Resolves `symbol` from `module` (case-insensitive over the snapshot) by dumping and
-    /// parsing the target module's PE32+ image via [`crate::sys::dump::run`] and
+    /// Resolves `symbol` from `module` (case-insensitive over loaded and mapped modules) by
+    /// dumping and parsing the target module's PE32+ image via [`crate::sys::dump::run`] and
     /// [`pe::ImageRef`] backed by this session's memory reader.
     ///
     /// Follows PE forwarded exports up to a fixed depth bound (`8`).
@@ -2097,82 +2731,185 @@ impl TargetSession {
         symbol: &str,
         depth: usize,
     ) -> Result<u64, SessionError> {
-        let mod_info = self
-            .resolve_module(module)
-            .ok_or_else(|| SessionError::ModuleNotFound {
-                name: module.to_owned(),
-            })?;
-        let base = mod_info.base;
-        let mod_name = mod_info.name.clone();
+        let mut cache = HashMap::new();
+        self.resolve_export_lookup_recursive(module, ExportLookup::Name(symbol), depth, &mut cache)
+    }
 
-        let mut header_err: Option<SessionError> = None;
-        let dumped = crate::sys::dump::run(base, |va, out| match self.read_memory_core(va, out) {
-            Ok(()) => true,
-            Err(err) => {
-                if va == base && header_err.is_none() {
-                    header_err = Some(err);
+    /// Resolves a module name to `(base, display_name)` across the Toolhelp module snapshot,
+    /// manually mapped modules (LIFO), and session-loaded module records (LIFO).
+    fn resolve_export_target_module(&self, module: &str) -> Option<(u64, String)> {
+        if module.is_empty() {
+            return None;
+        }
+        let find_exact = |needle: &str| -> Option<(u64, String)> {
+            if let Some(m) = lookup_module_in_slice(&self.modules, needle)
+                && m.base != 0
+            {
+                return Some((m.base, m.name.clone()));
+            }
+            if let Some(m) = self.mapped_modules.iter().rev().find(|m| {
+                m.base != 0
+                    && (m.name.eq_ignore_ascii_case(needle)
+                        || (needle.contains(['\\', '/']) && m.path.eq_ignore_ascii_case(needle)))
+            }) {
+                return Some((m.base, m.name.clone()));
+            }
+            if let Some(m) = self.loaded_modules.iter().rev().find(|m| {
+                m.handle != 0
+                    && (m.name.eq_ignore_ascii_case(needle)
+                        || (needle.contains(['\\', '/']) && m.path.eq_ignore_ascii_case(needle)))
+            }) {
+                return Some((m.handle, m.name.clone()));
+            }
+            None
+        };
+
+        if let Some(hit) = find_exact(module) {
+            return Some(hit);
+        }
+        if !module.contains(['.', '\\', '/']) {
+            let with_dll = format!("{module}.dll");
+            return find_exact(&with_dll);
+        }
+        None
+    }
+
+    fn dump_module_cached<'c>(
+        &self,
+        base: u64,
+        mod_name: &str,
+        cache: &'c mut HashMap<u64, ImgDump>,
+    ) -> Result<&'c ImgDump, SessionError> {
+        if !cache.contains_key(&base) {
+            let mut header_err: Option<SessionError> = None;
+            let dumped =
+                crate::sys::dump::run(base, |va, out| match self.read_memory_core(va, out) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        if va == base && header_err.is_none() {
+                            header_err = Some(err);
+                        }
+                        false
+                    }
+                });
+
+            let Some(dumped) = dumped else {
+                if let Some(err) = header_err {
+                    return Err(err);
                 }
-                false
-            }
-        });
+                return Err(SessionError::InvalidPeImage {
+                    module: mod_name.to_owned(),
+                    base,
+                });
+            };
+            cache.insert(base, dumped);
+        }
 
-        let Some(dumped) = dumped else {
-            if let Some(err) = header_err {
-                return Err(err);
-            }
-            return Err(SessionError::InvalidPeImage {
-                module: mod_name,
-                base,
-            });
+        Ok(cache
+            .get(&base)
+            .expect("module dump verified present in cache"))
+    }
+
+    fn resolve_export_lookup_recursive(
+        &self,
+        module: &str,
+        lookup: ExportLookup<'_>,
+        depth: usize,
+        cache: &mut HashMap<u64, ImgDump>,
+    ) -> Result<u64, SessionError> {
+        let (base, mod_name) =
+            self.resolve_export_target_module(module)
+                .ok_or_else(|| SessionError::ModuleNotFound {
+                    name: module.to_owned(),
+                })?;
+
+        let symbol_label = || match lookup {
+            ExportLookup::Name(sym) => sym.to_owned(),
+            ExportLookup::Ordinal(ord) => format!("#{ord}"),
         };
 
-        let image = dumped.image();
-        let Some(export) = image.find_export_bytes(symbol.as_bytes()) else {
-            return Err(SessionError::ExportNotFound {
-                module: mod_name,
-                symbol: symbol.to_owned(),
-            });
+        let (forwarded, rva) = {
+            let dumped = self.dump_module_cached(base, &mod_name, cache)?;
+            let image = dumped.image();
+            match lookup {
+                ExportLookup::Name(sym) => {
+                    let Some(export) = image.find_export_bytes(sym.as_bytes()) else {
+                        return Err(SessionError::ExportNotFound {
+                            module: mod_name,
+                            symbol: sym.to_owned(),
+                        });
+                    };
+                    (export.forwarded, export.rva)
+                }
+                ExportLookup::Ordinal(ord) => {
+                    let Some(export) = image.find_export_by_ordinal(ord) else {
+                        return Err(SessionError::ExportNotFound {
+                            module: mod_name,
+                            symbol: format!("#{ord}"),
+                        });
+                    };
+                    (export.forwarded, export.rva)
+                }
+            }
         };
 
-        if !export.forwarded {
+        if !forwarded {
             return base
-                .checked_add(u64::from(export.rva))
+                .checked_add(u64::from(rva))
                 .ok_or(SessionError::AddressOverflow {
                     addr: base,
-                    len: export.rva as usize,
+                    len: rva as usize,
                 });
         }
 
-        let target_str = read_ascii_cstr(dumped.as_bytes(), export.rva).ok_or_else(|| {
-            SessionError::ForwardedExportUnresolved {
-                module: mod_name.clone(),
-                symbol: symbol.to_owned(),
-                target: String::from("<unreadable>"),
-            }
-        })?;
+        let target_str = {
+            let dumped = cache
+                .get(&base)
+                .expect("module dump present in cache from lookup above");
+            read_ascii_cstr(dumped.as_bytes(), rva)
+                .ok_or_else(|| SessionError::ForwardedExportUnresolved {
+                    module: mod_name.clone(),
+                    symbol: symbol_label(),
+                    target: String::from("<unreadable>"),
+                })?
+                .to_owned()
+        };
 
         if depth >= MAX_EXPORT_FORWARD_DEPTH {
             return Err(SessionError::ForwardedExportUnresolved {
                 module: mod_name,
-                symbol: symbol.to_owned(),
-                target: target_str.to_owned(),
+                symbol: symbol_label(),
+                target: target_str,
             });
         }
 
         let Some((fwd_mod, fwd_sym)) = target_str.rsplit_once('.') else {
             return Err(SessionError::ForwardedExportUnresolved {
                 module: mod_name,
-                symbol: symbol.to_owned(),
-                target: target_str.to_owned(),
+                symbol: symbol_label(),
+                target: target_str,
             });
         };
-        if fwd_mod.is_empty() || fwd_sym.is_empty() || fwd_sym.starts_with('#') {
+        if fwd_mod.is_empty() || fwd_sym.is_empty() {
             return Err(SessionError::ForwardedExportUnresolved {
                 module: mod_name,
-                symbol: symbol.to_owned(),
-                target: target_str.to_owned(),
+                symbol: symbol_label(),
+                target: target_str,
             });
         }
+
+        let next_lookup = if let Some(ord_str) = fwd_sym.strip_prefix('#') {
+            let Ok(ord) = ord_str.parse::<u16>() else {
+                return Err(SessionError::ForwardedExportUnresolved {
+                    module: mod_name,
+                    symbol: symbol_label(),
+                    target: target_str,
+                });
+            };
+            ExportLookup::Ordinal(ord)
+        } else {
+            ExportLookup::Name(fwd_sym)
+        };
 
         let fwd_mod_name = if fwd_mod.contains('.') {
             fwd_mod.to_owned()
@@ -2180,11 +2917,11 @@ impl TargetSession {
             format!("{fwd_mod}.dll")
         };
 
-        self.resolve_export_recursive(&fwd_mod_name, fwd_sym, depth + 1)
+        self.resolve_export_lookup_recursive(&fwd_mod_name, next_lookup, depth + 1, cache)
             .map_err(|_| SessionError::ForwardedExportUnresolved {
                 module: mod_name,
-                symbol: symbol.to_owned(),
-                target: target_str.to_owned(),
+                symbol: symbol_label(),
+                target: target_str,
             })
     }
 
@@ -2448,18 +3185,25 @@ impl TargetSession {
         self.with_backends(|| self.write_memory_core(addr, data))
     }
 
-    /// Finds the tracked session region covering 4 KiB-aligned `page_va`, if any.
-    fn find_tracked_region_for_page(&self, page_va: u64) -> Option<&TrackedRegion> {
+    /// Finds the tracked session remote allocation (`regions` or `mapped_modules`) covering
+    /// 4 KiB-aligned `page_va`, if any.
+    fn find_tracked_region_for_page(&self, page_va: u64) -> Option<&RemoteAlloc> {
         debug_assert_eq!(page_va & PAGE_MASK_U64, 0);
-        self.regions.iter().find(|r| {
-            let base = r.base();
-            let Some(last_byte) = checked_last_byte(base, r.size()) else {
+        let covers = |alloc: &RemoteAlloc| {
+            let base = alloc.base();
+            let Some(last_byte) = checked_last_byte(base, alloc.size()) else {
                 return false;
             };
             let first_page = base & !PAGE_MASK_U64;
             let last_page = last_byte & !PAGE_MASK_U64;
             page_va >= first_page && page_va <= last_page
-        })
+        };
+
+        self.regions
+            .iter()
+            .map(|r| &r.alloc)
+            .chain(self.mapped_modules.iter().map(|m| &m.alloc))
+            .find(|alloc| covers(alloc))
     }
 
     /// Strictly checks that every 4 KiB page spanned by `[addr, addr + len)` currently translates
@@ -2493,15 +3237,15 @@ impl TargetSession {
         Ok(())
     }
 
-    /// Faults a single missing page belonging to a tracked session region into hardware PTEs via
-    /// the OS while preserving its existing byte (reads 1 byte via `ReadProcessMemory` and writes
-    /// that exact byte back via `WriteProcessMemory` so non-zero bytes are never clobbered and a
-    /// private resident page frame is guaranteed).
-    fn try_fault_owned_page(&self, region: &TrackedRegion, page_va: u64) -> bool {
+    /// Faults a single missing page belonging to a tracked session region or mapped image into
+    /// hardware PTEs via the OS while preserving its existing byte (reads 1 byte via
+    /// `ReadProcessMemory` and writes that exact byte back via `WriteProcessMemory` so non-zero
+    /// bytes are never clobbered and a private resident page frame is guaranteed).
+    fn try_fault_owned_page(&self, alloc: &RemoteAlloc, page_va: u64) -> bool {
         let Ok(handle) = self.process_handle_raw() else {
             return false;
         };
-        let touch_addr = page_va.max(region.base());
+        let touch_addr = page_va.max(alloc.base());
         let backend = self.backend_ref();
         let mut byte = [0u8; 1];
         // SAFETY: `handle` is owned by `self.process_handle` (`TARGET_SESSION_ACCESS` includes
@@ -2896,8 +3640,18 @@ impl TargetSession {
 
     /// Explicitly frees a remote region previously allocated by this session and removes it from
     /// the session's region table.
+    ///
+    /// Rejects base addresses owned by manually mapped modules with
+    /// [`SessionError::RegionOwnedByMappedModule`] so callers release them via
+    /// [`Self::unmap_image`].
     pub fn free_region(&mut self, base: u64) -> Result<(), SessionError> {
         self.ensure_active_and_alive()?;
+        if let Some(mapped) = self.mapped_modules.iter().find(|m| m.base == base) {
+            return Err(SessionError::RegionOwnedByMappedModule {
+                base,
+                name: mapped.name.clone(),
+            });
+        }
         let Some(pos) = self.regions.iter().position(|r| r.base() == base) else {
             return Err(SessionError::RegionNotFound { base });
         };
@@ -2949,6 +3703,135 @@ impl TargetSession {
     pub fn invoke_in_session(&mut self, req: InvokeRequest) -> Result<InvokeResult, SessionError> {
         self.ensure_active_and_alive()?;
         self.with_backends(|| self.invoke_in_session_internal(req))
+    }
+
+    /// Invokes a function inside the target process with three 64-bit Win64 ABI arguments
+    /// (`RCX = arg1`, `RDX = arg2`, `R8 = arg3`) under a bounded timeout via a temporary 2-page
+    /// W^X adapter region (Page 0 RX [`THREE_ARG_ADAPTER_STUB`], Page 1 RW
+    /// [`ThreeArgParamBlock`]) dispatched through [`Self::invoke_in_session`].
+    ///
+    /// On clean completion (`completed != 0`), frees the temporary 2-page adapter region and
+    /// returns the full 64-bit `RAX` captured in [`ThreeArgParamBlock::result`]. On timeout or
+    /// unhandled abort (`completed == 0`), releases the 2-page adapter region without
+    /// `VirtualFreeEx` so a wedged or abnormally terminated thread cannot fault on unmapped pages.
+    pub fn invoke_three_arg(
+        &mut self,
+        req: ThreeArgInvokeRequest,
+    ) -> Result<InvokeResult, SessionError> {
+        self.ensure_active_and_alive()?;
+        self.with_backends(|| self.invoke_three_arg_internal(req))
+            .map_err(ThreeArgError::into_session_error)
+    }
+
+    fn invoke_three_arg_internal(
+        &self,
+        req: ThreeArgInvokeRequest,
+    ) -> Result<InvokeResult, ThreeArgError> {
+        if req.target_va == 0 {
+            return Err(ThreeArgError::PreLaunch(SessionError::InvalidTargetAddress(0)));
+        }
+        validate_invoke_preconditions(req.mode, req.timeout_ms, self.thread_guard.as_ref())
+            .map_err(ThreeArgError::PreLaunch)?;
+
+        let handle = self
+            .process_handle_raw()
+            .map_err(ThreeArgError::PreLaunch)?;
+
+        // Allocate a temporary 2-page W^X region:
+        // - Page 0 (`stub_va`): RX adapter stub (`THREE_ARG_ADAPTER_STUB`)
+        // - Page 1 (`data_va`): RW parameter/result block (`ThreeArgParamBlock`)
+        let mut scratch = self
+            .alloc_and_commit_remote(handle, 0, THREE_ARG_SCRATCH_SIZE, PAGE_READWRITE)
+            .map_err(ThreeArgError::PreLaunch)?;
+        let stub_va = scratch.base();
+        let data_va = match stub_va.checked_add(THREE_ARG_DATA_OFFSET) {
+            Some(va) => va,
+            None => {
+                let _ = scratch.free();
+                return Err(ThreeArgError::PreLaunch(SessionError::AddressOverflow {
+                    addr: stub_va,
+                    len: THREE_ARG_SCRATCH_SIZE,
+                }));
+            }
+        };
+
+        let param_block = ThreeArgParamBlock {
+            target_va: req.target_va,
+            arg1: req.arg1,
+            arg2: req.arg2,
+            arg3: req.arg3,
+            completed: 0,
+            result: 0,
+        };
+        let param_bytes = param_block.to_le_bytes();
+
+        if let Err(err) = self.write_memory_core(stub_va, &THREE_ARG_ADAPTER_STUB) {
+            let _ = scratch.free();
+            return Err(ThreeArgError::PreLaunch(err));
+        }
+        if let Err(err) = self.write_memory_core(data_va, &param_bytes) {
+            let _ = scratch.free();
+            return Err(ThreeArgError::PreLaunch(err));
+        }
+        if let Err(err) = scratch.set_subrange_protect(0, PAGE_SIZE_USIZE, PAGE_EXECUTE_READ) {
+            let _ = scratch.free();
+            return Err(ThreeArgError::PreLaunch(SessionError::from(err)));
+        }
+
+        let invoke_res = self.invoke_in_session_internal(InvokeRequest {
+            target_va: stub_va,
+            arg: data_va,
+            timeout_ms: req.timeout_ms,
+            mode: req.mode,
+        });
+
+        match invoke_res {
+            Ok(res) => {
+                let mut out_bytes = [0u8; ThreeArgParamBlock::SIZE];
+                if let Err(err) = self.read_memory_core(data_va, &mut out_bytes) {
+                    let _ = scratch.release();
+                    return Err(ThreeArgError::PostLaunch(err));
+                }
+                let out_block = ThreeArgParamBlock::from_le_bytes(&out_bytes);
+                if out_block.completed == 0 {
+                    // Callee exited/aborted without returning through the adapter stub epilogue.
+                    let _ = scratch.release();
+                    return Err(ThreeArgError::PostLaunch(SessionError::InvokeAborted {
+                        target_va: req.target_va,
+                        exit_code: res.return_value,
+                    }));
+                }
+
+                let _ = scratch.free();
+                Ok(InvokeResult {
+                    return_value: out_block.result,
+                    tid: res.tid,
+                })
+            }
+            Err(SessionError::InvokeTimeout {
+                timeout_ms,
+                context_restored,
+                ..
+            }) => {
+                // Release adapter pages without `VirtualFreeEx` so a timed-out remote execution
+                // never faults on unmapped stub/parameter memory.
+                let _ = scratch.release();
+                Err(ThreeArgError::PostLaunch(SessionError::InvokeTimeout {
+                    target_va: req.target_va,
+                    timeout_ms,
+                    context_restored,
+                }))
+            }
+            Err(err) => {
+                if is_pre_launch_invoke_error(&err) {
+                    let _ = scratch.free();
+                    Err(ThreeArgError::PreLaunch(err))
+                } else {
+                    let _ = scratch.release();
+                    Err(ThreeArgError::PostLaunch(err))
+                }
+            }
+        }
     }
 
     fn invoke_in_session_internal(&self, req: InvokeRequest) -> Result<InvokeResult, SessionError> {
@@ -3256,6 +4139,410 @@ impl TargetSession {
     }
 
     // ------------------------------------------------------------------------
+    // Manual PE32+ image mapping, optional initializer, and detach/unmap
+    // ------------------------------------------------------------------------
+
+    /// Invokes extracted TLS callbacks in declared order followed by `entry_va` (if non-zero)
+    /// with Win64 ABI arguments `(image_base, DLL_PROCESS_ATTACH=1, NULL)`.
+    ///
+    /// Returns `Ok((attached, entry_result))`:
+    /// - `attached == false, entry_result == None` when neither `entry_va` nor any TLS callback
+    ///   is present.
+    /// - `attached == true, entry_result == Some(ret)` when `entry_va` returned non-zero (`BOOL`
+    ///   low 32 bits != 0).
+    /// - `attached == true, entry_result == None` when `/NOENTRY` DLL had only TLS callbacks.
+    ///
+    /// If `entry_va` returns `FALSE` (`(ret as u32) == 0`), returns
+    /// `Err(ThreeArgError::PreLaunch(SessionError::ImageInitFailed { .. }))` (normal clean return
+    /// requiring image free without tainting the session). Any timeout, unhandled abort, or
+    /// post-launch invocation failure returns `Err(ThreeArgError::PostLaunch(err))`.
+    fn invoke_image_attach_internal(
+        &self,
+        name: &str,
+        image_base: u64,
+        entry_va: Option<u64>,
+        tls_callbacks: &[u64],
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<(bool, Option<u64>), ThreeArgError> {
+        if entry_va.is_none() && tls_callbacks.is_empty() {
+            return Ok((false, None));
+        }
+
+        for &cb_va in tls_callbacks {
+            let _ = self.invoke_three_arg_internal(ThreeArgInvokeRequest {
+                target_va: cb_va,
+                arg1: image_base,
+                arg2: u64::from(DLL_PROCESS_ATTACH),
+                arg3: 0,
+                timeout_ms,
+                mode,
+            })?;
+        }
+
+        if let Some(ep_va) = entry_va {
+            let res = self.invoke_three_arg_internal(ThreeArgInvokeRequest {
+                target_va: ep_va,
+                arg1: image_base,
+                arg2: u64::from(DLL_PROCESS_ATTACH),
+                arg3: 0,
+                timeout_ms,
+                mode,
+            })?;
+            if (res.return_value as u32) == 0 {
+                return Err(ThreeArgError::PreLaunch(SessionError::ImageInitFailed {
+                    name: name.to_owned(),
+                    base: image_base,
+                    entry_va: ep_va,
+                    result: res.return_value,
+                }));
+            }
+            return Ok((true, Some(res.return_value)));
+        }
+
+        Ok((true, None))
+    }
+
+    /// Invokes `entry_va` (if non-zero) followed by `tls_callbacks` in reverse order with Win64
+    /// ABI arguments `(image_base, DLL_PROCESS_DETACH=0, NULL)`.
+    fn invoke_image_detach_internal(
+        &self,
+        image_base: u64,
+        entry_va: Option<u64>,
+        tls_callbacks: &[u64],
+        mode: InvokeMode,
+        timeout_ms: u32,
+    ) -> Result<(), ThreeArgError> {
+        if let Some(ep_va) = entry_va {
+            let _ = self.invoke_three_arg_internal(ThreeArgInvokeRequest {
+                target_va: ep_va,
+                arg1: image_base,
+                arg2: u64::from(DLL_PROCESS_DETACH),
+                arg3: 0,
+                timeout_ms,
+                mode,
+            })?;
+        }
+
+        for &cb_va in tls_callbacks.iter().rev() {
+            let _ = self.invoke_three_arg_internal(ThreeArgInvokeRequest {
+                target_va: cb_va,
+                arg1: image_base,
+                arg2: u64::from(DLL_PROCESS_DETACH),
+                arg3: 0,
+                timeout_ms,
+                mode,
+            })?;
+        }
+
+        Ok(())
+    }
+
+    /// Validates, stages, relocates, resolves imports, writes, and protects a PE32+ x64 DLL in
+    /// the target process, optionally invokes its TLS callbacks and entry point with
+    /// `(image_base, DLL_PROCESS_ATTACH=1, NULL)`, and records it in [`Self::mapped_modules`].
+    ///
+    /// - When `opts.run_entry` is `true` (default) and the image has TLS callbacks and/or a
+    ///   non-zero entry point, invokes TLS callbacks first, then the entry point via
+    ///   [`Self::invoke_three_arg`].
+    /// - When `opts.run_entry` is `false` (`--no-entry`), performs zero remote code execution
+    ///   (`attached = false`, `entry_result = None`).
+    /// - Rollback & taint policy:
+    ///   - On offline validation, write, protect, pre-launch, or clean `DllMain` `FALSE` return:
+    ///     frees the stub (if any) and image allocation, leaves the session untainted, and
+    ///     retains no record.
+    ///   - On timeout, unhandled abort (`completed == 0`), or post-launch failure: marks the
+    ///     session tainted, releases the stub and image allocations without `VirtualFreeEx`, and
+    ///     retains no record.
+    pub fn map_image(
+        &mut self,
+        path: &str,
+        pe_bytes: &[u8],
+        opts: MapImageOptions,
+    ) -> Result<MappedModuleInfo, SessionError> {
+        self.ensure_active_and_alive()?;
+        let name = validate_and_extract_module_name(path)?;
+
+        if opts.run_entry {
+            validate_invoke_preconditions(
+                opts.invoke_mode,
+                opts.timeout_ms,
+                self.thread_guard.as_ref(),
+            )?;
+        }
+
+        // Pre-validate PE headers offline before touching target memory so malformed binaries
+        // fail cleanly with zero remote allocations.
+        let pre_validated = validate_dll_pe64_with(pe_bytes, &opts.validation)?;
+        let align = u64::from(pre_validated.section_alignment);
+        let alloc_size = pre_validated.alloc_size;
+        let alloc_size_u64 = u64::try_from(alloc_size).map_err(|_| {
+            SessionError::PeMap(PeMapError::InvalidSizeOfImage {
+                size_of_image: pre_validated.size_of_image,
+            })
+        })?;
+
+        let is_valid_base = |base: u64| -> bool {
+            base != 0
+                && (base & (align - 1)) == 0
+                && base.checked_add(alloc_size_u64).is_some()
+        };
+
+        let requested_base: u64 = match opts.preferred_base {
+            Some(0) => {
+                if opts.strict_base {
+                    return Err(SessionError::PeMap(PeMapError::InvalidBaseAddress(0)));
+                }
+                0
+            }
+            Some(base) => {
+                if !is_valid_base(base) {
+                    return Err(SessionError::PeMap(PeMapError::InvalidBaseAddress(base)));
+                }
+                base
+            }
+            None => {
+                let pe_base = pre_validated.preferred_image_base;
+                if is_valid_base(pe_base) {
+                    pe_base
+                } else if opts.strict_base {
+                    return Err(SessionError::PeMap(PeMapError::InvalidBaseAddress(pe_base)));
+                } else {
+                    0
+                }
+            }
+        };
+
+        let handle = self.process_handle_raw()?;
+        let outcome: Result<(MappedDll, RemoteAlloc, bool, Option<u64>), (Option<String>, SessionError)> =
+            self.with_backends(|| {
+                let mut alloc = if requested_base != 0 {
+                    match self.alloc_and_commit_remote(
+                        handle,
+                        requested_base,
+                        alloc_size,
+                        PAGE_READWRITE,
+                    ) {
+                        Ok(alloc) => {
+                            if opts.strict_base && alloc.base() != requested_base {
+                                let actual = alloc.base();
+                                let _ = alloc.free();
+                                return Err((
+                                    None,
+                                    SessionError::BaseAddressMismatch {
+                                        requested: requested_base,
+                                        actual,
+                                    },
+                                ));
+                            }
+                            alloc
+                        }
+                        Err(SessionError::RemoteAlloc(RemoteAllocError::AllocFailed { .. }))
+                            if !opts.strict_base =>
+                        {
+                            self.alloc_and_commit_remote(handle, 0, alloc_size, PAGE_READWRITE)
+                                .map_err(|e| (None, e))?
+                        }
+                        Err(err) => return Err((None, err)),
+                    }
+                } else {
+                    self.alloc_and_commit_remote(handle, 0, alloc_size, PAGE_READWRITE)
+                        .map_err(|e| (None, e))?
+                };
+
+                let actual_base = alloc.base();
+                let mut dump_cache: HashMap<u64, ImgDump> = HashMap::new();
+                let mapped = match validate_and_map_with(
+                    pe_bytes,
+                    actual_base,
+                    &opts.validation,
+                    |imp_mod, imp_lookup| {
+                        let lookup = match imp_lookup {
+                            ImportLookup::Ordinal(ord) => ExportLookup::Ordinal(ord),
+                            ImportLookup::Name { name, .. } => ExportLookup::Name(name),
+                        };
+                        self.resolve_export_lookup_recursive(imp_mod, lookup, 0, &mut dump_cache)
+                            .ok()
+                    },
+                ) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        let _ = alloc.free();
+                        return Err((None, SessionError::PeMap(err)));
+                    }
+                };
+
+                if let Err(err) = self.write_memory_core(actual_base, &mapped.image) {
+                    let _ = alloc.free();
+                    return Err((None, err));
+                }
+
+                for span in &mapped.protections {
+                    if let Err(err) =
+                        alloc.set_subrange_protect(span.rva as usize, span.size, span.protect)
+                    {
+                        let _ = alloc.free();
+                        return Err((None, SessionError::from(err)));
+                    }
+                }
+
+                let (attached, entry_result) = if opts.run_entry {
+                    let entry_va = mapped.validated.entry_point_va(actual_base);
+                    match self.invoke_image_attach_internal(
+                        &name,
+                        actual_base,
+                        entry_va,
+                        &mapped.tls.callbacks,
+                        opts.invoke_mode,
+                        opts.timeout_ms,
+                    ) {
+                        Ok(res) => res,
+                        Err(ThreeArgError::PreLaunch(err)) => {
+                            let _ = alloc.free();
+                            return Err((None, err));
+                        }
+                        Err(ThreeArgError::PostLaunch(err)) => {
+                            let reason = format!(
+                                "map_image({name}, base=0x{actual_base:016x}) attach: {err}"
+                            );
+                            let _ = alloc.release();
+                            return Err((Some(reason), err));
+                        }
+                    }
+                } else {
+                    (false, None)
+                };
+
+                Ok((mapped, alloc, attached, entry_result))
+            });
+
+        let (mapped, alloc, attached, entry_result) = match outcome {
+            Ok(v) => v,
+            Err((taint_reason, err)) => {
+                if let Some(reason) = taint_reason {
+                    self.mark_tainted(reason);
+                }
+                return Err(err);
+            }
+        };
+
+        let actual_base = mapped.actual_base;
+        let record = MappedModuleRecord {
+            path: path.to_owned(),
+            name,
+            size: mapped.validated.size_of_image,
+            base: actual_base,
+            alloc_size: mapped.validated.alloc_size,
+            preferred_base: mapped.validated.preferred_image_base,
+            entry_rva: mapped.validated.entry_point_rva,
+            entry_va: mapped.validated.entry_point_va(actual_base),
+            tls_callbacks: mapped.tls.callbacks,
+            reloc_count: mapped.reloc_stats.applied,
+            import_count: mapped.import_stats.thunks_resolved,
+            attached,
+            entry_result,
+            alloc,
+        };
+        let info = record.info();
+        self.mapped_modules.push(record);
+        Ok(info)
+    }
+
+    /// Removes and frees a manually mapped image matched by exact base address or
+    /// case-insensitive basename/path (LIFO), invoking `DLL_PROCESS_DETACH` first if the image
+    /// was initialized (default [`UnmapImageOptions`]).
+    pub fn unmap_image<'a>(
+        &mut self,
+        target: impl Into<UnmapTarget<'a>>,
+    ) -> Result<MappedModuleInfo, SessionError> {
+        self.unmap_image_with(target, UnmapImageOptions::default())
+    }
+
+    /// Removes and frees a manually mapped image with explicit [`UnmapImageOptions`].
+    ///
+    /// - When `opts.run_detach` is `true` (default) and `record.attached` is `true`, invokes the
+    ///   entry point (if non-zero) with `(image_base, DLL_PROCESS_DETACH=0, NULL)` followed by
+    ///   any TLS callbacks in reverse order before calling `VirtualFreeEx`.
+    /// - When `opts.run_detach` is `false` (`--no-detach`) or `record.attached` is `false`,
+    ///   skips remote execution and immediately frees the image allocation.
+    /// - On detach timeout, unhandled abort, or post-launch failure: marks the session tainted,
+    ///   removes the record, releases the backing allocation without `VirtualFreeEx`, and
+    ///   returns the error.
+    pub fn unmap_image_with<'a>(
+        &mut self,
+        target: impl Into<UnmapTarget<'a>>,
+        opts: UnmapImageOptions,
+    ) -> Result<MappedModuleInfo, SessionError> {
+        self.ensure_active_and_alive()?;
+        let target = target.into();
+        let pos = match target {
+            UnmapTarget::Base(base) => self.mapped_modules.iter().rposition(|m| m.base == base),
+            UnmapTarget::Name(name) if name.is_empty() => None,
+            UnmapTarget::Name(name) => self.mapped_modules.iter().rposition(|m| {
+                m.name.eq_ignore_ascii_case(name) || m.path.eq_ignore_ascii_case(name)
+            }),
+        };
+
+        let Some(pos) = pos else {
+            let target_desc = match target {
+                UnmapTarget::Base(base) => format!("0x{base:016x}"),
+                UnmapTarget::Name(name) => name.to_owned(),
+            };
+            return Err(SessionError::MappedModuleNotFound {
+                target: target_desc,
+            });
+        };
+
+        let should_detach = opts.run_detach
+            && self.mapped_modules[pos].attached
+            && (self.mapped_modules[pos].entry_va.is_some()
+                || !self.mapped_modules[pos].tls_callbacks.is_empty());
+
+        if should_detach {
+            validate_invoke_preconditions(
+                opts.invoke_mode,
+                opts.timeout_ms,
+                self.thread_guard.as_ref(),
+            )?;
+
+            let base = self.mapped_modules[pos].base;
+            let name = self.mapped_modules[pos].name.clone();
+            let entry_va = self.mapped_modules[pos].entry_va;
+            let tls_callbacks = self.mapped_modules[pos].tls_callbacks.clone();
+
+            let detach_res = self.with_backends(|| {
+                self.invoke_image_detach_internal(
+                    base,
+                    entry_va,
+                    &tls_callbacks,
+                    opts.invoke_mode,
+                    opts.timeout_ms,
+                )
+            });
+
+            match detach_res {
+                Ok(()) => {}
+                Err(ThreeArgError::PreLaunch(err)) => {
+                    return Err(err);
+                }
+                Err(ThreeArgError::PostLaunch(err)) => {
+                    let mut record = self.mapped_modules.remove(pos);
+                    let _ = record.alloc.release();
+                    self.mark_tainted(format!(
+                        "unmap_image({name}, base=0x{base:016x}) detach: {err}"
+                    ));
+                    return Err(err);
+                }
+            }
+        }
+
+        let record = self.mapped_modules.remove(pos);
+        let info = record.info();
+        self.with_backends(|| record.alloc.free())?;
+        Ok(info)
+    }
+
+    // ------------------------------------------------------------------------
     // Deterministic idempotent teardown & Drop
     // ------------------------------------------------------------------------
 
@@ -3266,13 +4553,16 @@ impl TargetSession {
     ///
     /// Teardown order:
     /// 1. Check target process liveness.
-    /// 2. If the process is gone, skip ALL remote operations, disarm owned guards/regions, close
-    ///    local OS handles, and clear the active-session registry.
+    /// 2. If the process is gone, skip ALL remote operations, disarm owned guards/mapped images/
+    ///    regions, close local OS handles, and clear the active-session registry.
     /// 3. If the process is alive:
     ///    - Restore any attached scoped thread-control guard first.
-    ///    - Re-check liveness if a thread was restored; if still alive, unload recorded modules
-    ///      in strict LIFO order via `FreeLibrary`, then release recorded remote regions in
-    ///      strict LIFO order via `VirtualFreeEx`.
+    ///    - Re-check liveness if a thread was restored; if still alive and untainted, release
+    ///      manually mapped images in strict LIFO order via `VirtualFreeEx` (no remote execution),
+    ///      unload recorded modules in strict LIFO order via `FreeLibrary`, then release recorded
+    ///      remote regions in strict LIFO order via `VirtualFreeEx`.
+    ///    - If tainted, disarm mapped images and regions without invoking `FreeLibrary` or
+    ///      `VirtualFreeEx`.
     /// 4. Close the owned process handle and clear all session registries.
     pub fn close(&mut self) -> TeardownReport {
         if self.state == SessionState::Closed {
@@ -3331,6 +4621,9 @@ impl TargetSession {
                 if let Some(mut guard) = session.thread_guard.take() {
                     guard.disarm_without_remote_ops();
                 }
+                for mut mapped in session.mapped_modules.drain(..) {
+                    let _ = mapped.alloc.release();
+                }
                 session.loaded_modules.clear();
                 for mut region in session.regions.drain(..) {
                     let _ = region.alloc.release();
@@ -3365,6 +4658,9 @@ impl TargetSession {
                 if !still_alive {
                     report.process_alive = false;
                     report.skipped_remote_ops = true;
+                    for mut mapped in session.mapped_modules.drain(..) {
+                        let _ = mapped.alloc.release();
+                    }
                     session.loaded_modules.clear();
                     for mut region in session.regions.drain(..) {
                         let _ = region.alloc.release();
@@ -3373,64 +4669,127 @@ impl TargetSession {
                     // Tainted session: never invoke remote `FreeLibrary` or `VirtualFreeEx` while
                     // unknown/in-flight target execution may still reference those modules/pages.
                     report.skipped_tainted = true;
+                    for mut mapped in session.mapped_modules.drain(..) {
+                        let _ = mapped.alloc.release();
+                    }
                     session.loaded_modules.clear();
                     for mut region in session.regions.drain(..) {
                         let _ = region.alloc.release();
                     }
                 } else {
-                    // Step 2: Unload recorded modules in strict LIFO order.
-                    if !session.loaded_modules.is_empty() {
-                        match session.resolve_export_recursive("kernel32.dll", "FreeLibrary", 0) {
-                            Ok(free_library_va) => {
-                                while let Some(rec) = session.loaded_modules.pop() {
-                                    match session.invoke_remote_thread_internal(
-                                        free_library_va,
-                                        rec.handle,
-                                        DEFAULT_INVOKE_TIMEOUT_MS,
-                                    ) {
-                                        Ok(res) if res.return_value != 0 => {
-                                            report.unloaded_modules.push(rec);
-                                        }
-                                        Ok(_) => {
-                                            report.errors.push(format!(
-                                                "FreeLibrary returned FALSE for {} (0x{:x})",
-                                                rec.name, rec.handle
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            report.errors.push(format!(
-                                                "unload {} (0x{:x}): {err}",
-                                                rec.name, rec.handle
-                                            ));
-                                        }
-                                    }
+                    // Step 2: Detach (if initialized) and release manually mapped images in strict
+                    // LIFO order before unloading OS-loaded modules.
+                    let mut tainted_during_close = false;
+                    while let Some(mut mapped) = session.mapped_modules.pop() {
+                        let info = mapped.info();
+                        let should_detach = mapped.attached
+                            && (mapped.entry_va.is_some() || !mapped.tls_callbacks.is_empty());
+                        if should_detach {
+                            match session.invoke_image_detach_internal(
+                                mapped.base,
+                                mapped.entry_va,
+                                &mapped.tls_callbacks,
+                                InvokeMode::RemoteThread,
+                                DEFAULT_INVOKE_TIMEOUT_MS,
+                            ) {
+                                Ok(()) => {}
+                                Err(ThreeArgError::PostLaunch(err)) => {
+                                    let reason = format!(
+                                        "close detach {} (0x{:x}): {err}",
+                                        info.name, info.base
+                                    );
+                                    session.mark_tainted(reason.clone());
+                                    report.tainted = true;
+                                    report.skipped_tainted = true;
+                                    report.errors.push(reason);
+                                    let _ = mapped.alloc.release();
+                                    tainted_during_close = true;
+                                    break;
+                                }
+                                Err(ThreeArgError::PreLaunch(err)) => {
+                                    report.errors.push(format!(
+                                        "detach {} (0x{:x}): {err}",
+                                        info.name, info.base
+                                    ));
                                 }
                             }
+                        }
+
+                        match mapped.alloc.free() {
+                            Ok(()) => report.mapped_modules.push(info),
                             Err(err) => {
-                                report
-                                    .errors
-                                    .push(format!("resolve kernel32.dll!FreeLibrary: {err}"));
-                                session.loaded_modules.clear();
+                                report.errors.push(format!(
+                                    "unmap {} (0x{:x}): {err}",
+                                    info.name, info.base
+                                ));
                             }
                         }
                     }
 
-                    // Step 3: Release recorded remote regions in strict LIFO order.
-                    while let Some(region) = session.regions.pop() {
-                        let base = region.base();
-                        match region.alloc.free() {
-                            Ok(()) => report.freed_regions.push(base),
-                            Err(err) => {
-                                report
-                                    .errors
-                                    .push(format!("free region 0x{base:x}: {err}"));
+                    if tainted_during_close {
+                        for mut rem in session.mapped_modules.drain(..) {
+                            let _ = rem.alloc.release();
+                        }
+                        session.loaded_modules.clear();
+                        for mut region in session.regions.drain(..) {
+                            let _ = region.alloc.release();
+                        }
+                    } else {
+                        // Step 3: Unload recorded modules in strict LIFO order.
+                        if !session.loaded_modules.is_empty() {
+                            match session.resolve_export_recursive("kernel32.dll", "FreeLibrary", 0)
+                            {
+                                Ok(free_library_va) => {
+                                    while let Some(rec) = session.loaded_modules.pop() {
+                                        match session.invoke_remote_thread_internal(
+                                            free_library_va,
+                                            rec.handle,
+                                            DEFAULT_INVOKE_TIMEOUT_MS,
+                                        ) {
+                                            Ok(res) if res.return_value != 0 => {
+                                                report.unloaded_modules.push(rec);
+                                            }
+                                            Ok(_) => {
+                                                report.errors.push(format!(
+                                                    "FreeLibrary returned FALSE for {} (0x{:x})",
+                                                    rec.name, rec.handle
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                report.errors.push(format!(
+                                                    "unload {} (0x{:x}): {err}",
+                                                    rec.name, rec.handle
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    report
+                                        .errors
+                                        .push(format!("resolve kernel32.dll!FreeLibrary: {err}"));
+                                    session.loaded_modules.clear();
+                                }
+                            }
+                        }
+
+                        // Step 4: Release recorded remote regions in strict LIFO order.
+                        while let Some(region) = session.regions.pop() {
+                            let base = region.base();
+                            match region.alloc.free() {
+                                Ok(()) => report.freed_regions.push(base),
+                                Err(err) => {
+                                    report
+                                        .errors
+                                        .push(format!("free region 0x{base:x}: {err}"));
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Step 4: Close owned process handle and clear module snapshot registry.
+            // Step 5: Close owned process handle and clear module snapshot registry.
             session.modules.clear();
             session.process_handle = None;
         };
@@ -3736,6 +5095,42 @@ impl SessionManager {
     /// Returns the slice of modules recorded as loaded by the active session.
     pub fn loaded_modules(&self) -> Result<&[LoadedModuleRecord], SessionError> {
         Ok(self.require_active()?.loaded_modules())
+    }
+
+    /// Manually maps a PE32+ x64 DLL image into the active session and optionally runs its
+    /// initializer (`DLL_PROCESS_ATTACH`).
+    pub fn map_image(
+        &mut self,
+        path: &str,
+        pe_bytes: &[u8],
+        opts: MapImageOptions,
+    ) -> Result<MappedModuleInfo, SessionError> {
+        self.require_active_mut()?.map_image(path, pe_bytes, opts)
+    }
+
+    /// Removes and frees a manually mapped image from the active session (invoking
+    /// `DLL_PROCESS_DETACH` first if initialized).
+    pub fn unmap_image<'a>(
+        &mut self,
+        target: impl Into<UnmapTarget<'a>>,
+    ) -> Result<MappedModuleInfo, SessionError> {
+        self.require_active_mut()?.unmap_image(target)
+    }
+
+    /// Removes and frees a manually mapped image from the active session with explicit
+    /// [`UnmapImageOptions`].
+    pub fn unmap_image_with<'a>(
+        &mut self,
+        target: impl Into<UnmapTarget<'a>>,
+        opts: UnmapImageOptions,
+    ) -> Result<MappedModuleInfo, SessionError> {
+        self.require_active_mut()?.unmap_image_with(target, opts)
+    }
+
+    /// Returns metadata snapshots for all manually mapped images currently resident in the active
+    /// session.
+    pub fn mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, SessionError> {
+        Ok(self.require_active()?.mapped_module_infos())
     }
 }
 
@@ -4128,11 +5523,17 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
 
-    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
+    use pe::{
+        DataDirectory, DosHeader, FileHeader, ImportDescriptor, NtHeaders, ORDINAL_FLAG64,
+        OptionalHeader64, RelocBlock, RelocEntry, RelocType, SectionCharacteristics, SectionHeader,
+        TlsDirectory64,
+    };
     use shared::hypercall::{HcMemStatus, MemOpResponse};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, ERROR_NOACCESS, ERROR_PARTIAL_COPY, FILETIME,
-        HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_INVALID_ADDRESS, ERROR_NO_MORE_FILES, ERROR_NOACCESS,
+        ERROR_PARTIAL_COPY, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::MODULEENTRY32W;
     use windows_sys::Win32::System::Memory::{
@@ -4152,16 +5553,19 @@ mod tests {
         ThreadError,
     };
     use crate::sys::kernel::KernelState;
+    use crate::sys::pe_map::{PeMapError, UnresolvedSymbol};
     use crate::sys::process::{ProcessResolveError, ResolvedProcess};
 
     use super::test_backend::{
         ABSENT_BACKEND_PANIC, with_backend, with_backend_and_alloc, with_mock,
     };
     use super::{
-        HIJACK_DATA_OFFSET, HIJACK_DONE_OFFSET, HIJACK_RETVAL_OFFSET, HIJACK_TRAMPOLINE_STUB,
-        InvokeMode, InvokeRequest, LoadedModuleRecord, PAGE_MASK_U64, PAGE_SIZE, PAGE_SIZE_USIZE,
-        SessionBackend, SessionError, SessionLiveness, SessionManager, SessionState, TargetSession,
-        TeardownReport, active_session_pid,
+        DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, HIJACK_DATA_OFFSET, HIJACK_DONE_OFFSET,
+        HIJACK_RETVAL_OFFSET, HIJACK_TRAMPOLINE_STUB, InvokeMode, InvokeRequest,
+        LoadedModuleRecord, MapImageOptions, PAGE_MASK_U64, PAGE_SIZE, PAGE_SIZE_USIZE,
+        SessionBackend, SessionError, SessionLiveness, SessionManager, SessionState,
+        THREE_ARG_ADAPTER_STUB, TargetSession, TeardownReport, ThreeArgInvokeRequest,
+        ThreeArgParamBlock, UnmapImageOptions, UnmapTarget, active_session_pid,
     };
 
     const TARGET_PID: u32 = 4242;
@@ -4363,6 +5767,13 @@ mod tests {
             param: u64,
             tid: u32,
         },
+        ThreeArgInvoke {
+            mode: InvokeMode,
+            target_va: u64,
+            arg1: u64,
+            arg2: u64,
+            arg3: u64,
+        },
         WaitThread {
             handle: usize,
             timeout_ms: u32,
@@ -4409,6 +5820,30 @@ mod tests {
         FailImmediate(HcMemStatus),
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ThreeArgScript {
+        /// Simulate clean return with full 64-bit `RAX = value`, writing `result = value` and
+        /// `completed = 1` into `ThreeArgParamBlock`.
+        Return(u64),
+        /// Simulate unhandled abort (crash/SEH/ExitThread) where the thread exits with
+        /// `exit_code` without reaching the adapter epilogue (`completed` remains `0`).
+        Abort { exit_code: u32 },
+        /// Simulate invocation timeout (remote wait returns `WAIT_TIMEOUT` or hijack never parks),
+        /// leaving `completed = 0`.
+        Timeout,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct RecordedThreeArgCall {
+        mode: InvokeMode,
+        stub_va: u64,
+        param_va: u64,
+        target_va: u64,
+        arg1: u64,
+        arg2: u64,
+        arg3: u64,
+    }
+
     struct MockSessionState {
         last_error: u32,
         alive: bool,
@@ -4441,13 +5876,23 @@ mod tests {
         /// Remote allocations managed by `VirtualAllocEx` / `VirtualFreeEx`.
         next_remote_base: u64,
         remote_regions: HashMap<u64, MockRegion>,
+        /// Optional Win32 error injected on the next `virtual_alloc_ex` call.
+        fail_virtual_alloc: Option<u32>,
+        /// Optional Win32 error injected on the Nth `virtual_protect_ex` call (1-based countdown).
+        fail_virtual_protect_countdown: Option<(usize, u32)>,
         /// Thread control state.
         suspend_count: u32,
+        last_opened_tid: u32,
         thread_context: AlignedContext,
         next_remote_tid: u32,
         next_remote_thread_handle: usize,
+        fail_create_remote_thread: Option<u32>,
         remote_thread_wait_override: VecDeque<Result<u32, u32>>,
         remote_thread_exit_override: VecDeque<u32>,
+        /// Scripted outcomes & captured calls for `THREE_ARG_ADAPTER_STUB` invocations.
+        three_arg_plan: VecDeque<ThreeArgScript>,
+        three_arg_calls: Vec<RecordedThreeArgCall>,
+        hijack_pending_three_arg: Option<(u64, ThreeArgScript)>,
         /// Simulated DLL loads keyed by lowercase basename -> assigned base address.
         load_library_next_base: u64,
         /// Whether `LoadLibraryW` should add the loaded DLL to `self.modules`.
@@ -4520,7 +5965,10 @@ mod tests {
                 panic_on_read_countdown: None,
                 next_remote_base: 0x0000_0200_0010_0000,
                 remote_regions: HashMap::new(),
+                fail_virtual_alloc: None,
+                fail_virtual_protect_countdown: None,
                 suspend_count: 0,
+                last_opened_tid: 0,
                 thread_context: {
                     let mut ctx = AlignedContext::full();
                     ctx.Rip = 0x0000_7FF6_1000_1111;
@@ -4537,8 +5985,12 @@ mod tests {
                 },
                 next_remote_tid: 9001,
                 next_remote_thread_handle: 0x6000,
+                fail_create_remote_thread: None,
                 remote_thread_wait_override: VecDeque::new(),
                 remote_thread_exit_override: VecDeque::new(),
+                three_arg_plan: VecDeque::new(),
+                three_arg_calls: Vec::new(),
+                hijack_pending_three_arg: None,
                 load_library_next_base: 0x0000_7FF9_1000_0000,
                 load_library_updates_snapshot: true,
                 load_library_force_null: false,
@@ -4601,16 +6053,36 @@ mod tests {
             }
         }
 
-        fn read_mock_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
-            let st = self.state.borrow();
+        fn read_bytes_from_pages(
+            pages: &BTreeMap<u64, [u8; PAGE_SIZE_USIZE]>,
+            addr: u64,
+            len: usize,
+        ) -> Vec<u8> {
             let mut out = vec![0u8; len];
             for (i, slot) in out.iter_mut().enumerate() {
                 let va = addr + i as u64;
                 let page_va = va & !PAGE_MASK_U64;
                 let off = (va & PAGE_MASK_U64) as usize;
-                *slot = st.pages.get(&page_va).map_or(0, |p| p[off]);
+                *slot = pages.get(&page_va).map_or(0, |p| p[off]);
             }
             out
+        }
+
+        fn is_three_arg_stub(
+            pages: &BTreeMap<u64, [u8; PAGE_SIZE_USIZE]>,
+            va: u64,
+        ) -> bool {
+            let page_va = va & !PAGE_MASK_U64;
+            let off = (va & PAGE_MASK_U64) as usize;
+            let Some(page) = pages.get(&page_va) else {
+                return false;
+            };
+            page.get(off..off + THREE_ARG_ADAPTER_STUB.len()) == Some(&THREE_ARG_ADAPTER_STUB[..])
+        }
+
+        fn read_mock_bytes(&self, addr: u64, len: usize) -> Vec<u8> {
+            let st = self.state.borrow();
+            Self::read_bytes_from_pages(&st.pages, addr, len)
         }
 
         fn read_wide_string_from_pages(
@@ -4764,12 +6236,46 @@ mod tests {
             protect: u32,
         ) -> Result<u64, u32> {
             let mut st = self.state.borrow_mut();
+            if let Some(err) = st.fail_virtual_alloc {
+                return Err(err);
+            }
             let rounded = size.next_multiple_of(PAGE_SIZE_USIZE);
+            let rounded_u64 = rounded as u64;
+            let overlaps_existing = |st: &MockSessionState, cand_base: u64, len: u64| -> bool {
+                let Some(cand_end) = cand_base.checked_add(len) else {
+                    return true;
+                };
+                if st.remote_regions.iter().any(|(&reg_base, reg)| {
+                    let reg_len = reg.size.next_multiple_of(PAGE_SIZE_USIZE) as u64;
+                    let reg_end = reg_base.saturating_add(reg_len);
+                    cand_base < reg_end && reg_base < cand_end
+                }) {
+                    return true;
+                }
+                if st.modules.iter().any(|m| {
+                    let m_len = (m.size as usize).next_multiple_of(PAGE_SIZE_USIZE) as u64;
+                    let m_end = m.base.saturating_add(m_len);
+                    m.base != 0 && cand_base < m_end && m.base < cand_end
+                }) {
+                    return true;
+                }
+                st.pages.range(cand_base..cand_end).next().is_some()
+                    || st.paged_out.range(cand_base..cand_end).next().is_some()
+            };
+
             let base = if address != 0 {
-                address & !PAGE_MASK_U64
+                let cand = address & !PAGE_MASK_U64;
+                if overlaps_existing(&st, cand, rounded_u64) {
+                    return Err(ERROR_INVALID_ADDRESS);
+                }
+                cand
             } else {
-                let b = st.next_remote_base;
-                st.next_remote_base = b.wrapping_add(rounded as u64 + 0x10000);
+                let mut b = st.next_remote_base;
+                let stride = rounded_u64.next_multiple_of(0x1_0000);
+                while overlaps_existing(&st, b, rounded_u64) {
+                    b = b.wrapping_add(stride + 0x1_0000);
+                }
+                st.next_remote_base = b.wrapping_add(stride + 0x1_0000);
                 b
             };
             // Faithfully model Windows `VirtualAllocEx(..., MEM_COMMIT | MEM_RESERVE, ...)`:
@@ -4804,6 +6310,14 @@ mod tests {
                 size,
                 new_protect,
             });
+            if let Some((rem, err)) = st.fail_virtual_protect_countdown.as_mut() {
+                if *rem <= 1 {
+                    let code = *err;
+                    st.fail_virtual_protect_countdown = None;
+                    return Err(code);
+                }
+                *rem -= 1;
+            }
             // Locate owning region covering `address`.
             let found = st
                 .remote_regions
@@ -5030,6 +6544,7 @@ mod tests {
             tid: u32,
         ) -> Result<HANDLE, u32> {
             let mut st = self.state.borrow_mut();
+            st.last_opened_tid = tid;
             st.events.push(SessionEvent::OpenThread { tid });
             Ok(FAKE_HIJACK_THREAD)
         }
@@ -5096,8 +6611,60 @@ mod tests {
             if st.remote_regions.contains_key(&ctx.Rip) {
                 st.hijack_active_data_va = Some(ctx.Rip + HIJACK_DATA_OFFSET);
                 st.hijack_poll_count = 0;
+                if Self::is_three_arg_stub(&st.pages, ctx.Rax) {
+                    let stub_va = ctx.Rax;
+                    let param_va = ctx.Rcx;
+                    // Verify 2-page W^X invariants on the 3-arg adapter region.
+                    let reg = st
+                        .remote_regions
+                        .get(&stub_va)
+                        .expect("3-arg adapter stub must be a tracked remote region");
+                    assert_eq!(reg.protect_for_page(stub_va), PAGE_EXECUTE_READ);
+                    assert_eq!(reg.protect_for_page(param_va), PAGE_READWRITE);
+
+                    let raw = Self::read_bytes_from_pages(
+                        &st.pages,
+                        param_va,
+                        ThreeArgParamBlock::SIZE,
+                    );
+                    let block = ThreeArgParamBlock::from_le_bytes(
+                        raw.as_slice()
+                            .try_into()
+                            .expect("ThreeArgParamBlock::SIZE bytes"),
+                    );
+                    assert_eq!(block.completed, 0);
+                    assert_eq!(block.result, 0);
+
+                    let mode = InvokeMode::ThreadHijack {
+                        tid: st.last_opened_tid,
+                    };
+                    st.three_arg_calls.push(RecordedThreeArgCall {
+                        mode,
+                        stub_va,
+                        param_va,
+                        target_va: block.target_va,
+                        arg1: block.arg1,
+                        arg2: block.arg2,
+                        arg3: block.arg3,
+                    });
+                    st.events.push(SessionEvent::ThreeArgInvoke {
+                        mode,
+                        target_va: block.target_va,
+                        arg1: block.arg1,
+                        arg2: block.arg2,
+                        arg3: block.arg3,
+                    });
+                    let script = st
+                        .three_arg_plan
+                        .pop_front()
+                        .unwrap_or(ThreeArgScript::Return(1));
+                    st.hijack_pending_three_arg = Some((param_va, script));
+                } else {
+                    st.hijack_pending_three_arg = None;
+                }
             } else {
                 st.hijack_active_data_va = None;
+                st.hijack_pending_three_arg = None;
             }
             st.thread_context = *ctx;
             Ok(())
@@ -5112,6 +6679,9 @@ mod tests {
             _creation_flags: u32,
         ) -> Result<(HANDLE, u32), u32> {
             let mut st = self.state.borrow_mut();
+            if let Some(err) = st.fail_create_remote_thread.take() {
+                return Err(err);
+            }
             let tid = st.next_remote_tid;
             st.next_remote_tid += 1;
             let raw_handle = st.next_remote_thread_handle;
@@ -5125,7 +6695,8 @@ mod tests {
                 tid,
             });
 
-            // Simulate standard loader entry points (`LoadLibraryW` and `FreeLibrary`).
+            // Simulate standard loader entry points (`LoadLibraryW` and `FreeLibrary`) and the
+            // 2-page W^X 3-argument adapter stub (`THREE_ARG_ADAPTER_STUB`).
             if start_address == KERNEL32_BASE + u64::from(LOAD_LIBRARY_W_RVA) {
                 let path = Self::read_wide_string_from_pages(&st.pages, parameter);
                 st.loaded_wide_paths.push(path.clone());
@@ -5156,6 +6727,61 @@ mod tests {
                 } else {
                     st.modules.retain(|m| m.base != parameter);
                     st.remote_thread_exit_override.push_back(1);
+                }
+            } else if Self::is_three_arg_stub(&st.pages, start_address) {
+                // Verify 2-page W^X invariants on the 3-arg adapter region.
+                let reg = st
+                    .remote_regions
+                    .get(&start_address)
+                    .expect("3-arg adapter stub must be a tracked remote region");
+                assert_eq!(reg.protect_for_page(start_address), PAGE_EXECUTE_READ);
+                assert_eq!(reg.protect_for_page(parameter), PAGE_READWRITE);
+
+                let raw = Self::read_bytes_from_pages(&st.pages, parameter, ThreeArgParamBlock::SIZE);
+                let mut block = ThreeArgParamBlock::from_le_bytes(
+                    raw.as_slice()
+                        .try_into()
+                        .expect("ThreeArgParamBlock::SIZE bytes"),
+                );
+                assert_eq!(block.completed, 0);
+                assert_eq!(block.result, 0);
+
+                st.three_arg_calls.push(RecordedThreeArgCall {
+                    mode: InvokeMode::RemoteThread,
+                    stub_va: start_address,
+                    param_va: parameter,
+                    target_va: block.target_va,
+                    arg1: block.arg1,
+                    arg2: block.arg2,
+                    arg3: block.arg3,
+                });
+                st.events.push(SessionEvent::ThreeArgInvoke {
+                    mode: InvokeMode::RemoteThread,
+                    target_va: block.target_va,
+                    arg1: block.arg1,
+                    arg2: block.arg2,
+                    arg3: block.arg3,
+                });
+
+                match st
+                    .three_arg_plan
+                    .pop_front()
+                    .unwrap_or(ThreeArgScript::Return(1))
+                {
+                    ThreeArgScript::Return(val) => {
+                        block.completed = 1;
+                        block.result = val;
+                        Self::map_bytes_into(&mut st.pages, parameter, &block.to_le_bytes());
+                        st.remote_thread_exit_override.push_back(val as u32);
+                    }
+                    ThreeArgScript::Abort { exit_code } => {
+                        // Leave `completed == 0` in the parameter block to simulate crash/abort.
+                        st.remote_thread_exit_override.push_back(exit_code);
+                    }
+                    ThreeArgScript::Timeout => {
+                        // Leave `completed == 0` and return `WAIT_TIMEOUT` from wait.
+                        st.remote_thread_wait_override.push_back(Ok(WAIT_TIMEOUT));
+                    }
                 }
             }
 
@@ -5246,7 +6872,40 @@ mod tests {
                 && out.len() == 16
             {
                 st.hijack_poll_count += 1;
-                if let Some((trigger_poll, retval)) = st.hijack_complete_on_poll
+                if let Some((param_va, script)) = st.hijack_pending_three_arg {
+                    match script {
+                        ThreeArgScript::Return(val) => {
+                            let raw = Self::read_bytes_from_pages(
+                                &st.pages,
+                                param_va,
+                                ThreeArgParamBlock::SIZE,
+                            );
+                            let mut pblock = ThreeArgParamBlock::from_le_bytes(
+                                raw.as_slice()
+                                    .try_into()
+                                    .expect("ThreeArgParamBlock::SIZE bytes"),
+                            );
+                            pblock.completed = 1;
+                            pblock.result = val;
+                            Self::map_bytes_into(&mut st.pages, param_va, &pblock.to_le_bytes());
+
+                            let mut block = [0u8; 16];
+                            block[0..8].copy_from_slice(&1u64.to_le_bytes());
+                            block[8..16].copy_from_slice(&val.to_le_bytes());
+                            Self::map_bytes_into(&mut st.pages, data_va, &block);
+                        }
+                        ThreeArgScript::Abort { exit_code } => {
+                            // Leave `completed == 0` in `ThreeArgParamBlock` while parking hijack.
+                            let mut block = [0u8; 16];
+                            block[0..8].copy_from_slice(&1u64.to_le_bytes());
+                            block[8..16].copy_from_slice(&u64::from(exit_code).to_le_bytes());
+                            Self::map_bytes_into(&mut st.pages, data_va, &block);
+                        }
+                        ThreeArgScript::Timeout => {
+                            // Never set `done = 1` or `completed = 1`.
+                        }
+                    }
+                } else if let Some((trigger_poll, retval)) = st.hijack_complete_on_poll
                     && st.hijack_poll_count >= trigger_poll
                 {
                     let mut block = [0u8; 16];
@@ -6197,6 +7856,7 @@ mod tests {
                     tainted: false,
                     skipped_tainted: false,
                     thread_restored: true,
+                    mapped_modules: Vec::new(),
                     unloaded_modules: vec![gamma.clone(), alpha.clone()],
                     freed_regions: vec![r2, r1],
                     errors: Vec::new(),
@@ -6318,6 +7978,7 @@ mod tests {
                     tainted: false,
                     skipped_tainted: false,
                     thread_restored: false,
+                    mapped_modules: Vec::new(),
                     unloaded_modules: Vec::new(),
                     freed_regions: Vec::new(),
                     errors: Vec::new(),
@@ -6693,6 +8354,7 @@ mod tests {
                     tainted: true,
                     skipped_tainted: true,
                     thread_restored: true,
+                    mapped_modules: Vec::new(),
                     unloaded_modules: Vec::new(),
                     freed_regions: Vec::new(),
                     errors: Vec::new(),
@@ -8490,5 +10152,2077 @@ mod tests {
             let _ = session.close();
         });
         assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    // ------------------------------------------------------------------------
+    // Manual image-residency bookkeeping tests (map_image / unmap_image / close)
+    // ------------------------------------------------------------------------
+
+    const TEST_MAP_PREF_BASE: u64 = 0x0000_0001_8000_0000;
+    const TEST_DEP_PREF_BASE: u64 = 0x0000_0001_9000_0000;
+    const TEST_RX_CODE: u32 = SectionCharacteristics::CNT_CODE
+        | SectionCharacteristics::MEM_EXECUTE
+        | SectionCharacteristics::MEM_READ;
+    const TEST_RO_DATA: u32 =
+        SectionCharacteristics::CNT_INIT_DATA | SectionCharacteristics::MEM_READ;
+    const TEST_RW_DATA: u32 = SectionCharacteristics::CNT_INIT_DATA
+        | SectionCharacteristics::MEM_READ
+        | SectionCharacteristics::MEM_WRITE;
+    const TEST_RELOC_SCN: u32 = SectionCharacteristics::CNT_INIT_DATA
+        | SectionCharacteristics::MEM_READ
+        | SectionCharacteristics::MEM_DISCARDABLE;
+
+    fn write_u64_le_test(buf: &mut [u8], off: usize, v: u64) {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn read_u64_le_test(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(buf[off..off + 8].try_into().expect("8-byte u64"))
+    }
+
+    fn short_sec_name(name: &[u8]) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        let n = name.len().min(8);
+        out[..n].copy_from_slice(&name[..n]);
+        out
+    }
+
+    fn align_up_u32(v: u32, align: u32) -> u32 {
+        let mask = align - 1;
+        (v + mask) & !mask
+    }
+
+    struct DiskSectionSpec {
+        name: [u8; 8],
+        va: u32,
+        virtual_size: u32,
+        characteristics: u32,
+        data: Vec<u8>,
+    }
+
+    struct DiskDllBuilder {
+        characteristics: u16,
+        preferred_base: u64,
+        entry_point_rva: u32,
+        data_dirs: [DataDirectory; DataDirectory::COUNT],
+        sections: Vec<DiskSectionSpec>,
+    }
+
+    impl DiskDllBuilder {
+        fn new(preferred_base: u64) -> Self {
+            Self {
+                characteristics: FileHeader::CHAR_DLL | FileHeader::CHAR_EXECUTABLE_IMAGE,
+                preferred_base,
+                entry_point_rva: 0x1000,
+                data_dirs: [DataDirectory::default(); DataDirectory::COUNT],
+                sections: Vec::new(),
+            }
+        }
+
+        fn add_section(
+            &mut self,
+            name: &[u8],
+            va: u32,
+            virtual_size: u32,
+            characteristics: u32,
+            data: Vec<u8>,
+        ) -> &mut Self {
+            self.sections.push(DiskSectionSpec {
+                name: short_sec_name(name),
+                va,
+                virtual_size,
+                characteristics,
+                data,
+            });
+            self
+        }
+
+        fn set_dir(&mut self, index: usize, rva: u32, size: u32) -> &mut Self {
+            self.data_dirs[index] = DataDirectory {
+                virtual_address: rva,
+                size,
+            };
+            self
+        }
+
+        fn build(&self) -> Vec<u8> {
+            let lfanew: usize = 0x80;
+            let opt_size: u16 = size_of::<OptionalHeader64>() as u16;
+            let file_align: u32 = 0x200;
+            let sec_align: u32 = 0x1000;
+            let size_of_headers: u32 = 0x400;
+
+            let mut file_cursor = size_of_headers;
+            let mut max_va_end = size_of_headers;
+            let mut max_file_end = size_of_headers as usize;
+            let mut headers = Vec::with_capacity(self.sections.len());
+            let mut placements: Vec<(usize, &[u8])> = Vec::new();
+
+            for sec in &self.sections {
+                let raw_size = if sec.data.is_empty() {
+                    0
+                } else {
+                    align_up_u32(sec.data.len() as u32, file_align)
+                };
+                let raw_ptr = if raw_size == 0 {
+                    0
+                } else {
+                    let p = file_cursor;
+                    file_cursor += raw_size;
+                    p
+                };
+                if raw_size > 0 {
+                    max_file_end = max_file_end.max((raw_ptr + raw_size) as usize);
+                    placements.push((raw_ptr as usize, &sec.data));
+                }
+                let span = if sec.virtual_size != 0 {
+                    sec.virtual_size
+                } else {
+                    raw_size
+                };
+                max_va_end = max_va_end.max(sec.va + span);
+                headers.push(SectionHeader {
+                    short_name: sec.name,
+                    virtual_size: sec.virtual_size,
+                    virtual_address: sec.va,
+                    size_of_raw_data: raw_size,
+                    pointer_to_raw_data: raw_ptr,
+                    pointer_to_relocations: 0,
+                    pointer_to_linenumbers: 0,
+                    number_of_relocations: 0,
+                    number_of_linenumbers: 0,
+                    characteristics: SectionCharacteristics(sec.characteristics),
+                });
+            }
+
+            let size_of_image = align_up_u32(max_va_end, sec_align);
+            let mut buf = vec![0u8; max_file_end];
+
+            write_u16_le(&mut buf, 0x00, DosHeader::DOS_MAGIC);
+            write_i32_le(&mut buf, 0x3C, lfanew as i32);
+
+            write_u32_le(&mut buf, lfanew, NtHeaders::NT_SIGNATURE);
+            write_u16_le(&mut buf, lfanew + 0x04, FileHeader::MACHINE_X64);
+            write_u16_le(&mut buf, lfanew + 0x06, headers.len() as u16);
+            write_u16_le(&mut buf, lfanew + 0x14, opt_size);
+            write_u16_le(&mut buf, lfanew + 0x16, self.characteristics);
+
+            let opt = lfanew + NtHeaders::OPTIONAL_HEADER_OFFSET;
+            write_u16_le(&mut buf, opt, OptionalHeader64::HDR64_MAGIC);
+            write_u32_le(&mut buf, opt + 0x10, self.entry_point_rva);
+            write_u32_le(&mut buf, opt + 0x14, 0x1000);
+            write_u64_le_test(&mut buf, opt + 0x18, self.preferred_base);
+            write_u32_le(&mut buf, opt + 0x20, sec_align);
+            write_u32_le(&mut buf, opt + 0x24, file_align);
+            write_u32_le(&mut buf, opt + 0x38, size_of_image);
+            write_u32_le(&mut buf, opt + 0x3C, size_of_headers);
+            write_u16_le(&mut buf, opt + 0x44, 3);
+            write_u16_le(&mut buf, opt + 0x46, 0x0160);
+            write_u32_le(&mut buf, opt + 0x6C, DataDirectory::COUNT as u32);
+
+            for (i, dir) in self.data_dirs.iter().enumerate() {
+                let off = opt + OptionalHeader64::FIXED_SIZE + i * 8;
+                write_u32_le(&mut buf, off, dir.virtual_address);
+                write_u32_le(&mut buf, off + 4, dir.size);
+            }
+
+            let sec_table = opt + usize::from(opt_size);
+            for (i, sh) in headers.iter().enumerate() {
+                let off = sec_table + i * SectionHeader::SIZE;
+                buf[off..off + 8].copy_from_slice(&sh.short_name);
+                write_u32_le(&mut buf, off + 0x08, sh.virtual_size);
+                write_u32_le(&mut buf, off + 0x0C, sh.virtual_address);
+                write_u32_le(&mut buf, off + 0x10, sh.size_of_raw_data);
+                write_u32_le(&mut buf, off + 0x14, sh.pointer_to_raw_data);
+                write_u32_le(&mut buf, off + 0x24, sh.characteristics.0);
+            }
+
+            for (off, data) in placements {
+                buf[off..off + data.len()].copy_from_slice(data);
+            }
+            buf
+        }
+    }
+
+    fn encode_test_reloc_block(page_rva: u32, offsets: &[u16]) -> Vec<u8> {
+        let mut entries: Vec<RelocEntry> = offsets
+            .iter()
+            .map(|&off| RelocEntry::new(RelocType::Dir64, off))
+            .collect();
+        if entries.len() % 2 != 0 {
+            entries.push(RelocEntry::new(RelocType::Absolute, 0));
+        }
+        let block_size = (RelocBlock::SIZE + entries.len() * 2) as u32;
+        let mut out = Vec::with_capacity(block_size as usize);
+        out.extend_from_slice(&page_rva.to_le_bytes());
+        out.extend_from_slice(&block_size.to_le_bytes());
+        for e in entries {
+            out.extend_from_slice(&e.raw().to_le_bytes());
+        }
+        out
+    }
+
+    fn write_test_import_desc(buf: &mut [u8], off: usize, desc: ImportDescriptor) {
+        write_u32_le(buf, off, desc.original_first_thunk);
+        write_u32_le(buf, off + 0x04, desc.time_date_stamp);
+        write_u32_le(buf, off + 0x08, desc.forwarder_chain);
+        write_u32_le(buf, off + 0x0C, desc.name);
+        write_u32_le(buf, off + 0x10, desc.first_thunk);
+    }
+
+    /// Builds a valid disk-layout PE32+ x64 DLL with an export directory at `.rdata` (`0x2000`).
+    fn build_exporting_disk_dll(
+        preferred_base: u64,
+        exports: &[(&[u8], ExportSpec<'_>)],
+    ) -> Vec<u8> {
+        let mut rdata = vec![0u8; 0x800];
+        let exp_dir_rva = 0x2000usize;
+        let exp_dir_size = 0x800usize;
+
+        if !exports.is_empty() {
+            let count = exports.len();
+            let funcs_off = 0x40usize;
+            let names_off = funcs_off + count * 4;
+            let ords_off = names_off + count * 4;
+            let mut str_off = ords_off + count * 2;
+
+            write_u32_le(&mut rdata, 0x10, 1); // Base = 1
+            write_u32_le(&mut rdata, 0x14, count as u32);
+            write_u32_le(&mut rdata, 0x18, count as u32);
+            write_u32_le(&mut rdata, 0x1C, (exp_dir_rva + funcs_off) as u32);
+            write_u32_le(&mut rdata, 0x20, (exp_dir_rva + names_off) as u32);
+            write_u32_le(&mut rdata, 0x24, (exp_dir_rva + ords_off) as u32);
+
+            for (idx, (name, spec)) in exports.iter().enumerate() {
+                let func_rva = match spec {
+                    ExportSpec::Direct(rva) => *rva,
+                    ExportSpec::Forwarded(fwd) => {
+                        let rva = (exp_dir_rva + str_off) as u32;
+                        rdata[str_off..str_off + fwd.len()].copy_from_slice(fwd);
+                        rdata[str_off + fwd.len()] = 0;
+                        str_off += fwd.len() + 1;
+                        rva
+                    }
+                };
+                write_u32_le(&mut rdata, funcs_off + idx * 4, func_rva);
+
+                let name_rva = (exp_dir_rva + str_off) as u32;
+                rdata[str_off..str_off + name.len()].copy_from_slice(name);
+                rdata[str_off + name.len()] = 0;
+                str_off += name.len() + 1;
+
+                write_u32_le(&mut rdata, names_off + idx * 4, name_rva);
+                write_u16_le(&mut rdata, ords_off + idx * 2, idx as u16);
+            }
+        }
+
+        let mut b = DiskDllBuilder::new(preferred_base);
+        b.add_section(b".text", 0x1000, 0x100, TEST_RX_CODE, vec![0xC3; 0x100]);
+        b.add_section(b".rdata", 0x2000, 0x800, TEST_RO_DATA, rdata);
+        if !exports.is_empty() {
+            b.set_dir(
+                DataDirectory::EXPORT_INDEX,
+                exp_dir_rva as u32,
+                exp_dir_size as u32,
+            );
+        }
+        b.build()
+    }
+
+    enum TestImportSym<'a> {
+        Name(&'a [u8]),
+        Ordinal(u16),
+    }
+
+    /// Builds a realistic disk-layout PE32+ x64 DLL with:
+    /// - `.text` at `0x1000` (RX), entry at `0x1000`, TLS callback at `0x1020`
+    /// - `.rdata` at `0x2000` (RO): import descriptors + ILTs + strings + TLS directory/callbacks
+    /// - unmapped 4 KiB gap at `0x3000` (`PAGE_NOACCESS`)
+    /// - `.data` at `0x4000` (RW): global relocated ptr at `+0x00`, TLS index at `+0x08`, IAT at `+0x100`
+    /// - `.reloc` at `0x5000` (RO discardable): 4 `DIR64` fixups (data ptr, TLS index VA, TLS cb table VA, TLS cb VA)
+    fn build_rich_disk_dll(
+        preferred_base: u64,
+        imports: &[(&[u8], &[TestImportSym<'_>])],
+        relocs_stripped: bool,
+    ) -> Vec<u8> {
+        let mut text = vec![0x90u8; 0x80];
+        text[0x00] = 0xB8; // mov eax, 1; ret (DllMain stub — must NEVER execute)
+        text[0x01..0x05].copy_from_slice(&1u32.to_le_bytes());
+        text[0x05] = 0xC3;
+        text[0x20] = 0xC3; // TLS callback stub — must NEVER execute
+
+        let rdata_rva: u32 = 0x2000;
+        let data_rva: u32 = 0x4000;
+        let reloc_rva: u32 = 0x5000;
+        let mut rdata = vec![0u8; 0x600];
+        let mut data = vec![0u8; 0x300];
+
+        // Relocatable 64-bit pointer at `.data + 0x00` initially targeting `preferred_base + 0x1000`.
+        write_u64_le_test(&mut data, 0x00, preferred_base + 0x1000);
+
+        // TLS directory at `.rdata + 0x400` and callback table at `.rdata + 0x440`.
+        let tls_dir_off = 0x400usize;
+        let tls_cbs_off = 0x440usize;
+        write_u64_le_test(&mut rdata, tls_dir_off + 0x10, preferred_base + u64::from(data_rva) + 0x08);
+        write_u64_le_test(
+            &mut rdata,
+            tls_dir_off + 0x18,
+            preferred_base + u64::from(rdata_rva) + tls_cbs_off as u64,
+        );
+        write_u64_le_test(&mut rdata, tls_cbs_off, preferred_base + 0x1020);
+        write_u64_le_test(&mut rdata, tls_cbs_off + 8, 0);
+
+        // Import descriptors at `.rdata + 0x00`, ILTs at `+0x100`, strings at `+0x200`, IATs at `.data + 0x100`.
+        let mut ilt_cursor = 0x100usize;
+        let mut str_cursor = 0x200usize;
+        let mut iat_cursor = 0x100usize;
+        let imp_dir_size = ((imports.len() + 1) * ImportDescriptor::SIZE) as u32;
+
+        for (idx, (dll_name, syms)) in imports.iter().enumerate() {
+            let name_rva = rdata_rva + str_cursor as u32;
+            rdata[str_cursor..str_cursor + dll_name.len()].copy_from_slice(dll_name);
+            rdata[str_cursor + dll_name.len()] = 0;
+            str_cursor += dll_name.len() + 1;
+
+            let ilt_rva = rdata_rva + ilt_cursor as u32;
+            let iat_rva = data_rva + iat_cursor as u32;
+
+            for sym in *syms {
+                let raw_thunk = match sym {
+                    TestImportSym::Ordinal(ord) => ORDINAL_FLAG64 | u64::from(*ord),
+                    TestImportSym::Name(sym_name) => {
+                        let hn_rva = rdata_rva + str_cursor as u32;
+                        write_u16_le(&mut rdata, str_cursor, 0);
+                        str_cursor += 2;
+                        rdata[str_cursor..str_cursor + sym_name.len()].copy_from_slice(sym_name);
+                        rdata[str_cursor + sym_name.len()] = 0;
+                        str_cursor += sym_name.len() + 1;
+                        if str_cursor % 2 != 0 {
+                            str_cursor += 1;
+                        }
+                        u64::from(hn_rva)
+                    }
+                };
+                write_u64_le_test(&mut rdata, ilt_cursor, raw_thunk);
+                write_u64_le_test(&mut data, iat_cursor, raw_thunk);
+                ilt_cursor += 8;
+                iat_cursor += 8;
+            }
+            // Terminating null thunk for both ILT and IAT.
+            ilt_cursor += 8;
+            iat_cursor += 8;
+
+            write_test_import_desc(
+                &mut rdata,
+                idx * ImportDescriptor::SIZE,
+                ImportDescriptor {
+                    original_first_thunk: ilt_rva,
+                    time_date_stamp: 0,
+                    forwarder_chain: 0,
+                    name: name_rva,
+                    first_thunk: iat_rva,
+                },
+            );
+        }
+
+        let mut reloc_bytes = Vec::new();
+        reloc_bytes.extend_from_slice(&encode_test_reloc_block(
+            rdata_rva,
+            &[
+                (tls_dir_off + 0x10) as u16,
+                (tls_dir_off + 0x18) as u16,
+                tls_cbs_off as u16,
+            ],
+        ));
+        reloc_bytes.extend_from_slice(&encode_test_reloc_block(data_rva, &[0x00]));
+        let reloc_size = reloc_bytes.len() as u32;
+
+        let mut b = DiskDllBuilder::new(preferred_base);
+        if relocs_stripped {
+            b.characteristics |= FileHeader::CHAR_RELOCS_STRIPPED;
+        }
+        b.add_section(b".text", 0x1000, 0x80, TEST_RX_CODE, text);
+        b.add_section(b".rdata", rdata_rva, 0x600, TEST_RO_DATA, rdata);
+        // Deliberate unmapped gap at 0x3000 -> must become PAGE_NOACCESS!
+        b.add_section(b".data", data_rva, 0x300, TEST_RW_DATA, data);
+        if !relocs_stripped {
+            b.add_section(b".reloc", reloc_rva, reloc_size, TEST_RELOC_SCN, reloc_bytes);
+            b.set_dir(DataDirectory::BASERELOC_INDEX, reloc_rva, reloc_size);
+        }
+        if !imports.is_empty() {
+            b.set_dir(DataDirectory::IMPORT_INDEX, rdata_rva, imp_dir_size);
+        }
+        b.set_dir(
+            DataDirectory::TLS_INDEX,
+            rdata_rva + tls_dir_off as u32,
+            TlsDirectory64::SIZE as u32,
+        );
+        b.build()
+    }
+
+    #[test]
+    fn map_image_writes_bytes_sets_protections_resolves_imports_and_tracks_record() {
+        let kernel = test_kernel();
+        let alloc_model = SyntheticModel::new();
+        let mock = MockSessionBackend::new_default();
+
+        // Build `dep.dll` (manually mapped dependency exporting by name, ordinal, and chained forwarder)
+        // and `app.dll` (importing from both OS-loaded `kernel32.dll` and manually mapped `dep.dll`).
+        let dep_bytes = build_exporting_disk_dll(
+            TEST_DEP_PREF_BASE,
+            &[
+                (b"DepAdd", ExportSpec::Direct(0x1010)),
+                (b"DepOrd", ExportSpec::Direct(0x1030)),
+                (b"DepFwd", ExportSpec::Forwarded(b"KERNEL32.ForwardedFn")),
+            ],
+        );
+        let app_bytes = build_rich_disk_dll(
+            TEST_MAP_PREF_BASE,
+            &[
+                (
+                    b"KERNEL32.DLL",
+                    &[
+                        TestImportSym::Name(b"LoadLibraryW"),
+                        TestImportSym::Name(b"ForwardedFn"),
+                    ],
+                ),
+                (
+                    b"dep.dll",
+                    &[
+                        TestImportSym::Name(b"DepAdd"),
+                        TestImportSym::Ordinal(2),
+                        TestImportSym::Name(b"DepFwd"),
+                    ],
+                ),
+            ],
+            false,
+        );
+
+        with_backend_and_alloc(Rc::new(mock.clone()), alloc_model.clone(), || {
+            let mut mgr = SessionManager::new();
+            let _ = mgr.open(&kernel, TARGET_PID).expect("open session");
+
+            let dep_info = mgr
+                .map_image("C:\\diag\\dep.dll", &dep_bytes, MapImageOptions::no_entry())
+                .expect("map dep.dll");
+            assert_eq!(dep_info.base, TEST_DEP_PREF_BASE);
+            assert_eq!(dep_info.name, "dep.dll");
+            assert_eq!(dep_info.path, "C:\\diag\\dep.dll");
+            assert!(!dep_info.attached);
+            assert_eq!(dep_info.entry_result, None);
+
+            // Clear events to measure `app.dll` mapping behavior & dump cache efficiency cleanly.
+            mock.state.borrow_mut().events.clear();
+            let app_info = mgr
+                .map_image("C:\\diag\\app.dll", &app_bytes, MapImageOptions::no_entry())
+                .expect("map app.dll");
+
+            assert_eq!(app_info.path, "C:\\diag\\app.dll");
+            assert_eq!(app_info.name, "app.dll");
+            assert_eq!(app_info.base, TEST_MAP_PREF_BASE);
+            assert_eq!(app_info.preferred_base, TEST_MAP_PREF_BASE);
+            assert_eq!(app_info.size, 0x6000);
+            assert_eq!(app_info.alloc_size, 0x6000);
+            assert_eq!(app_info.entry_rva, 0x1000);
+            assert_eq!(app_info.entry_va, Some(TEST_MAP_PREF_BASE + 0x1000));
+            assert_eq!(app_info.tls_callbacks, vec![TEST_MAP_PREF_BASE + 0x1020]);
+            assert_eq!(app_info.reloc_count, 0);
+            assert_eq!(app_info.import_count, 5);
+            assert!(!app_info.attached);
+            assert_eq!(app_info.entry_result, None);
+
+            // Bookkeeping snapshots via both `SessionManager` and `TargetSession`.
+            let status = mgr.status().expect("status");
+            assert_eq!(status.mapped_module_count, 2);
+            assert_eq!(status.loaded_module_count, 0);
+            assert_eq!(status.region_count, 0);
+            assert_eq!(
+                mgr.mapped_modules().expect("mapped_modules"),
+                vec![dep_info.clone(), app_info.clone()]
+            );
+
+            // Verify ZERO remote code execution occurred (no remote thread or thread hijack).
+            let events = mock.state.borrow().events.clone();
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                SessionEvent::CreateRemoteThread { .. }
+                    | SessionEvent::OpenThread { .. }
+                    | SessionEvent::SetThreadContext { .. }
+            )));
+
+            // Verify per-call module dump cache: `KERNEL32_BASE` header was probed only once even
+            // though `app.dll` resolved 3 exports traversing `kernel32.dll`.
+            let k32_hdr_reads = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::MemRead {
+                            addr,
+                            len: PAGE_SIZE_USIZE,
+                            ..
+                        } if *addr == KERNEL32_BASE
+                    )
+                })
+                .count();
+            assert_eq!(k32_hdr_reads, 1, "kernel32.dll must be dumped once per map_image call");
+
+            // Verify written bytes: headers, `.text`, and all 5 patched IAT slots.
+            let hdr_bytes = mock.read_mock_bytes(app_info.base, 0x100);
+            assert_eq!(&hdr_bytes[0..2], b"MZ");
+            assert_eq!(
+                read_u64_le_test(&hdr_bytes, 0x80 + 0x18 + 0x18),
+                TEST_MAP_PREF_BASE
+            );
+            let text_bytes = mock.read_mock_bytes(app_info.base + 0x1000, 6);
+            assert_eq!(&text_bytes, &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+
+            // First descriptor (KERNEL32.DLL): 2 slots + 1 null slot at `.data + 0x100`.
+            // Second descriptor (dep.dll): 3 slots starting at `.data + 0x118`.
+            let iat_bytes = mock.read_mock_bytes(app_info.base + 0x4100, 6 * 8);
+            assert_eq!(
+                read_u64_le_test(&iat_bytes, 0x00),
+                KERNEL32_BASE + u64::from(LOAD_LIBRARY_W_RVA)
+            );
+            assert_eq!(
+                read_u64_le_test(&iat_bytes, 0x08),
+                NTDLL_BASE + u64::from(NTDLL_REAL_FN_RVA)
+            );
+            assert_eq!(read_u64_le_test(&iat_bytes, 0x10), 0);
+            assert_eq!(read_u64_le_test(&iat_bytes, 0x18), dep_info.base + 0x1010);
+            assert_eq!(read_u64_le_test(&iat_bytes, 0x20), dep_info.base + 0x1030);
+            assert_eq!(
+                read_u64_le_test(&iat_bytes, 0x28),
+                NTDLL_BASE + u64::from(NTDLL_REAL_FN_RVA)
+            );
+
+            // Verify exact per-page protections applied from `ProtectSpan`s.
+            {
+                let st = mock.state.borrow();
+                let reg = st
+                    .remote_regions
+                    .get(&app_info.base)
+                    .expect("app remote region");
+                assert_eq!(reg.protect_for_page(app_info.base), PAGE_READONLY);
+                assert_eq!(
+                    reg.protect_for_page(app_info.base + 0x1000),
+                    PAGE_EXECUTE_READ
+                );
+                assert_eq!(reg.protect_for_page(app_info.base + 0x2000), PAGE_READONLY);
+                assert_eq!(reg.protect_for_page(app_info.base + 0x3000), PAGE_NOACCESS);
+                assert_eq!(reg.protect_for_page(app_info.base + 0x4000), PAGE_READWRITE);
+                assert_eq!(reg.protect_for_page(app_info.base + 0x5000), PAGE_READONLY);
+            }
+
+            let _ = mgr.close();
+        });
+        assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    #[test]
+    fn map_image_base_fallback_strict_base_and_relocs_stripped() {
+        let kernel = test_kernel();
+        let mock = MockSessionBackend::new_default();
+
+        let relocatable_dll = build_rich_disk_dll(TEST_MAP_PREF_BASE, &[], false);
+        let stripped_dll = build_rich_disk_dll(TEST_DEP_PREF_BASE, &[], true);
+
+        with_mock(mock.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+
+            // 1. Occupy `TEST_MAP_PREF_BASE` with a tracked region so `map_image` must fall back.
+            let blocker = session
+                .alloc_region_at(TEST_MAP_PREF_BASE, 0x2000, PAGE_READWRITE)
+                .expect("occupy preferred base");
+            assert_eq!(blocker, TEST_MAP_PREF_BASE);
+
+            // With `strict_base = true`, occupied preferred base must fail without OS fallback.
+            let strict_err = session
+                .map_image(
+                    "C:\\diag\\strict.dll",
+                    &relocatable_dll,
+                    MapImageOptions {
+                        preferred_base: None,
+                        strict_base: true,
+                        ..MapImageOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(
+                strict_err,
+                SessionError::RemoteAlloc(RemoteAllocError::AllocFailed {
+                    win32_error: ERROR_INVALID_ADDRESS,
+                    ..
+                })
+            ));
+            assert!(session.mapped_modules().is_empty());
+            assert_eq!(mock.state.borrow().remote_regions.len(), 1); // only `blocker`
+
+            // Misaligned explicit `preferred_base` fails offline before any `VirtualAllocEx`.
+            mock.state.borrow_mut().events.clear();
+            let align_err = session
+                .map_image(
+                    "C:\\diag\\misaligned.dll",
+                    &relocatable_dll,
+                    MapImageOptions {
+                        preferred_base: Some(0x0000_0001_A000_0123),
+                        strict_base: false,
+                        ..MapImageOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                align_err,
+                SessionError::PeMap(PeMapError::InvalidBaseAddress(0x0000_0001_A000_0123))
+            );
+            assert!(mock.state.borrow().events.is_empty());
+
+            // With `strict_base = false`, occupied preferred base falls back to OS-chosen base
+            // and applies all 4 DIR64 relocations.
+            let rebased = session
+                .map_image(
+                    "C:\\diag\\rebased.dll",
+                    &relocatable_dll,
+                    MapImageOptions::default(),
+                )
+                .expect("fallback rebase map_image");
+            assert_ne!(rebased.base, TEST_MAP_PREF_BASE);
+            assert_eq!(rebased.preferred_base, TEST_MAP_PREF_BASE);
+            assert_eq!(rebased.reloc_count, 4);
+            assert_eq!(rebased.entry_va, Some(rebased.base + 0x1000));
+            assert_eq!(rebased.tls_callbacks, vec![rebased.base + 0x1020]);
+
+            // Verify patched `OptionalHeader64::image_base` and relocated `.data` pointer.
+            let hdr_ib = mock.read_mock_bytes(rebased.base + 0x80 + 0x18 + 0x18, 8);
+            assert_eq!(read_u64_le_test(&hdr_ib, 0), rebased.base);
+            let data_ptr = mock.read_mock_bytes(rebased.base + 0x4000, 8);
+            assert_eq!(read_u64_le_test(&data_ptr, 0), rebased.base + 0x1000);
+
+            // 2. `IMAGE_FILE_RELOCS_STRIPPED` succeeds when its preferred base is free...
+            let stripped_ok = session
+                .map_image(
+                    "C:\\diag\\fixed.dll",
+                    &stripped_dll,
+                    MapImageOptions::default(),
+                )
+                .expect("stripped dll at preferred base");
+            assert_eq!(stripped_ok.base, TEST_DEP_PREF_BASE);
+            assert_eq!(stripped_ok.reloc_count, 0);
+
+            // ...and when its preferred base is NOW occupied, fallback triggers `RelocsStripped`
+            // and rolls back (frees) the fallback allocation cleanly.
+            let regions_before = mock.state.borrow().remote_regions.len();
+            let stripped_err = session
+                .map_image(
+                    "C:\\diag\\fixed_dup.dll",
+                    &stripped_dll,
+                    MapImageOptions::default(),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                stripped_err,
+                SessionError::PeMap(PeMapError::RelocsStripped {
+                    preferred_base: TEST_DEP_PREF_BASE,
+                    actual_base,
+                }) if actual_base != TEST_DEP_PREF_BASE
+            ));
+            assert_eq!(mock.state.borrow().remote_regions.len(), regions_before);
+            assert_eq!(session.mapped_modules().len(), 2);
+
+            let _ = session.close();
+            assert!(mock.state.borrow().remote_regions.is_empty());
+        });
+    }
+
+    #[test]
+    fn unmap_image_removes_and_frees_by_base_or_name_lifo_without_code_execution() {
+        let kernel = test_kernel();
+        let mock = MockSessionBackend::new_default();
+        let dll = build_rich_disk_dll(TEST_MAP_PREF_BASE, &[], false);
+
+        with_mock(mock.clone(), || {
+            let mut mgr = SessionManager::new();
+            let _ = mgr.open(&kernel, TARGET_PID).expect("open");
+
+            let m1 = mgr
+                .map_image("C:\\diag\\dup.dll", &dll, MapImageOptions::no_entry())
+                .expect("map dup 1");
+            let m2 = mgr
+                .map_image("C:\\diag\\dup.dll", &dll, MapImageOptions::no_entry())
+                .expect("map dup 2 (rebased)");
+            let m3 = mgr
+                .map_image(
+                    "C:\\other\\solo.dll",
+                    &dll,
+                    MapImageOptions {
+                        preferred_base: Some(0),
+                        run_entry: false,
+                        ..MapImageOptions::default()
+                    },
+                )
+                .expect("map solo");
+            assert_ne!(m1.base, m2.base);
+            assert_eq!(mgr.status().expect("status").mapped_module_count, 3);
+
+            mock.state.borrow_mut().events.clear();
+
+            // Case-insensitive basename matches LIFO -> removes `m2` first, keeping `m1` & `m3`.
+            let unmapped_2 = mgr.unmap_image("DUP.DLL").expect("unmap DUP.DLL");
+            assert_eq!(unmapped_2, m2);
+            assert!(!mock.state.borrow().remote_regions.contains_key(&m2.base));
+            assert_eq!(mgr.mapped_modules().expect("list"), vec![m1.clone(), m3.clone()]);
+
+            // Case-insensitive full path matches `m3`.
+            let unmapped_3 = mgr
+                .unmap_image(UnmapTarget::Name("c:\\other\\SOLO.DLL"))
+                .expect("unmap by path");
+            assert_eq!(unmapped_3, m3);
+            assert!(!mock.state.borrow().remote_regions.contains_key(&m3.base));
+
+            // Exact base address matches `m1`.
+            let unmapped_1 = mgr.unmap_image(m1.base).expect("unmap by base");
+            assert_eq!(unmapped_1, m1);
+            assert!(mock.state.borrow().remote_regions.is_empty());
+            assert!(mgr.mapped_modules().expect("empty").is_empty());
+            assert_eq!(mgr.status().expect("status").mapped_module_count, 0);
+
+            // Missing base / name returns `MappedModuleNotFound`.
+            assert_eq!(
+                mgr.unmap_image(m1.base).unwrap_err(),
+                SessionError::MappedModuleNotFound {
+                    target: format!("0x{:016x}", m1.base),
+                }
+            );
+            assert_eq!(
+                mgr.unmap_image("ghost.dll").unwrap_err(),
+                SessionError::MappedModuleNotFound {
+                    target: "ghost.dll".to_owned(),
+                }
+            );
+
+            // Verify exact `RemoteFree` events and ZERO remote code execution.
+            let events = mock.state.borrow().events.clone();
+            assert_eq!(
+                events,
+                vec![
+                    SessionEvent::RemoteFree { addr: m2.base },
+                    SessionEvent::RemoteFree { addr: m3.base },
+                    SessionEvent::RemoteFree { addr: m1.base },
+                ]
+            );
+
+            let _ = mgr.close();
+        });
+    }
+
+    #[test]
+    fn free_region_rejects_mapped_base_and_standby_fault_covers_mapped_pages() {
+        let kernel = test_kernel();
+        let mock = MockSessionBackend::new_default();
+        let dll = build_rich_disk_dll(TEST_MAP_PREF_BASE, &[], false);
+
+        with_mock(mock.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            let reg_base = session
+                .alloc_region(0x1000, PAGE_READWRITE)
+                .expect("alloc regular region");
+            let mapped = session
+                .map_image("C:\\diag\\guard.dll", &dll, MapImageOptions::default())
+                .expect("map guard.dll");
+
+            // `free_region` (`sfree`) must refuse mapped module base and leave it resident.
+            assert_eq!(
+                session.free_region(mapped.base).unwrap_err(),
+                SessionError::RegionOwnedByMappedModule {
+                    base: mapped.base,
+                    name: "guard.dll".to_owned(),
+                }
+            );
+            assert_eq!(session.mapped_modules().len(), 1);
+            assert!(mock.state.borrow().remote_regions.contains_key(&mapped.base));
+
+            // Regular tracked regions still free normally.
+            session.free_region(reg_base).expect("free regular region");
+            assert!(!mock.state.borrow().remote_regions.contains_key(&reg_base));
+
+            // `find_tracked_region_for_page` includes mapped module ranges: evicting writable
+            // `.data` page (`+0x4000`) to standby is recovered transparently on `write_memory`.
+            let data_va = mapped.base + 0x4000;
+            mock.evict_page_to_standby(data_va);
+            session
+                .write_memory(data_va, &[0xDE, 0xAD, 0xBE, 0xEF])
+                .expect("write_memory faults standby mapped .data page");
+            assert_eq!(mock.read_mock_bytes(data_va, 4), vec![0xDE, 0xAD, 0xBE, 0xEF]);
+
+            // After `unmap_image`, writing to the unmapped page fails with `PageNotPresent`.
+            let _ = session.unmap_image(mapped.base).expect("unmap");
+            assert_eq!(
+                session.write_memory(data_va, &[0x01]).unwrap_err(),
+                SessionError::PageNotPresent {
+                    addr: data_va,
+                    missing_page: data_va,
+                }
+            );
+
+            let _ = session.close();
+        });
+    }
+
+    #[test]
+    fn close_frees_mapped_modules_lifo_before_loaded_modules_and_regions() {
+        let kernel = test_kernel();
+        let mock = MockSessionBackend::new_default();
+        let dll = build_rich_disk_dll(TEST_MAP_PREF_BASE, &[], false);
+
+        with_mock(mock.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            let r1 = session.alloc_region(0x1000, PAGE_READWRITE).expect("r1");
+            let r2 = session.alloc_region(0x2000, PAGE_READWRITE).expect("r2");
+            let alpha = session.load_module("C:\\diag\\alpha.dll").expect("alpha");
+            let gamma = session.load_module("C:\\diag\\gamma.dll").expect("gamma");
+            let m1 = session
+                .map_image("C:\\diag\\m1.dll", &dll, MapImageOptions::default())
+                .expect("map m1");
+            let m2 = session
+                .map_image("C:\\diag\\m2.dll", &dll, MapImageOptions::default())
+                .expect("map m2");
+            let _ = session.suspend_thread(777).expect("suspend");
+
+            mock.state.borrow_mut().events.clear();
+            let report = session.close();
+            assert_eq!(
+                report,
+                TeardownReport {
+                    already_closed: false,
+                    process_alive: true,
+                    skipped_remote_ops: false,
+                    tainted: false,
+                    skipped_tainted: false,
+                    thread_restored: true,
+                    mapped_modules: vec![m2.clone(), m1.clone()],
+                    unloaded_modules: vec![gamma.clone(), alpha.clone()],
+                    freed_regions: vec![r2, r1],
+                    errors: Vec::new(),
+                }
+            );
+            assert!(session.mapped_modules().is_empty());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // Strict causal order (both m1 & m2 initialized, so detach runs entry -> TLS rev
+            // before each RemoteFree):
+            // ResumeThread -> Detach(m2 entry) -> Detach(m2 tls) -> RemoteFree(m2)
+            // -> Detach(m1 entry) -> Detach(m1 tls) -> RemoteFree(m1)
+            // -> FreeLibrary(gamma) -> FreeLibrary(alpha)
+            // -> RemoteFree(r2) -> RemoteFree(r1) -> CloseProcessHandle.
+            let events = mock.state.borrow().events.clone();
+            let free_lib_va = KERNEL32_BASE + u64::from(FREE_LIBRARY_RVA);
+            let idx_resume = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::ResumeThread { .. }))
+                .expect("ResumeThread");
+            let idx_detach_m2_entry = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::ThreeArgInvoke {
+                            mode: InvokeMode::RemoteThread,
+                            target_va,
+                            arg1,
+                            arg2,
+                            arg3: 0,
+                        } if Some(*target_va) == m2.entry_va
+                            && *arg1 == m2.base
+                            && *arg2 == u64::from(DLL_PROCESS_DETACH)
+                    )
+                })
+                .expect("Detach(m2 entry)");
+            let idx_detach_m2_tls = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::ThreeArgInvoke {
+                            mode: InvokeMode::RemoteThread,
+                            target_va,
+                            arg1,
+                            arg2,
+                            arg3: 0,
+                        } if *target_va == m2.tls_callbacks[0]
+                            && *arg1 == m2.base
+                            && *arg2 == u64::from(DLL_PROCESS_DETACH)
+                    )
+                })
+                .expect("Detach(m2 tls)");
+            let idx_free_m2 = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == m2.base))
+                .expect("RemoteFree(m2)");
+            let idx_detach_m1_entry = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::ThreeArgInvoke {
+                            mode: InvokeMode::RemoteThread,
+                            target_va,
+                            arg1,
+                            arg2,
+                            arg3: 0,
+                        } if Some(*target_va) == m1.entry_va
+                            && *arg1 == m1.base
+                            && *arg2 == u64::from(DLL_PROCESS_DETACH)
+                    )
+                })
+                .expect("Detach(m1 entry)");
+            let idx_detach_m1_tls = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::ThreeArgInvoke {
+                            mode: InvokeMode::RemoteThread,
+                            target_va,
+                            arg1,
+                            arg2,
+                            arg3: 0,
+                        } if *target_va == m1.tls_callbacks[0]
+                            && *arg1 == m1.base
+                            && *arg2 == u64::from(DLL_PROCESS_DETACH)
+                    )
+                })
+                .expect("Detach(m1 tls)");
+            let idx_free_m1 = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == m1.base))
+                .expect("RemoteFree(m1)");
+            let idx_unload_gamma = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::CreateRemoteThread { start, param, .. }
+                            if *start == free_lib_va && *param == gamma.handle
+                    )
+                })
+                .expect("FreeLibrary(gamma)");
+            let idx_unload_alpha = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::CreateRemoteThread { start, param, .. }
+                            if *start == free_lib_va && *param == alpha.handle
+                    )
+                })
+                .expect("FreeLibrary(alpha)");
+            let idx_free_r2 = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == r2))
+                .expect("RemoteFree(r2)");
+            let idx_free_r1 = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == r1))
+                .expect("RemoteFree(r1)");
+            let idx_close_proc = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::CloseProcessHandle(_)))
+                .expect("CloseProcessHandle");
+
+            assert!(idx_resume < idx_detach_m2_entry);
+            assert!(idx_detach_m2_entry < idx_detach_m2_tls);
+            assert!(idx_detach_m2_tls < idx_free_m2);
+            assert!(idx_free_m2 < idx_detach_m1_entry);
+            assert!(idx_detach_m1_entry < idx_detach_m1_tls);
+            assert!(idx_detach_m1_tls < idx_free_m1);
+            assert!(idx_free_m1 < idx_unload_gamma);
+            assert!(idx_unload_gamma < idx_unload_alpha);
+            assert!(idx_unload_alpha < idx_free_r2);
+            assert!(idx_free_r2 < idx_free_r1);
+            assert!(idx_free_r1 < idx_close_proc);
+        });
+    }
+
+    #[test]
+    fn tainted_and_dead_close_skip_virtual_free_for_mapped_modules() {
+        let kernel = test_kernel();
+        let dll = build_rich_disk_dll(TEST_MAP_PREF_BASE, &[], false);
+
+        // Case 1: Dead target process skips VirtualFreeEx for mapped modules.
+        let dead_mock = MockSessionBackend::new_default();
+        with_mock(dead_mock.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open dead");
+            let _ = session
+                .map_image("C:\\diag\\dead1.dll", &dll, MapImageOptions::default())
+                .expect("map dead1");
+            let _ = session
+                .map_image("C:\\diag\\dead2.dll", &dll, MapImageOptions::default())
+                .expect("map dead2");
+            let _ = session.load_module("C:\\diag\\loaded.dll").expect("load");
+
+            dead_mock.state.borrow_mut().alive = false;
+            dead_mock.state.borrow_mut().events.clear();
+
+            let report = session.close();
+            assert!(!report.process_alive);
+            assert!(report.skipped_remote_ops);
+            assert!(report.mapped_modules.is_empty());
+            assert!(report.unloaded_modules.is_empty());
+            assert!(session.mapped_modules().is_empty());
+
+            let events = dead_mock.state.borrow().events.clone();
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                SessionEvent::RemoteFree { .. } | SessionEvent::CreateRemoteThread { .. }
+            )));
+            assert_eq!(
+                events,
+                vec![SessionEvent::CloseProcessHandle(FAKE_PROC_HANDLE.addr())]
+            );
+        });
+
+        // Case 2: Tainted session skips VirtualFreeEx for mapped modules even when target is alive.
+        let tainted_mock = MockSessionBackend::new_default();
+        with_mock(tainted_mock.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open tainted");
+            let _ = session
+                .map_image("C:\\diag\\t1.dll", &dll, MapImageOptions::default())
+                .expect("map t1");
+            let _ = session
+                .map_image("C:\\diag\\t2.dll", &dll, MapImageOptions::default())
+                .expect("map t2");
+            let _ = session.load_module("C:\\diag\\loaded.dll").expect("load");
+            session.mark_tainted("simulated remote timeout");
+
+            tainted_mock.state.borrow_mut().events.clear();
+            let report = session.close();
+            assert!(report.process_alive);
+            assert!(report.tainted);
+            assert!(report.skipped_tainted);
+            assert!(report.mapped_modules.is_empty());
+            assert!(report.unloaded_modules.is_empty());
+            assert!(session.mapped_modules().is_empty());
+
+            let events = tainted_mock.state.borrow().events.clone();
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                SessionEvent::RemoteFree { .. } | SessionEvent::CreateRemoteThread { .. }
+            )));
+            assert_eq!(
+                events,
+                vec![SessionEvent::CloseProcessHandle(FAKE_PROC_HANDLE.addr())]
+            );
+        });
+    }
+
+    #[test]
+    fn map_image_error_rollback_frees_alloc_on_validate_write_and_protect_failures() {
+        let kernel = test_kernel();
+        let alloc_model = SyntheticModel::new();
+        let mock = MockSessionBackend::new_default();
+
+        let bad_import_dll = build_rich_disk_dll(
+            TEST_MAP_PREF_BASE,
+            &[(b"missing.dll", &[TestImportSym::Name(b"Nope")])],
+            false,
+        );
+        let good_dll = build_rich_disk_dll(TEST_MAP_PREF_BASE, &[], false);
+
+        with_backend_and_alloc(Rc::new(mock.clone()), alloc_model.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+
+            // 1. Rollback on `validate_and_map_with` failure (unresolved import).
+            mock.state.borrow_mut().events.clear();
+            let err = session
+                .map_image(
+                    "C:\\diag\\bad_imp.dll",
+                    &bad_import_dll,
+                    MapImageOptions::default(),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                SessionError::PeMap(PeMapError::UnresolvedImport {
+                    ref module,
+                    symbol: UnresolvedSymbol::Name { ref name, .. },
+                    ..
+                }) if module == "missing.dll" && name == "Nope"
+            ));
+            assert!(session.mapped_modules().is_empty());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+            assert!(
+                mock.state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == TEST_MAP_PREF_BASE))
+            );
+
+            // 2. Rollback on `write_memory_core` failure.
+            mock.state.borrow_mut().events.clear();
+            mock.state
+                .borrow_mut()
+                .write_plan
+                .push_back(WriteInjection::FailImmediate(
+                    HcMemStatus::TargetTranslationFailed,
+                ));
+            let err = session
+                .map_image(
+                    "C:\\diag\\write_fail.dll",
+                    &good_dll,
+                    MapImageOptions::default(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, SessionError::MemoryWrite { .. }));
+            assert!(session.mapped_modules().is_empty());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+            assert!(
+                mock.state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == TEST_MAP_PREF_BASE))
+            );
+
+            // 3. Rollback on `set_subrange_protect` failure (2nd protection span fails).
+            mock.state.borrow_mut().events.clear();
+            mock.state.borrow_mut().fail_virtual_protect_countdown =
+                Some((2, ERROR_ACCESS_DENIED));
+            let err = session
+                .map_image(
+                    "C:\\diag\\prot_fail.dll",
+                    &good_dll,
+                    MapImageOptions::default(),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                SessionError::RemoteAlloc(RemoteAllocError::ProtectFailed {
+                    win32_error: ERROR_ACCESS_DENIED,
+                    ..
+                })
+            ));
+            assert!(session.mapped_modules().is_empty());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+            assert!(
+                mock.state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == TEST_MAP_PREF_BASE))
+            );
+
+            let _ = session.close();
+        });
+        assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    /// Builds a valid disk-layout PE32+ x64 DLL with configurable `entry_rva` (`0` for `/NOENTRY`)
+    /// and an arbitrary list of relocated TLS callback RVAs (inside `.text` at `0x1000`).
+    fn build_disk_dll_with_tls_and_entry(
+        preferred_base: u64,
+        entry_rva: u32,
+        tls_cb_rvas: &[u32],
+    ) -> Vec<u8> {
+        let mut text = vec![0x90u8; 0x200];
+        if entry_rva >= 0x1000 && ((entry_rva - 0x1000) as usize) + 6 <= text.len() {
+            let off = (entry_rva - 0x1000) as usize;
+            text[off] = 0xB8;
+            text[off + 1..off + 5].copy_from_slice(&1u32.to_le_bytes());
+            text[off + 5] = 0xC3;
+        }
+        for &rva in tls_cb_rvas {
+            let off = (rva - 0x1000) as usize;
+            text[off] = 0xC3;
+        }
+
+        let rdata_rva: u32 = 0x2000;
+        let data_rva: u32 = 0x3000;
+        let reloc_rva: u32 = 0x4000;
+        let mut rdata = vec![0u8; 0x400];
+        let data = vec![0u8; 0x100];
+
+        let mut b = DiskDllBuilder::new(preferred_base);
+        b.entry_point_rva = entry_rva;
+        b.add_section(b".text", 0x1000, 0x200, TEST_RX_CODE, text);
+
+        if !tls_cb_rvas.is_empty() {
+            let tls_dir_off = 0x00usize;
+            let tls_cbs_off = 0x40usize;
+            write_u64_le_test(&mut rdata, tls_dir_off + 0x10, preferred_base + u64::from(data_rva));
+            write_u64_le_test(
+                &mut rdata,
+                tls_dir_off + 0x18,
+                preferred_base + u64::from(rdata_rva) + tls_cbs_off as u64,
+            );
+            let mut reloc_offs = vec![(tls_dir_off + 0x10) as u16, (tls_dir_off + 0x18) as u16];
+            for (idx, &cb_rva) in tls_cb_rvas.iter().enumerate() {
+                let slot_off = tls_cbs_off + idx * 8;
+                write_u64_le_test(&mut rdata, slot_off, preferred_base + u64::from(cb_rva));
+                reloc_offs.push(slot_off as u16);
+            }
+            write_u64_le_test(&mut rdata, tls_cbs_off + tls_cb_rvas.len() * 8, 0);
+
+            let reloc_bytes = encode_test_reloc_block(rdata_rva, &reloc_offs);
+            let reloc_size = reloc_bytes.len() as u32;
+
+            b.add_section(b".rdata", rdata_rva, 0x400, TEST_RO_DATA, rdata);
+            b.add_section(b".data", data_rva, 0x100, TEST_RW_DATA, data);
+            b.add_section(b".reloc", reloc_rva, reloc_size, TEST_RELOC_SCN, reloc_bytes);
+            b.set_dir(DataDirectory::BASERELOC_INDEX, reloc_rva, reloc_size);
+            b.set_dir(
+                DataDirectory::TLS_INDEX,
+                rdata_rva + tls_dir_off as u32,
+                TlsDirectory64::SIZE as u32,
+            );
+        } else {
+            b.add_section(b".rdata", rdata_rva, 0x100, TEST_RO_DATA, rdata[..0x100].to_vec());
+            b.add_section(b".data", data_rva, 0x100, TEST_RW_DATA, data);
+        }
+
+        b.build()
+    }
+
+    #[test]
+    fn three_arg_adapter_stub_disassembly_and_invoke_three_arg_modes() {
+        // 1. Disassemble `THREE_ARG_ADAPTER_STUB` with `iced-x86` and verify exact Win64 ABI
+        //    nonvolatile preservation, 16-byte stack alignment with 32-byte shadow space,
+        //    parameter block field offsets, atomic completion write, and return value preservation.
+        let stub_ip: u64 = 0x0000_0200_0080_0000;
+        let mut decoder =
+            Decoder::with_ip(64, &THREE_ARG_ADAPTER_STUB, stub_ip, DecoderOptions::NONE);
+        let mut insns = Vec::new();
+        while decoder.can_decode() {
+            let insn = decoder.decode();
+            assert!(!insn.is_invalid(), "invalid instruction decoded in THREE_ARG_ADAPTER_STUB");
+            insns.push(insn);
+        }
+        assert_eq!(decoder.position(), THREE_ARG_ADAPTER_STUB.len());
+
+        let mnemonics: Vec<Mnemonic> = insns.iter().map(|i| i.mnemonic()).collect();
+        assert_eq!(
+            mnemonics,
+            vec![
+                Mnemonic::Push, // push rbx
+                Mnemonic::Sub,  // sub rsp, 0x20
+                Mnemonic::Cld,  // cld
+                Mnemonic::Mov,  // mov rbx, rcx
+                Mnemonic::Mov,  // mov rax, [rbx]
+                Mnemonic::Mov,  // mov rcx, [rbx+0x08]
+                Mnemonic::Mov,  // mov rdx, [rbx+0x10]
+                Mnemonic::Mov,  // mov r8,  [rbx+0x18]
+                Mnemonic::Call, // call rax
+                Mnemonic::Mov,  // mov [rbx+0x28], rax
+                Mnemonic::Mov,  // mov edx, 1
+                Mnemonic::Xchg, // xchg [rbx+0x20], rdx
+                Mnemonic::Add,  // add rsp, 0x20
+                Mnemonic::Pop,  // pop rbx
+                Mnemonic::Ret,  // ret
+            ]
+        );
+
+        // Verify prologue/epilogue nonvolatile register preservation and 16-byte stack alignment
+        // (Win64 callee enters with RSP % 16 == 8 -> push rbx (-8) -> sub rsp, 0x20 (-32) ->
+        // RSP % 16 == 0 right before `call rax` with 32B shadow space).
+        assert_eq!(insns[0].op0_register(), Register::RBX);
+        assert_eq!(insns[1].op0_register(), Register::RSP);
+        assert_eq!(insns[1].immediate(1), 0x20);
+        let entry_rsp_mod16: i64 = 8;
+        let rsp_before_call = entry_rsp_mod16 - 8 - (insns[1].immediate(1) as i64);
+        assert_eq!(rsp_before_call.rem_euclid(16), 0);
+
+        // Verify register/memory field bindings against `ThreeArgParamBlock` offsets.
+        assert_eq!(insns[3].op0_register(), Register::RBX);
+        assert_eq!(insns[3].op1_register(), Register::RCX);
+
+        assert_eq!(insns[4].op0_register(), Register::RAX);
+        assert_eq!(insns[4].op1_kind(), OpKind::Memory);
+        assert_eq!(insns[4].memory_base(), Register::RBX);
+        assert_eq!(insns[4].memory_displacement64(), 0x00);
+
+        assert_eq!(insns[5].op0_register(), Register::RCX);
+        assert_eq!(insns[5].memory_base(), Register::RBX);
+        assert_eq!(insns[5].memory_displacement64(), 0x08);
+
+        assert_eq!(insns[6].op0_register(), Register::RDX);
+        assert_eq!(insns[6].memory_base(), Register::RBX);
+        assert_eq!(insns[6].memory_displacement64(), 0x10);
+
+        assert_eq!(insns[7].op0_register(), Register::R8);
+        assert_eq!(insns[7].memory_base(), Register::RBX);
+        assert_eq!(insns[7].memory_displacement64(), 0x18);
+
+        assert_eq!(insns[8].op0_register(), Register::RAX);
+
+        assert_eq!(insns[9].op0_kind(), OpKind::Memory);
+        assert_eq!(insns[9].memory_base(), Register::RBX);
+        assert_eq!(insns[9].memory_displacement64(), 0x28);
+        assert_eq!(insns[9].op1_register(), Register::RAX);
+
+        assert_eq!(insns[10].op0_register(), Register::EDX);
+        assert_eq!(insns[10].immediate(1), 1);
+
+        assert_eq!(insns[11].op0_kind(), OpKind::Memory);
+        assert_eq!(insns[11].memory_base(), Register::RBX);
+        assert_eq!(insns[11].memory_displacement64(), 0x20);
+        assert_eq!(insns[11].op1_register(), Register::RDX);
+
+        assert_eq!(insns[12].op0_register(), Register::RSP);
+        assert_eq!(insns[12].immediate(1), 0x20);
+        assert_eq!(insns[13].op0_register(), Register::RBX);
+
+        // Verify `ThreeArgParamBlock` serialization roundtrip.
+        let sample = ThreeArgParamBlock {
+            target_va: 0x0000_7FF8_1111_2222,
+            arg1: 0x0000_0200_1000_0000,
+            arg2: 1,
+            arg3: 0xDEAD_BEEF,
+            completed: 1,
+            result: 0x1234_5678_9ABC_DEF0,
+        };
+        assert_eq!(ThreeArgParamBlock::from_le_bytes(&sample.to_le_bytes()), sample);
+
+        // 2. Exercise `TargetSession::invoke_three_arg` in RemoteThread, ThreadHijack, Abort, and
+        //    Timeout paths.
+        let kernel = test_kernel();
+        let alloc_model = SyntheticModel::new();
+        let mock = MockSessionBackend::new_default();
+        let orig_ctx = mock.state.borrow().thread_context;
+
+        with_backend_and_alloc(Rc::new(mock.clone()), alloc_model.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+
+            // Invalid target & unbounded timeout rejected without allocating stub memory.
+            assert_eq!(
+                session
+                    .invoke_three_arg(ThreeArgInvokeRequest::remote_thread(0, 1, 2, 3, 100))
+                    .unwrap_err(),
+                SessionError::InvalidTargetAddress(0)
+            );
+            assert_eq!(
+                session
+                    .invoke_three_arg(ThreeArgInvokeRequest::remote_thread(
+                        0x1000, 1, 2, 3, INFINITE
+                    ))
+                    .unwrap_err(),
+                SessionError::InvalidTimeout(INFINITE)
+            );
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // RemoteThread success: full 64-bit return value preserved via `ThreeArgParamBlock`,
+            // stub pages freed after completion.
+            let target_fn = 0x0000_7FF8_4000_1000;
+            let full_ret = 0x0000_ABCD_1234_5678;
+            mock.state
+                .borrow_mut()
+                .three_arg_plan
+                .push_back(ThreeArgScript::Return(full_ret));
+            let rt_res = session
+                .invoke_three_arg(ThreeArgInvokeRequest::remote_thread(
+                    target_fn,
+                    0x1111,
+                    0x2222,
+                    0x3333,
+                    500,
+                ))
+                .expect("remote thread three_arg");
+            assert_eq!(rt_res.return_value, full_ret);
+            assert!(rt_res.tid.is_some());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // ThreadHijack success: exact 3 args, full 64-bit return, context restored bit-for-bit,
+            // both hijack scratch and adapter stub freed.
+            mock.state
+                .borrow_mut()
+                .three_arg_plan
+                .push_back(ThreeArgScript::Return(0xCAFE_BABE_0000_0001));
+            let hj_res = session
+                .invoke_three_arg(ThreeArgInvokeRequest::thread_hijack(
+                    777, target_fn, 0x4444, 0x5555, 0x6666, 500,
+                ))
+                .expect("hijack three_arg");
+            assert_eq!(hj_res.return_value, 0xCAFE_BABE_0000_0001);
+            assert_eq!(hj_res.tid, Some(777));
+            assert_eq!(mock.state.borrow().suspend_count, 0);
+            assert_eq!(mock.state.borrow().thread_context.Rip, orig_ctx.Rip);
+            assert_eq!(mock.state.borrow().thread_context.Rsp, orig_ctx.Rsp);
+            assert_eq!(mock.state.borrow().thread_context.EFlags, orig_ctx.EFlags);
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // Unhandled abort (`completed == 0`) releases adapter stub without `VirtualFreeEx`.
+            mock.state
+                .borrow_mut()
+                .three_arg_plan
+                .push_back(ThreeArgScript::Abort {
+                    exit_code: 0xC000_0005,
+                });
+            let abort_err = session
+                .invoke_three_arg(ThreeArgInvokeRequest::remote_thread(target_fn, 1, 2, 3, 250))
+                .unwrap_err();
+            assert_eq!(
+                abort_err,
+                SessionError::InvokeAborted {
+                    target_va: target_fn,
+                    exit_code: 0xC000_0005,
+                }
+            );
+            assert_eq!(
+                mock.state.borrow().remote_regions.len(),
+                1,
+                "aborted adapter stub must be released without VirtualFreeEx"
+            );
+
+            // Timeout releases adapter stub without `VirtualFreeEx` and reports `target_fn` (not stub VA).
+            mock.state
+                .borrow_mut()
+                .three_arg_plan
+                .push_back(ThreeArgScript::Timeout);
+            let to_err = session
+                .invoke_three_arg(ThreeArgInvokeRequest::remote_thread(target_fn, 1, 2, 3, 50))
+                .unwrap_err();
+            assert_eq!(
+                to_err,
+                SessionError::InvokeTimeout {
+                    target_va: target_fn,
+                    timeout_ms: 50,
+                    context_restored: false,
+                }
+            );
+            assert_eq!(
+                mock.state.borrow().remote_regions.len(),
+                2,
+                "timed-out adapter stub must be released without VirtualFreeEx"
+            );
+
+            let _ = session.close();
+        });
+        assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    #[test]
+    fn map_image_attach_calls_tls_then_entry_and_detach_calls_entry_then_reverse_tls_both_modes() {
+        let kernel = test_kernel();
+        let alloc_model = SyntheticModel::new();
+        let mock = MockSessionBackend::new_default();
+        let orig_ctx = mock.state.borrow().thread_context;
+
+        let dll_two_tls = build_disk_dll_with_tls_and_entry(
+            TEST_MAP_PREF_BASE,
+            0x1000,
+            &[0x1020, 0x1040],
+        );
+        let dll_noentry_with_tls =
+            build_disk_dll_with_tls_and_entry(TEST_DEP_PREF_BASE, 0, &[0x1020, 0x1060]);
+        let dll_noentry_no_tls = build_disk_dll_with_tls_and_entry(0x0000_01D0_0000_0000, 0, &[]);
+
+        with_backend_and_alloc(Rc::new(mock.clone()), alloc_model.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+
+            // 1. RemoteThread attach: TLS callbacks [cb0, cb1] (even if TLS returns 0 / void!),
+            //    then entry point returning TRUE (1).
+            {
+                let mut st = mock.state.borrow_mut();
+                st.three_arg_calls.clear();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // TLS cb0 (void)
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0xDEAD)); // TLS cb1 (void)
+                st.three_arg_plan.push_back(ThreeArgScript::Return(1)); // DllMain -> TRUE
+            }
+            let info = session
+                .map_image("C:\\diag\\two_tls.dll", &dll_two_tls, MapImageOptions::default())
+                .expect("map two_tls.dll");
+            assert!(info.attached);
+            assert_eq!(info.entry_result, Some(1));
+            assert_eq!(session.mapped_modules()[0].initialized(), true);
+            assert_eq!(session.mapped_modules()[0].entry_result(), Some(1));
+
+            let base = info.base;
+            let ep = base + 0x1000;
+            let cb0 = base + 0x1020;
+            let cb1 = base + 0x1040;
+            let attach_calls: Vec<_> = mock
+                .state
+                .borrow()
+                .three_arg_calls
+                .iter()
+                .map(|c| (c.mode, c.target_va, c.arg1, c.arg2, c.arg3))
+                .collect();
+            assert_eq!(
+                attach_calls,
+                vec![
+                    (InvokeMode::RemoteThread, cb0, base, u64::from(DLL_PROCESS_ATTACH), 0),
+                    (InvokeMode::RemoteThread, cb1, base, u64::from(DLL_PROCESS_ATTACH), 0),
+                    (InvokeMode::RemoteThread, ep, base, u64::from(DLL_PROCESS_ATTACH), 0),
+                ]
+            );
+            // All temporary 2-page adapter stubs freed; only image allocation remains.
+            assert_eq!(mock.state.borrow().remote_regions.len(), 1);
+            assert!(mock.state.borrow().remote_regions.contains_key(&base));
+
+            // 2. RemoteThread detach via `unmap_image`: entry first (return value ignored even if 0),
+            //    then TLS callbacks in strict reverse order [cb1, cb0], then VirtualFreeEx(base).
+            {
+                let mut st = mock.state.borrow_mut();
+                st.three_arg_calls.clear();
+                st.events.clear();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // DllMain(DETACH) retval ignored
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // TLS cb1
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // TLS cb0
+            }
+            let unmapped = session.unmap_image("two_tls.dll").expect("unmap two_tls.dll");
+            assert_eq!(unmapped, info);
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            let detach_calls: Vec<_> = mock
+                .state
+                .borrow()
+                .three_arg_calls
+                .iter()
+                .map(|c| (c.mode, c.target_va, c.arg1, c.arg2, c.arg3))
+                .collect();
+            assert_eq!(
+                detach_calls,
+                vec![
+                    (InvokeMode::RemoteThread, ep, base, u64::from(DLL_PROCESS_DETACH), 0),
+                    (InvokeMode::RemoteThread, cb1, base, u64::from(DLL_PROCESS_DETACH), 0),
+                    (InvokeMode::RemoteThread, cb0, base, u64::from(DLL_PROCESS_DETACH), 0),
+                ]
+            );
+            let events = mock.state.borrow().events.clone();
+            let idx_cb0_detach = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::ThreeArgInvoke { target_va, arg2, .. }
+                            if *target_va == cb0 && *arg2 == u64::from(DLL_PROCESS_DETACH)
+                    )
+                })
+                .expect("cb0 detach event");
+            let idx_free_img = events
+                .iter()
+                .position(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == base))
+                .expect("RemoteFree(base)");
+            assert!(idx_cb0_detach < idx_free_img, "image must only be freed after detach completes");
+
+            // 3. ThreadHijack mode attach & detach with exact same args/ordering and context restore.
+            {
+                let mut st = mock.state.borrow_mut();
+                st.three_arg_calls.clear();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0));
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0));
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0x42));
+            }
+            let hj_info = session
+                .map_image(
+                    "C:\\diag\\hj.dll",
+                    &dll_two_tls,
+                    MapImageOptions {
+                        invoke_mode: InvokeMode::ThreadHijack { tid: 888 },
+                        timeout_ms: 250,
+                        ..MapImageOptions::default()
+                    },
+                )
+                .expect("map hj.dll via ThreadHijack");
+            assert!(hj_info.attached);
+            assert_eq!(hj_info.entry_result, Some(0x42));
+            assert_eq!(mock.state.borrow().suspend_count, 0);
+            assert_eq!(mock.state.borrow().thread_context.Rip, orig_ctx.Rip);
+            assert_eq!(mock.state.borrow().thread_context.Rsp, orig_ctx.Rsp);
+
+            let hj_base = hj_info.base;
+            let hj_attach_calls: Vec<_> = mock
+                .state
+                .borrow()
+                .three_arg_calls
+                .iter()
+                .map(|c| (c.mode, c.target_va, c.arg1, c.arg2, c.arg3))
+                .collect();
+            assert_eq!(
+                hj_attach_calls,
+                vec![
+                    (InvokeMode::ThreadHijack { tid: 888 }, hj_base + 0x1020, hj_base, 1, 0),
+                    (InvokeMode::ThreadHijack { tid: 888 }, hj_base + 0x1040, hj_base, 1, 0),
+                    (InvokeMode::ThreadHijack { tid: 888 }, hj_base + 0x1000, hj_base, 1, 0),
+                ]
+            );
+
+            mock.state.borrow_mut().three_arg_calls.clear();
+            let _ = session
+                .unmap_image_with(
+                    hj_base,
+                    UnmapImageOptions {
+                        run_detach: true,
+                        invoke_mode: InvokeMode::ThreadHijack { tid: 888 },
+                        timeout_ms: 250,
+                    },
+                )
+                .expect("unmap hj.dll via ThreadHijack");
+            let hj_detach_calls: Vec<_> = mock
+                .state
+                .borrow()
+                .three_arg_calls
+                .iter()
+                .map(|c| (c.mode, c.target_va, c.arg1, c.arg2, c.arg3))
+                .collect();
+            assert_eq!(
+                hj_detach_calls,
+                vec![
+                    (InvokeMode::ThreadHijack { tid: 888 }, hj_base + 0x1000, hj_base, 0, 0),
+                    (InvokeMode::ThreadHijack { tid: 888 }, hj_base + 0x1040, hj_base, 0, 0),
+                    (InvokeMode::ThreadHijack { tid: 888 }, hj_base + 0x1020, hj_base, 0, 0),
+                ]
+            );
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // 4. `/NOENTRY` DLL with 2 TLS callbacks runs TLS callbacks forward on attach,
+            //    records `attached=true, entry_result=None`, and reverse TLS on detach.
+            mock.state.borrow_mut().three_arg_calls.clear();
+            let tls_only = session
+                .map_image("C:\\diag\\tls_only.dll", &dll_noentry_with_tls, MapImageOptions::default())
+                .expect("map tls_only.dll");
+            assert!(tls_only.attached);
+            assert_eq!(tls_only.entry_va, None);
+            assert_eq!(tls_only.entry_result, None);
+            let tls_only_attach: Vec<_> = mock
+                .state
+                .borrow()
+                .three_arg_calls
+                .iter()
+                .map(|c| (c.target_va, c.arg1, c.arg2, c.arg3))
+                .collect();
+            assert_eq!(
+                tls_only_attach,
+                vec![
+                    (tls_only.base + 0x1020, tls_only.base, 1, 0),
+                    (tls_only.base + 0x1060, tls_only.base, 1, 0),
+                ]
+            );
+
+            mock.state.borrow_mut().three_arg_calls.clear();
+            let _ = session.unmap_image(tls_only.base).expect("unmap tls_only");
+            let tls_only_detach: Vec<_> = mock
+                .state
+                .borrow()
+                .three_arg_calls
+                .iter()
+                .map(|c| (c.target_va, c.arg1, c.arg2, c.arg3))
+                .collect();
+            assert_eq!(
+                tls_only_detach,
+                vec![
+                    (tls_only.base + 0x1060, tls_only.base, 0, 0),
+                    (tls_only.base + 0x1020, tls_only.base, 0, 0),
+                ]
+            );
+
+            // 5. `/NOENTRY` DLL with zero TLS callbacks performs zero invocations (`attached=false`).
+            mock.state.borrow_mut().three_arg_calls.clear();
+            let empty_init = session
+                .map_image("C:\\diag\\data_only.dll", &dll_noentry_no_tls, MapImageOptions::default())
+                .expect("map data_only.dll");
+            assert!(!empty_init.attached);
+            assert_eq!(empty_init.entry_result, None);
+            assert!(mock.state.borrow().three_arg_calls.is_empty());
+            let _ = session.unmap_image(empty_init.base).expect("unmap data_only");
+            assert!(mock.state.borrow().three_arg_calls.is_empty());
+
+            let _ = session.close();
+        });
+        assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    #[test]
+    fn map_image_no_entry_and_unmap_no_detach_skip_invocations() {
+        let kernel = test_kernel();
+        let mock = MockSessionBackend::new_default();
+        let dll = build_disk_dll_with_tls_and_entry(TEST_MAP_PREF_BASE, 0x1000, &[0x1020, 0x1040]);
+
+        with_mock(mock.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+
+            // 1. `--no-entry` skips attach AND skips detach on default `unmap_image`.
+            let no_entry = session
+                .map_image("C:\\diag\\ne.dll", &dll, MapImageOptions::no_entry())
+                .expect("map --no-entry");
+            assert!(!no_entry.attached);
+            assert_eq!(no_entry.entry_result, None);
+            assert!(mock.state.borrow().three_arg_calls.is_empty());
+
+            let _ = session.unmap_image(no_entry.base).expect("unmap uninitialized");
+            assert!(mock.state.borrow().three_arg_calls.is_empty());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // 2. Initialized image unmapped with `--no-detach` skips detach and frees image.
+            let init = session
+                .map_image("C:\\diag\\init.dll", &dll, MapImageOptions::default())
+                .expect("map initialized");
+            assert!(init.attached);
+            assert_eq!(mock.state.borrow().three_arg_calls.len(), 3);
+
+            mock.state.borrow_mut().three_arg_calls.clear();
+            let unmapped = session
+                .unmap_image_with(init.base, UnmapImageOptions::no_detach())
+                .expect("unmap --no-detach");
+            assert_eq!(unmapped, init);
+            assert!(
+                mock.state.borrow().three_arg_calls.is_empty(),
+                "--no-detach must skip all detach invocations"
+            );
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            let _ = session.close();
+        });
+    }
+
+    #[test]
+    fn map_image_entry_false_rolls_back_stub_and_image_without_taint() {
+        let kernel = test_kernel();
+        let alloc_model = SyntheticModel::new();
+        let mock = MockSessionBackend::new_default();
+        let dll = build_disk_dll_with_tls_and_entry(TEST_MAP_PREF_BASE, 0x1000, &[0x1020]);
+
+        with_backend_and_alloc(Rc::new(mock.clone()), alloc_model.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+
+            // Case 1: Entry returns exact `0` (`FALSE`).
+            {
+                let mut st = mock.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // TLS callback (void)
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // DllMain -> FALSE
+                st.events.clear();
+            }
+            let err = session
+                .map_image("C:\\diag\\fail_false.dll", &dll, MapImageOptions::default())
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::ImageInitFailed {
+                    name: "fail_false.dll".to_owned(),
+                    base: TEST_MAP_PREF_BASE,
+                    entry_va: TEST_MAP_PREF_BASE + 0x1000,
+                    result: 0,
+                }
+            );
+            assert!(!session.is_tainted(), "normal FALSE return must NOT taint the session");
+            assert!(session.mapped_modules().is_empty());
+            assert!(
+                mock.state.borrow().remote_regions.is_empty(),
+                "both stub and image allocations must be freed on FALSE rollback"
+            );
+            assert!(
+                mock.state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == TEST_MAP_PREF_BASE))
+            );
+
+            // Case 2: Entry returns `0xFFFF_FFFF_0000_0000` (low 32-bit Win32 `BOOL` == `FALSE`).
+            {
+                let mut st = mock.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(1)); // TLS callback
+                st.three_arg_plan
+                    .push_back(ThreeArgScript::Return(0xFFFF_FFFF_0000_0000)); // BOOL == FALSE
+            }
+            let err2 = session
+                .map_image("C:\\diag\\fail_low32.dll", &dll, MapImageOptions::default())
+                .unwrap_err();
+            assert_eq!(
+                err2,
+                SessionError::ImageInitFailed {
+                    name: "fail_low32.dll".to_owned(),
+                    base: TEST_MAP_PREF_BASE,
+                    entry_va: TEST_MAP_PREF_BASE + 0x1000,
+                    result: 0xFFFF_FFFF_0000_0000,
+                }
+            );
+            assert!(!session.is_tainted());
+            assert!(mock.state.borrow().remote_regions.is_empty());
+
+            // Session remains clean and usable for a subsequent mapping.
+            let ok = session
+                .map_image("C:\\diag\\recover.dll", &dll, MapImageOptions::default())
+                .expect("subsequent map succeeds after FALSE rollback");
+            assert!(ok.attached);
+            assert_eq!(ok.entry_result, Some(1));
+
+            let _ = session.close();
+        });
+        assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    #[test]
+    fn map_image_attach_timeout_and_abort_taint_and_release_without_virtual_free() {
+        let kernel = test_kernel();
+        let dll = build_disk_dll_with_tls_and_entry(TEST_MAP_PREF_BASE, 0x1000, &[0x1020]);
+
+        // Case 1: RemoteThread attach timeout on TLS callback.
+        let mock_to = MockSessionBackend::new_default();
+        with_mock(mock_to.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            let reg = session.alloc_region(0x1000, PAGE_READWRITE).expect("reg");
+            {
+                let mut st = mock_to.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Timeout);
+                st.events.clear();
+            }
+            let err = session
+                .map_image(
+                    "C:\\diag\\timeout_tls.dll",
+                    &dll,
+                    MapImageOptions {
+                        timeout_ms: 40,
+                        ..MapImageOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::InvokeTimeout {
+                    target_va: TEST_MAP_PREF_BASE + 0x1020,
+                    timeout_ms: 40,
+                    context_restored: false,
+                }
+            );
+            assert!(session.is_tainted());
+            assert!(session.mapped_modules().is_empty());
+            // Neither the stub nor the mapped image was freed via VirtualFreeEx!
+            assert!(
+                !mock_to
+                    .state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { .. }))
+            );
+            assert!(mock_to.state.borrow().remote_regions.contains_key(&TEST_MAP_PREF_BASE));
+            assert_eq!(mock_to.state.borrow().remote_regions.len(), 3); // reg + image + stub
+
+            // Subsequent close skips VirtualFreeEx on `reg` due to taint.
+            mock_to.state.borrow_mut().events.clear();
+            let report = session.close();
+            assert!(report.tainted);
+            assert!(report.skipped_tainted);
+            assert!(report.freed_regions.is_empty());
+            assert!(
+                !mock_to
+                    .state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { addr } if *addr == reg))
+            );
+        });
+
+        // Case 2: ThreadHijack attach timeout on entry point -> restores context, taints, releases
+        //         adapter stub and image without VirtualFreeEx.
+        let mock_hj = MockSessionBackend::new_default();
+        let orig_ctx = mock_hj.state.borrow().thread_context;
+        with_mock(mock_hj.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            {
+                let mut st = mock_hj.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // TLS cb succeeds
+                st.three_arg_plan.push_back(ThreeArgScript::Timeout); // entry times out
+            }
+            let err = session
+                .map_image(
+                    "C:\\diag\\hj_timeout.dll",
+                    &dll,
+                    MapImageOptions {
+                        invoke_mode: InvokeMode::ThreadHijack { tid: 999 },
+                        timeout_ms: 25,
+                        ..MapImageOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::InvokeTimeout {
+                    target_va: TEST_MAP_PREF_BASE + 0x1000,
+                    timeout_ms: 25,
+                    context_restored: true,
+                }
+            );
+            assert!(session.is_tainted());
+            assert!(session.mapped_modules().is_empty());
+            assert_eq!(mock_hj.state.borrow().suspend_count, 0);
+            assert_eq!(mock_hj.state.borrow().thread_context.Rip, orig_ctx.Rip);
+            assert_eq!(mock_hj.state.borrow().thread_context.Rsp, orig_ctx.Rsp);
+            assert!(mock_hj.state.borrow().remote_regions.contains_key(&TEST_MAP_PREF_BASE));
+            // Image + timed-out adapter stub remain unreleased via VirtualFreeEx (hijack scratch
+            // was freed after context restore, and TLS cb stub was freed after clean TLS return).
+            assert_eq!(mock_hj.state.borrow().remote_regions.len(), 2);
+
+            let _ = session.close();
+        });
+
+        // Case 3: Unhandled abort (`completed == 0`) on entry point -> taints & releases without
+        //         VirtualFreeEx.
+        let mock_ab = MockSessionBackend::new_default();
+        with_mock(mock_ab.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            {
+                let mut st = mock_ab.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(0)); // TLS cb succeeds
+                st.three_arg_plan.push_back(ThreeArgScript::Abort {
+                    exit_code: 0xC000_0005,
+                }); // entry crashes
+            }
+            let err = session
+                .map_image("C:\\diag\\crash.dll", &dll, MapImageOptions::default())
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::InvokeAborted {
+                    target_va: TEST_MAP_PREF_BASE + 0x1000,
+                    exit_code: 0xC000_0005,
+                }
+            );
+            assert!(session.is_tainted());
+            assert!(session.mapped_modules().is_empty());
+            assert!(mock_ab.state.borrow().remote_regions.contains_key(&TEST_MAP_PREF_BASE));
+            assert_eq!(mock_ab.state.borrow().remote_regions.len(), 2); // image + aborted stub
+
+            let report = session.close();
+            assert!(report.tainted);
+            assert!(report.skipped_tainted);
+        });
+    }
+
+    #[test]
+    fn unmap_image_and_close_detach_timeout_and_abort_taint_and_release_without_virtual_free() {
+        let kernel = test_kernel();
+        let dll = build_disk_dll_with_tls_and_entry(TEST_MAP_PREF_BASE, 0x1000, &[0x1020, 0x1040]);
+
+        // Case 1: `unmap_image` detach timeout on entry point taints & releases without VirtualFreeEx.
+        let mock_unmap_to = MockSessionBackend::new_default();
+        with_mock(mock_unmap_to.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            let m = session
+                .map_image("C:\\diag\\detach_to.dll", &dll, MapImageOptions::default())
+                .expect("map");
+            {
+                let mut st = mock_unmap_to.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Timeout);
+                st.events.clear();
+            }
+            let err = session
+                .unmap_image_with(
+                    m.base,
+                    UnmapImageOptions {
+                        run_detach: true,
+                        invoke_mode: InvokeMode::RemoteThread,
+                        timeout_ms: 35,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::InvokeTimeout {
+                    target_va: m.base + 0x1000,
+                    timeout_ms: 35,
+                    context_restored: false,
+                }
+            );
+            assert!(session.is_tainted());
+            assert!(session.mapped_modules().is_empty());
+            assert!(
+                !mock_unmap_to
+                    .state
+                    .borrow()
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, SessionEvent::RemoteFree { .. }))
+            );
+            assert!(mock_unmap_to.state.borrow().remote_regions.contains_key(&m.base));
+            assert_eq!(mock_unmap_to.state.borrow().remote_regions.len(), 2); // image + stub
+
+            let report = session.close();
+            assert!(report.tainted);
+            assert!(report.skipped_tainted);
+        });
+
+        // Case 2: `unmap_image` detach abort on reverse TLS callback taints & releases without
+        //         VirtualFreeEx.
+        let mock_unmap_ab = MockSessionBackend::new_default();
+        with_mock(mock_unmap_ab.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            let m = session
+                .map_image("C:\\diag\\detach_ab.dll", &dll, MapImageOptions::default())
+                .expect("map");
+            {
+                let mut st = mock_unmap_ab.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Return(1)); // entry detach ok
+                st.three_arg_plan.push_back(ThreeArgScript::Abort {
+                    exit_code: 0xC000_001D,
+                }); // reverse TLS cb1 aborts
+            }
+            let err = session.unmap_image(m.base).unwrap_err();
+            assert_eq!(
+                err,
+                SessionError::InvokeAborted {
+                    target_va: m.base + 0x1040,
+                    exit_code: 0xC000_001D,
+                }
+            );
+            assert!(session.is_tainted());
+            assert!(session.mapped_modules().is_empty());
+            assert!(mock_unmap_ab.state.borrow().remote_regions.contains_key(&m.base));
+            assert_eq!(mock_unmap_ab.state.borrow().remote_regions.len(), 2); // image + aborted stub
+
+            let _ = session.close();
+        });
+
+        // Case 3: `close()` detach timeout on the top LIFO mapped module taints the session,
+        //         releases `m2` without VirtualFreeEx, and skips detaching/freeing `m1`, unloading
+        //         `loaded`, and freeing `region`.
+        let mock_close_to = MockSessionBackend::new_default();
+        with_mock(mock_close_to.clone(), || {
+            let mut session = TargetSession::open(&kernel, TARGET_PID).expect("open");
+            let r1 = session.alloc_region(0x1000, PAGE_READWRITE).expect("r1");
+            let _loaded = session.load_module("C:\\diag\\loaded.dll").expect("loaded");
+            let m1 = session
+                .map_image("C:\\diag\\m1.dll", &dll, MapImageOptions::default())
+                .expect("map m1");
+            let m2 = session
+                .map_image("C:\\diag\\m2.dll", &dll, MapImageOptions::default())
+                .expect("map m2");
+
+            {
+                let mut st = mock_close_to.state.borrow_mut();
+                st.three_arg_plan.push_back(ThreeArgScript::Timeout); // m2 entry detach times out
+                st.events.clear();
+                st.three_arg_calls.clear();
+            }
+
+            let report = session.close();
+            assert!(report.process_alive);
+            assert!(report.tainted);
+            assert!(report.skipped_tainted);
+            assert!(report.mapped_modules.is_empty());
+            assert!(report.unloaded_modules.is_empty());
+            assert!(report.freed_regions.is_empty());
+            assert_eq!(report.errors.len(), 1);
+            assert!(report.errors[0].contains("m2.dll"));
+
+            // Only `m2`'s entry detach was attempted; `m1` was never detached, no FreeLibrary,
+            // and ZERO VirtualFreeEx on `m2`, `m1`, `r1`, or the timed-out stub.
+            assert_eq!(mock_close_to.state.borrow().three_arg_calls.len(), 1);
+            assert_eq!(
+                mock_close_to.state.borrow().three_arg_calls[0].target_va,
+                m2.base + 0x1000
+            );
+            let events = mock_close_to.state.borrow().events.clone();
+            let free_lib_va = KERNEL32_BASE + u64::from(FREE_LIBRARY_RVA);
+            assert!(!events.iter().any(|e| matches!(e, SessionEvent::RemoteFree { .. })));
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                SessionEvent::CreateRemoteThread { start, .. } if *start == free_lib_va
+            )));
+            assert!(mock_close_to.state.borrow().remote_regions.contains_key(&m2.base));
+            assert!(mock_close_to.state.borrow().remote_regions.contains_key(&m1.base));
+            assert!(mock_close_to.state.borrow().remote_regions.contains_key(&r1));
+        });
     }
 }

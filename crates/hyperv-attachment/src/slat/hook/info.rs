@@ -35,19 +35,32 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-/// Single SLAT shadow-hook record mapping a guest physical address to its original and shadow HPAs,
-/// plus ownership tracking for Ring -1 hidden-heap shadow backing pages.
+/// Single SLAT shadow-hook or dual-backing record mapping a guest physical address to its
+/// original, `HYPERV`, and `SHADOW` HPAs, ownership tracking for Ring -1 hidden-heap shadow
+/// backing pages, dual-backing marker, and original `HYPERV` leaf permissions.
 ///
 /// Mirrors `slat::hook::info` in `reference-hyper-reV/hyperv-attachment/src/slat/hook/info.hpp`,
-/// extended with `shadow_owned` so Ring -1 reclaims superseded/removed hidden-heap shadow pages
-/// strictly through the epoch-acknowledged retired-page queue.
+/// extended with:
+/// - `hyperv_hpa`: active `HYPERV` backing HPA (`original_hpa` for ordinary hooks, backing `A`
+///   for dual-mapped entries),
+/// - `shadow_owned`: `true` iff `shadow_hpa` is a Ring -1 hidden-heap page that must be
+///   reclaimed through the epoch-acknowledged retired-page queue (`false` for guest-RAM dual
+///   backings),
+/// - `dual_mapped`: `true` iff installed via `HcType::DualMapSet` (fail-closed against ordinary
+///   `HookRemove` / `HookSwap` / `HookSwapPair`),
+/// - `orig_hyperv_perm`: compact encoded pre-mutation `HYPERV` leaf permissions (low 3 bits =
+///   `PagePerm`, bit 3 = Intel MBEC `UME ^ X` delta) restored by `DualMapRemove`.
+///
 /// Raw addresses (including `0` and unaligned values) are stored verbatim as plain data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::slat) struct HookInfo {
     pub(in crate::slat) gpa: PhysAddr,
     pub(in crate::slat) original_hpa: PhysAddr,
     pub(in crate::slat) shadow_hpa: PhysAddr,
+    pub(in crate::slat) hyperv_hpa: PhysAddr,
     pub(in crate::slat) shadow_owned: bool,
+    pub(in crate::slat) dual_mapped: bool,
+    pub(in crate::slat) orig_hyperv_perm: u8,
 }
 
 /// Tracked cross-page split-instruction execute grant in `slat::cr3::SHADOW`.
@@ -129,6 +142,15 @@ impl RetiredPtQueue {
         RETIRED_PT_QUEUE_CAP
     }
 
+    /// Returns `true` iff any queued retired entry matches `page_hpa` (page-aligned).
+    #[must_use]
+    pub(in crate::slat) fn contains_phys(&self, page_hpa: PhysAddr) -> bool {
+        let target = page_hpa & !0xFFFu64;
+        self.entries[..self.len]
+            .iter()
+            .any(|e| (e.pt_phys & !0xFFFu64) == target)
+    }
+
     /// Appends `entry` to the fixed-size queue, deduplicating by `pt_phys` (keeping the maximum
     /// `retire_epoch` so the same physical page can never be freed twice).
     ///
@@ -190,7 +212,7 @@ struct Node {
 }
 
 const _: () = {
-    assert!(size_of::<HookInfo>() == 32);
+    assert!(size_of::<HookInfo>() == 40);
     assert!(align_of::<HookInfo>() == 8);
     assert!(size_of::<SplitExecGrant>() == 16);
     assert!(align_of::<SplitExecGrant>() == 8);
@@ -198,7 +220,7 @@ const _: () = {
     assert!(align_of::<RetiredPt>() == 8);
     assert!(RETIRED_PT_QUEUE_CAP == 64);
     assert!(size_of::<HookState>() < 4096);
-    assert!(size_of::<Node>() == 40);
+    assert!(size_of::<Node>() == 48);
     assert!(align_of::<Node>() == 8);
     assert!(offset_of!(Node, next) == 0);
     assert!(offset_of!(Node, value) == 8);
@@ -694,7 +716,10 @@ mod tests {
             gpa: (id + 1) * 0x1000,
             original_hpa: 0x10_0000 + id * 0x1000,
             shadow_hpa: 0x20_0000 + id * 0x1000,
+            hyperv_hpa: 0x10_0000 + id * 0x1000,
             shadow_owned: true,
+            dual_mapped: false,
+            orig_hyperv_perm: 7,
         }
     }
 
@@ -849,7 +874,10 @@ mod tests {
             gpa: 0x0008_0000 + generation * 0x1000,
             original_hpa: orig,
             shadow_hpa: orig ^ 0x1000_0000,
+            hyperv_hpa: orig,
             shadow_owned: (generation & 1) != 0,
+            dual_mapped: false,
+            orig_hyperv_perm: 7,
         }
     }
 
@@ -906,9 +934,9 @@ mod tests {
 
     #[test]
     fn const_empty_layout_and_default_state() {
-        assert_eq!(size_of::<HookInfo>(), 32);
+        assert_eq!(size_of::<HookInfo>(), 40);
         assert_eq!(align_of::<HookInfo>(), 8);
-        assert_eq!(size_of::<Node>(), 40);
+        assert_eq!(size_of::<Node>(), 48);
         assert_eq!(align_of::<Node>(), 8);
         assert_eq!(offset_of!(Node, next), 0);
         assert_eq!(offset_of!(Node, value), 8);
@@ -920,7 +948,10 @@ mod tests {
                 gpa: 0,
                 original_hpa: 0,
                 shadow_hpa: 0,
+                hyperv_hpa: 0,
                 shadow_owned: false,
+                dual_mapped: false,
+                orig_hyperv_perm: 0,
             }
         );
 
@@ -1038,42 +1069,51 @@ mod tests {
                 original_hpa: 0,
                 shadow_hpa: 0,
                 shadow_owned: false,
+                ..HookInfo::default()
             };
             let e1 = HookInfo {
                 gpa: 0x0000_1234_5678_9ab7,
                 original_hpa: 0x0000_2000_0000_0003,
                 shadow_hpa: 0x0000_3000_0000_0fff,
+                hyperv_hpa: 0x0000_4000_0000_0005,
                 shadow_owned: true,
+                dual_mapped: true,
+                orig_hyperv_perm: 5,
             };
             let e2 = HookInfo {
                 gpa: u64::MAX,
                 original_hpa: 0xFFFF_FFFF_FFFF_F000,
                 shadow_hpa: 0x8000_0000_0000_0001,
                 shadow_owned: true,
+                ..HookInfo::default()
             };
             let e3 = HookInfo {
                 gpa: 0x4000,
                 original_hpa: 0x0010_0000,
                 shadow_hpa: 0x0020_0000,
                 shadow_owned: false,
+                ..HookInfo::default()
             };
             let e4 = HookInfo {
                 gpa: 0x5000,
                 original_hpa: 0x0011_0000,
                 shadow_hpa: 0x0021_0000,
                 shadow_owned: true,
+                ..HookInfo::default()
             };
             let e5 = HookInfo {
                 gpa: 0x4000,
                 original_hpa: 0x0030_0000,
                 shadow_hpa: 0x0040_0000,
                 shadow_owned: true,
+                ..HookInfo::default()
             };
             let e6 = HookInfo {
                 gpa: 0x4000,
                 original_hpa: 0x0010_0000,
                 shadow_hpa: 0x0020_0000,
                 shadow_owned: false,
+                ..HookInfo::default()
             };
 
             let mut list = HookList::new();
@@ -1428,12 +1468,14 @@ mod tests {
             original_hpa: 0xBEEF_0001,
             shadow_hpa: 0xCAFE_0002,
             shadow_owned: true,
+            ..HookInfo::default()
         };
         let extra = HookInfo {
             gpa: 0xF00D_0009,
             original_hpa: 0x1234_0001,
             shadow_hpa: 0x5678_0002,
             shadow_owned: true,
+            ..HookInfo::default()
         };
 
         // Part A: Zero free pages — pushing into an empty list fails with Err(rejected).
@@ -1553,12 +1595,14 @@ mod tests {
                     original_hpa: 0,
                     shadow_hpa: 0,
                     shadow_owned: false,
+                    ..HookInfo::default()
                 },
                 HookInfo {
                     gpa: 0x0000_0001_0000_0005,
                     original_hpa: 0x0000_0002_0000_0007,
                     shadow_hpa: 0x0000_0003_0000_0009,
                     shadow_owned: true,
+                    ..HookInfo::default()
                 },
                 make_entry(2),
                 make_entry(3),
@@ -1570,6 +1614,7 @@ mod tests {
                     original_hpa: 0,
                     shadow_hpa: u64::MAX,
                     shadow_owned: true,
+                    ..HookInfo::default()
                 },
             ];
 
@@ -1783,7 +1828,10 @@ mod tests {
                     gpa: 0x0001_0000,
                     original_hpa: 0x0050_0000,
                     shadow_hpa: 0x0050_0000 ^ 0x1000_0000,
+                    hyperv_hpa: 0x0050_0000,
                     shadow_owned: true,
+                    dual_mapped: false,
+                    orig_hyperv_perm: 7,
                 };
 
                 let aborted = AtomicBool::new(false);

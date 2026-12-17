@@ -16,10 +16,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use shared::hypercall::{
     BIND_SESSION_ACK, BOOT_KEY_VAR_NAME, BOOT_KEY_VAR_NAME_UTF16, BOOT_KEY_VAR_SIZE,
-    BOOT_KEY_VENDOR_GUID_STR, HOOK_SHADOW_FLAG_MASK, HOOK_SHADOW_PAGE_SIZE, HcInfo, HcMemStatus,
-    HcParams, HcType, HookShadowRequest, HookSwapPairRequest, KERNEL_CR3_FLAG_MASK,
-    KERNEL_CR3_FLAG_REFRESH, MAX_MEM_OP_LEN, MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_STATUS_MASK,
-    MemOpRequest, MemOpResponse, UNBIND_SESSION_ACK, is_valid_key_value, normalize_cr3,
+    BOOT_KEY_VENDOR_GUID_STR, DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG, DUAL_MAP_FLAG_BACKING_VA,
+    DUAL_MAP_FLAG_MASK, DUAL_MAP_FLAG_SHADOW_RX, DUAL_MAP_RESP_ACK_BIT, DUAL_MAP_RESP_EPOCH_SHIFT,
+    DUAL_MAP_RESP_QUIESCED_BIT, DUAL_MAP_RESP_STATUS_MASK, DualMapRequest, DualMapResponse,
+    DualMapStatus, HOOK_SHADOW_FLAG_MASK, HOOK_SHADOW_PAGE_SIZE, HcInfo, HcMemStatus, HcParams,
+    HcType, HookShadowRequest, HookSwapPairRequest, KERNEL_CR3_FLAG_MASK, KERNEL_CR3_FLAG_REFRESH,
+    MAX_MEM_OP_LEN, MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_STATUS_MASK, MemOpRequest, MemOpResponse,
+    UNBIND_SESSION_ACK, is_valid_key_value, normalize_cr3,
 };
 use shared::log::LogEntry;
 
@@ -300,6 +303,22 @@ const _: () = assert!(HcType::HookSwapPair as u64 == 14);
 const _: () = assert!(HcType::BindSession as u64 == 15);
 const _: () = assert!(HcType::UnbindSession as u64 == 16);
 const _: () = assert!(HcType::KernelCr3 as u64 == 17);
+const _: () = assert!(HcType::DualMapSet as u64 == 18);
+const _: () = assert!(HcType::DualMapRemove as u64 == 19);
+const _: () = assert!(DUAL_MAP_FLAG_BACKING_VA == 1);
+const _: () = assert!(DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG == 2);
+const _: () = assert!(DUAL_MAP_FLAG_SHADOW_RX == 4);
+const _: () = assert!(DUAL_MAP_FLAG_MASK == 7);
+const _: () = assert!(DUAL_MAP_RESP_STATUS_MASK == 0xFFFF);
+const _: () = assert!(DUAL_MAP_RESP_QUIESCED_BIT == (1u64 << 16));
+const _: () = assert!(DUAL_MAP_RESP_ACK_BIT == (1u64 << 31));
+const _: () = assert!(DUAL_MAP_RESP_EPOCH_SHIFT == 32);
+const _: () = assert!(size_of::<DualMapRequest>() == 40);
+const _: () = assert!(align_of::<DualMapRequest>() == 8);
+const _: () = assert!(size_of::<DualMapStatus>() == 2);
+const _: () = assert!(align_of::<DualMapStatus>() == 2);
+const _: () = assert!(size_of::<DualMapResponse>() == 8);
+const _: () = assert!(align_of::<DualMapResponse>() == 8);
 const _: () = assert!(KERNEL_CR3_FLAG_REFRESH == 1);
 const _: () = assert!(KERNEL_CR3_FLAG_MASK == KERNEL_CR3_FLAG_REFRESH);
 const _: () = assert!(KERNEL_CR3_ACQUIRE_ATTEMPTS == 20);
@@ -750,6 +769,32 @@ pub unsafe fn hook_swap_pair(
     };
     // SAFETY: Forwarded to caller contract.
     unsafe { send(HcType::HookSwapPair, req.to_args()) != 0 }
+}
+
+/// Sends `HcType::DualMapSet` (`18`) to install a dual-backing SLAT mapping on `req.target_gpa`
+/// (`HYPERV` -> `backing_a` RW/NX, `SHADOW` -> `backing_b` RWX or RX) and returns the decoded
+/// [`DualMapResponse`].
+///
+/// # Safety
+/// - Compatible `hyperv-attachment` must be active in Ring -1 and bound to the calling session.
+/// - `req.target_gpa`, `req.backing_a`, and `req.backing_b` must refer to valid, resident,
+///   pinned 4 KiB pages compatible with dual-backing execution and guest memory invariants.
+pub unsafe fn dual_map_set(req: DualMapRequest) -> DualMapResponse {
+    // SAFETY: Forwarded to caller contract.
+    DualMapResponse::from_raw(unsafe { send(HcType::DualMapSet, req.to_args()) })
+}
+
+/// Sends `HcType::DualMapRemove` (`19`) to remove an active dual-backing SLAT mapping on
+/// `target_gpa`, restoring both `HYPERV` and `SHADOW` leaves to `original_hpa` and original
+/// permissions, and returns the decoded [`DualMapResponse`].
+///
+/// # Safety
+/// - Compatible `hyperv-attachment` must be active in Ring -1 and bound to the calling session.
+/// - Callers must ensure no concurrent guest execution depends on the dual-mapped views during
+///   or after removal.
+pub unsafe fn dual_map_remove(target_gpa: u64) -> DualMapResponse {
+    // SAFETY: Forwarded to caller contract.
+    DualMapResponse::from_raw(unsafe { send(HcType::DualMapRemove, [target_gpa, 0, 0, 0, 0]) })
 }
 
 /// Sends `HcType::HidePage` (`7`) to hide `target_gpa` in SLAT behind the zero page.
@@ -5307,5 +5352,76 @@ mod tests {
         assert_eq!(alloc_err.kind, MemOpErrorKind::LocalAllocFailed);
         assert_eq!(alloc_model.events().len(), 1);
         assert_eq!(alloc_model.live_count(), 0);
+    }
+
+    #[test]
+    fn dual_map_set_and_remove_wrappers_pack_args_and_decode_response() {
+        use super::{dual_map_remove, dual_map_set};
+        use shared::hypercall::{
+            DUAL_MAP_FLAG_BACKING_VA, DUAL_MAP_FLAG_SHADOW_RX, DualMapRequest, DualMapResponse,
+        };
+
+        const TEST_KEY: u64 = 0xA1B2_C3D4_E5F6;
+        let req = DualMapRequest {
+            target_gpa: 0x0000_0001_0000_0000,
+            backing_a: 0x0000_0002_0000_0000,
+            backing_b: 0x0000_0003_0000_0000,
+            flags: DUAL_MAP_FLAG_BACKING_VA | DUAL_MAP_FLAG_SHADOW_RX,
+            reserved: 0,
+        };
+
+        // Uninitialized key fails closed with unacknowledged 0 without invoking transport.
+        with_test_key(None, || {
+            super::test_transport::with_mock_transport(
+                |_| panic!("must not dispatch without runtime key"),
+                || {
+                    let r_set = unsafe { dual_map_set(req) };
+                    assert!(!r_set.is_acknowledged());
+                    assert_eq!(r_set.status(), None);
+                    let r_rm = unsafe { dual_map_remove(req.target_gpa) };
+                    assert!(!r_rm.is_acknowledged());
+                    assert_eq!(r_rm.status(), None);
+                },
+            );
+        });
+
+        let seen = RefCell::new(Vec::<(HcType, [u64; 5])>::new());
+        with_test_key(Some(TEST_KEY), || {
+            super::test_transport::with_mock_transport(
+                |params| {
+                    // SAFETY: `with_mock_transport` passes a live, aligned stack `HcParams`.
+                    let p = unsafe { *params };
+                    assert!(p.info.matches_key(TEST_KEY));
+                    let hc = p.info.hc_type().expect("valid HcType");
+                    seen.borrow_mut().push((hc, p.args));
+                    match hc {
+                        HcType::DualMapSet => DualMapResponse::ok(true, 41).raw(),
+                        HcType::DualMapRemove => DualMapResponse::ok(false, 42).raw(),
+                        other => panic!("unexpected HcType {other:?}"),
+                    }
+                },
+                || {
+                    let set_resp = unsafe { dual_map_set(req) };
+                    assert_eq!(set_resp, DualMapResponse::ok(true, 41));
+                    assert!(set_resp.is_ok());
+                    assert!(set_resp.is_quiesced());
+                    assert_eq!(set_resp.epoch(), 41);
+
+                    let rm_resp = unsafe { dual_map_remove(req.target_gpa) };
+                    assert_eq!(rm_resp, DualMapResponse::ok(false, 42));
+                    assert!(rm_resp.is_ok());
+                    assert!(!rm_resp.is_quiesced());
+                    assert_eq!(rm_resp.epoch(), 42);
+                },
+            );
+        });
+
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &[
+                (HcType::DualMapSet, req.to_args()),
+                (HcType::DualMapRemove, [req.target_gpa, 0, 0, 0, 0]),
+            ]
+        );
     }
 }

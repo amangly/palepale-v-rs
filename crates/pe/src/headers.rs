@@ -54,6 +54,16 @@ pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+/// Reads a little-endian `u64` from `bytes` at `offset`.
+#[inline]
+pub(crate) fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
 /// MS-DOS MZ header (`IMAGE_DOS_HEADER`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +122,13 @@ impl FileHeader {
     pub const MACHINE_X64: u16 = 0x8664;
     /// ARM64 machine type (`IMAGE_FILE_MACHINE_ARM64`).
     pub const MACHINE_ARM64: u16 = 0xAA64;
+
+    /// Relocation information was stripped from the file (`IMAGE_FILE_RELOCS_STRIPPED`).
+    pub const CHAR_RELOCS_STRIPPED: u16 = 0x0001;
+    /// Image file is valid and can be run (`IMAGE_FILE_EXECUTABLE_IMAGE`).
+    pub const CHAR_EXECUTABLE_IMAGE: u16 = 0x0002;
+    /// Image file is a dynamic-link library (`IMAGE_FILE_DLL`).
+    pub const CHAR_DLL: u16 = 0x2000;
 }
 
 // SAFETY: `FileHeader` is `#[repr(C)]`, has zero implicit padding (`0x14` bytes), and every byte
@@ -133,10 +150,32 @@ impl DataDirectory {
     pub const EXPORT_INDEX: usize = 0;
     /// Data directory slot index for the import table.
     pub const IMPORT_INDEX: usize = 1;
+    /// Data directory slot index for the resource table.
+    pub const RESOURCE_INDEX: usize = 2;
+    /// Data directory slot index for the exception table (`.pdata`).
+    pub const EXCEPTION_INDEX: usize = 3;
+    /// Data directory slot index for the attribute certificate (security) table.
+    pub const SECURITY_INDEX: usize = 4;
     /// Data directory slot index for the base relocation table.
     pub const BASERELOC_INDEX: usize = 5;
+    /// Data directory slot index for the debug directory.
+    pub const DEBUG_INDEX: usize = 6;
+    /// Data directory slot index for architecture-specific data.
+    pub const ARCHITECTURE_INDEX: usize = 7;
+    /// Data directory slot index for the global pointer register RVA.
+    pub const GLOBALPTR_INDEX: usize = 8;
     /// Data directory slot index for the TLS table.
     pub const TLS_INDEX: usize = 9;
+    /// Data directory slot index for the load configuration table.
+    pub const LOAD_CONFIG_INDEX: usize = 10;
+    /// Data directory slot index for the bound import table.
+    pub const BOUND_IMPORT_INDEX: usize = 11;
+    /// Data directory slot index for the Import Address Table (IAT).
+    pub const IAT_INDEX: usize = 12;
+    /// Data directory slot index for the delay-load import descriptors.
+    pub const DELAY_IMPORT_INDEX: usize = 13;
+    /// Data directory slot index for the CLR / COM runtime header.
+    pub const COM_DESCRIPTOR_INDEX: usize = 14;
 
     /// Returns `true` if both `virtual_address` and `size` are non-zero.
     #[inline]
@@ -353,6 +392,22 @@ const _: () = {
     assert!(offset_of!(DataDirectories, delay_import) == 0x68);
     assert!(offset_of!(DataDirectories, com_descriptor) == 0x70);
     assert!(offset_of!(DataDirectories, reserved) == 0x78);
+
+    assert!(DataDirectory::EXPORT_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, exports));
+    assert!(DataDirectory::IMPORT_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, imports));
+    assert!(DataDirectory::RESOURCE_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, resource));
+    assert!(DataDirectory::EXCEPTION_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, exception));
+    assert!(DataDirectory::SECURITY_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, security));
+    assert!(DataDirectory::BASERELOC_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, basereloc));
+    assert!(DataDirectory::DEBUG_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, debug));
+    assert!(DataDirectory::ARCHITECTURE_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, architecture));
+    assert!(DataDirectory::GLOBALPTR_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, globalptr));
+    assert!(DataDirectory::TLS_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, tls));
+    assert!(DataDirectory::LOAD_CONFIG_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, load_config));
+    assert!(DataDirectory::BOUND_IMPORT_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, bound_import));
+    assert!(DataDirectory::IAT_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, iat));
+    assert!(DataDirectory::DELAY_IMPORT_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, delay_import));
+    assert!(DataDirectory::COM_DESCRIPTOR_INDEX * size_of::<DataDirectory>() == offset_of!(DataDirectories, com_descriptor));
 
     assert!(size_of::<OptionalHeader64>() == 0xF0);
     assert!(OptionalHeader64::FIXED_SIZE == 0x70);

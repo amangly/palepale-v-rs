@@ -59,7 +59,12 @@ use crate::arch::{
 use crate::mem::{
     self,
     alloc::page,
-    guest::{IDENTITY_MAP_LIMIT, active_phys_mem_guard, copy_from_guest_va_guarded},
+    guest::{
+        IDENTITY_MAP_LIMIT, PhysMemGuard, WalkedTableSet, active_phys_mem_guard,
+        copy_from_guest_va_guarded, translate_slat_bounded_recording,
+        translate_va_with_slat_bounded_recording, validate_dual_map_remove_gpa,
+        validate_dual_map_request,
+    },
 };
 use crate::slat::cr3;
 use crate::sync::SpinLock;
@@ -68,6 +73,10 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicU64, Ordering};
 use ia32::cr::Cr3;
 use shared::boot_info::BootInfo;
+use shared::hypercall::{
+    DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG, DUAL_MAP_FLAG_BACKING_VA, DUAL_MAP_FLAG_SHADOW_RX,
+    DualMapRequest, DualMapResponse, DualMapStatus, normalize_cr3,
+};
 
 /// Minimum free 4 KiB pages reserved in the Ring -1 hidden heap after any hook shadow-page
 /// allocation (`1 MiB`) so shadow-page backing can never starve SLAT page-split PT or slab
@@ -154,7 +163,72 @@ const _: () = {
         513,
         0x0000_0000
     ));
+
+    // Pin O(1) wrapping 4 KiB heap-membership check.
+    assert!(!phys_in_heap_range(0x0020_0000, 0x0020_0000, 0));
+    assert!(!phys_in_heap_range(0x001F_F000, 0x0020_0000, 2));
+    assert!(phys_in_heap_range(0x0020_0000, 0x0020_0000, 2));
+    assert!(phys_in_heap_range(0x0020_1000, 0x0020_0000, 2));
+    assert!(!phys_in_heap_range(0x0020_2000, 0x0020_0000, 2));
+    assert!(phys_in_heap_range(0x0000_0000, 0xFFFF_FFFF_FFFF_F000, 2));
+    assert!(!phys_in_heap_range(0x0000_0000, 0xFFFF_FFFF_FFFF_F000, 1));
 };
+
+/// Returns `true` if `addr`'s 4 KiB page lies within the declared wrapping heap range
+/// `[heap_gpa, heap_gpa + heap_pages * PAGE_SIZE)` (matching `hide.rs` wrapping arithmetic).
+#[inline]
+const fn phys_in_heap_range(addr: PhysAddr, heap_gpa: PhysAddr, heap_pages: usize) -> bool {
+    if heap_pages == 0 {
+        return false;
+    }
+    const TOTAL_4K_PAGES: u64 = 1u64 << (64 - PAGE_SHIFT);
+    const PFN_64_MASK: u64 = TOTAL_4K_PAGES - 1;
+    let count = heap_pages as u64;
+    if count >= TOTAL_4K_PAGES {
+        return true;
+    }
+    let start_pfn = heap_gpa >> PAGE_SHIFT;
+    let addr_pfn = addr >> PAGE_SHIFT;
+    let dist = addr_pfn.wrapping_sub(start_pfn) & PFN_64_MASK;
+    dist < count
+}
+
+/// Bit 3 of `HookInfo::orig_hyperv_perm`: set on Intel EPT iff the original leaf had
+/// `user_mode_execute != execute_access` (split MBEC supervisor/user execute state).
+#[cfg(feature = "intel")]
+const INTEL_UME_XOR_BIT: u8 = 1 << 3;
+
+/// Compactly encodes a leaf `SlatPte`'s architectural permission bits into `u8`:
+/// - bits `[2:0]`: `PagePerm` (`READ | WRITE | EXECUTE`),
+/// - bit `3` (Intel only): `execute_access ^ user_mode_execute` so MBEC split-execute leaves
+///   restore bit-for-bit identically while ordinary leaves (`X == UME`) equal `PagePerm.0`.
+#[inline]
+fn encode_slat_perm(entry: SlatPte) -> u8 {
+    let perm = arch::slat_perm(entry);
+    #[cfg(feature = "intel")]
+    {
+        let exec = (perm & PagePerm::EXECUTE) != PagePerm::NONE;
+        let ume = entry.user_mode_execute();
+        perm.0 | if exec != ume { INTEL_UME_XOR_BIT } else { 0 }
+    }
+    #[cfg(feature = "amd")]
+    {
+        perm.0
+    }
+}
+
+/// Restores a leaf `SlatPte`'s architectural permission bits previously saved by
+/// [`encode_slat_perm`].
+#[inline]
+fn restore_slat_perm(entry: &mut SlatPte, saved: u8) {
+    let perm = PagePerm(saved & PagePerm::RWX.0);
+    arch::slat_set_perm(entry, perm);
+    #[cfg(feature = "intel")]
+    if (saved & INTEL_UME_XOR_BIT) != 0 {
+        let exec = (perm & PagePerm::EXECUTE) != PagePerm::NONE;
+        entry.set_user_mode_execute(!exec);
+    }
+}
 
 /// Validates an unmasked physical address of a newly allocated Ring -1 hidden-heap shadow page:
 /// nonzero, 4 KiB-aligned, strictly within the 512 GiB identity map (`[phys, phys + 4 KiB) <=
@@ -653,13 +727,17 @@ where
 
                     // Push metadata BEFORE mutating either PTE so slab OOM fails cleanly with both
                     // PTEs untouched (`docs/PORTING.md` §5 #63).
+                    let orig_hyperv_perm = encode_slat_perm(orig_entry);
                     if state
                         .list
                         .push_front(HookInfo {
                             gpa: page_gpa,
                             original_hpa,
                             shadow_hpa: staged.hpa,
+                            hyperv_hpa: original_hpa,
                             shadow_owned: true,
+                            dual_mapped: false,
+                            orig_hyperv_perm,
                         })
                         .is_ok()
                     {
@@ -746,6 +824,66 @@ where
     }
 }
 
+/// Cleans up `split_exec_grants` associated with a removed hook or dual-mapped page `page_gpa`
+/// and revokes `PagePerm::EXECUTE` on each tracked `SHADOW` neighbor leaf no longer needed by any
+/// remaining split grant or active hook/dual-map entry.
+///
+/// # Safety
+/// Caller holds `HOOKS.write()` exclusively and upholds live-leaf `find_leaf` / `store_pte_release`
+/// preconditions on `shadow_cr3`.
+unsafe fn cleanup_split_exec_grants<FFindLeaf>(
+    state: &mut HookState,
+    shadow_cr3: Cr3,
+    page_gpa: PhysAddr,
+    find_leaf: &mut FFindLeaf,
+) where
+    FFindLeaf: FnMut(Cr3, PhysAddr) -> *mut SlatPte,
+{
+    // Drop any stale split-execute tracking targeting `page_gpa` itself (whose SHADOW PTE was just
+    // restored to `PagePerm::RW`; if another active hook still needs a split into `page_gpa`,
+    // `page_split` will cleanly re-grant and re-record it on demand).
+    let mut idx = state.split_exec_grants.len();
+    while idx > 0 {
+        idx -= 1;
+        if state.split_exec_grants[idx].page_gpa == page_gpa {
+            let _ = state.split_exec_grants.remove(idx);
+        }
+    }
+
+    // Remove all split-execute grants owned by `page_gpa` and revoke `PagePerm::EXECUTE` on each
+    // neighbor page that is no longer referenced by any remaining split grant and is not itself
+    // an active hook or dual-mapped entry.
+    let mut idx = state.split_exec_grants.len();
+    while idx > 0 {
+        idx -= 1;
+        if state.split_exec_grants[idx].hook_gpa == page_gpa {
+            let grant = state.split_exec_grants.remove(idx);
+            let target = grant.page_gpa;
+            let still_needed = state
+                .split_exec_grants
+                .as_slice()
+                .iter()
+                .any(|other| other.page_gpa == target)
+                || state
+                    .list
+                    .iter()
+                    .any(|h| (h.gpa & PAGE_ALIGN_MASK) == target);
+            if !still_needed {
+                let split_pte = find_leaf(shadow_cr3, target);
+                if !split_pte.is_null() {
+                    // SAFETY: `split_pte` is non-null, 8-byte-aligned, live, initialized, and
+                    // exclusively software-owned with compatible raw provenance.
+                    let mut split_entry = unsafe { split_pte.read_volatile() };
+                    let perm = arch::slat_perm(split_entry) & !PagePerm::EXECUTE;
+                    arch::slat_set_perm(&mut split_entry, perm);
+                    // SAFETY: Caller upholds aligned `AtomicU64` `Release` publication.
+                    unsafe { store_pte_release(split_pte, split_entry) };
+                }
+            }
+        }
+    }
+}
+
 /// Injectable core for [`remove`] (`hook.cpp:81-118`, `docs/PORTING.md` §4, §5 #10, #11, #62, #63).
 ///
 /// Under `hooks.write()`, first reclaims any previously retired PT frames whose
@@ -807,7 +945,12 @@ where
 
         let mut removed_entry: Option<HookInfo> = None;
         state.list.remove_if(|entry| {
-            if removed_entry.is_none() && (entry.gpa & PAGE_ALIGN_MASK) == page_gpa {
+            // Fail closed on `dual_mapped` entries: `HookRemove` only removes ordinary hooks;
+            // dual-mapped pages must be torn down via `DualMapRemove`.
+            if removed_entry.is_none()
+                && !entry.dual_mapped
+                && (entry.gpa & PAGE_ALIGN_MASK) == page_gpa
+            {
                 removed_entry = Some(*entry);
                 true
             } else {
@@ -849,49 +992,9 @@ where
                 shadow_unlinked = true;
             }
 
-            // Drop any stale split-execute tracking targeting `page_gpa` itself (whose SHADOW PTE
-            // was just restored to `PagePerm::RW`; if another active hook still needs a split into
-            // `page_gpa`, `page_split` will cleanly re-grant and re-record it on demand).
-            let mut idx = state.split_exec_grants.len();
-            while idx > 0 {
-                idx -= 1;
-                if state.split_exec_grants[idx].page_gpa == page_gpa {
-                    let _ = state.split_exec_grants.remove(idx);
-                }
-            }
-
-            // Remove all split-execute grants owned by `page_gpa` and revoke `PagePerm::EXECUTE`
-            // on each neighbor page that is no longer referenced by any remaining split grant and
-            // is not itself an active hook.
-            let mut idx = state.split_exec_grants.len();
-            while idx > 0 {
-                idx -= 1;
-                if state.split_exec_grants[idx].hook_gpa == page_gpa {
-                    let grant = state.split_exec_grants.remove(idx);
-                    let target = grant.page_gpa;
-                    let still_needed = state
-                        .split_exec_grants
-                        .as_slice()
-                        .iter()
-                        .any(|other| other.page_gpa == target)
-                        || state
-                            .list
-                            .iter()
-                            .any(|h| (h.gpa & PAGE_ALIGN_MASK) == target);
-                    if !still_needed {
-                        let split_pte = find_leaf(shadow_cr3, target);
-                        if !split_pte.is_null() {
-                            // SAFETY: `split_pte` is non-null, 8-byte-aligned, live, initialized,
-                            // and exclusively software-owned with compatible raw provenance.
-                            let mut split_entry = unsafe { split_pte.read_volatile() };
-                            let perm = arch::slat_perm(split_entry) & !PagePerm::EXECUTE;
-                            arch::slat_set_perm(&mut split_entry, perm);
-                            // SAFETY: Caller upholds aligned `AtomicU64` `Release` publication.
-                            unsafe { store_pte_release(split_pte, split_entry) };
-                        }
-                    }
-                }
-            }
+            // SAFETY: `HOOKS.write()` is held exclusively and caller upholds live-leaf
+            // `find_leaf`/`store_pte_release` preconditions on `shadow_cr3`.
+            unsafe { cleanup_split_exec_grants(&mut state, shadow_cr3, page_gpa, &mut find_leaf) };
 
             if !is_2mb_merge_blocked(&state, page_gpa) {
                 let hyperv_cr3 = read_hyperv();
@@ -1116,7 +1219,7 @@ where
             if !state
                 .list
                 .iter()
-                .any(|entry| (entry.gpa & PAGE_ALIGN_MASK) == page_gpa)
+                .any(|entry| !entry.dual_mapped && (entry.gpa & PAGE_ALIGN_MASK) == page_gpa)
             {
                 return false;
             }
@@ -1175,7 +1278,7 @@ where
                 if !state
                     .list
                     .iter()
-                    .any(|entry| (entry.gpa & PAGE_ALIGN_MASK) == page_gpa)
+                    .any(|entry| !entry.dual_mapped && (entry.gpa & PAGE_ALIGN_MASK) == page_gpa)
                 {
                     all_valid = false;
                     break;
@@ -1211,7 +1314,9 @@ where
                 for (i, item) in validated.iter().enumerate() {
                     let Some(info) = state
                         .list
-                        .find_mut(|entry| (entry.gpa & PAGE_ALIGN_MASK) == item.page_gpa)
+                        .find_mut(|entry| {
+                            !entry.dual_mapped && (entry.gpa & PAGE_ALIGN_MASK) == item.page_gpa
+                        })
                     else {
                         all_valid = false;
                         break;
@@ -1527,6 +1632,673 @@ pub unsafe fn remove(gpa: PhysAddr) -> bool {
                 free_retired_pt_page(pt_phys);
             },
             gpa,
+        )
+    }
+}
+
+/// Validates that a resolved 4 KiB backing or target HPA is non-zero, 4 KiB-aligned, strictly
+/// `< IDENTITY_MAP_LIMIT` (512 GiB), and permitted by `guard` under strict RAM-only rules.
+#[inline]
+const fn validate_dual_map_hpa(hpa: PhysAddr, guard: PhysMemGuard<'_>) -> Result<(), DualMapStatus> {
+    if hpa == 0 {
+        return Err(DualMapStatus::TranslationFailed);
+    }
+    if (hpa & (PAGE_MASK as u64)) != 0 {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    let Some(end) = hpa.checked_add(PAGE_SIZE as u64) else {
+        return Err(DualMapStatus::InvalidAddress);
+    };
+    if end > IDENTITY_MAP_LIMIT {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    if !guard.is_phys_range_allowed_strict_ram(hpa, PAGE_SIZE as u64) {
+        return Err(DualMapStatus::GuardRejected);
+    }
+    Ok(())
+}
+
+/// Checks pairwise aliasing between `original_hpa`, `backing_a_hpa`, and `backing_b_hpa`.
+#[inline]
+const fn check_dual_map_hpa_distinct(
+    original_hpa: PhysAddr,
+    backing_a_hpa: PhysAddr,
+    backing_b_hpa: PhysAddr,
+    allow_a_eq_orig: bool,
+) -> Result<(), DualMapStatus> {
+    if backing_a_hpa == backing_b_hpa || backing_b_hpa == original_hpa {
+        return Err(DualMapStatus::AliasConflict);
+    }
+    if backing_a_hpa == original_hpa && !allow_a_eq_orig {
+        return Err(DualMapStatus::AliasConflict);
+    }
+    Ok(())
+}
+
+/// Authoritatively checks `target_gpa`, `backing_a_gpa`, `backing_b_gpa`, and their resolved HPAs
+/// against all `HookState` inventories (zero page, active hooks/dual-maps, hidden pages, declared
+/// heap range, retired PT queue) and walked page-table HPAs.
+#[allow(clippy::too_many_arguments)]
+fn check_dual_map_state_aliases(
+    state: &HookState,
+    walked: &WalkedTableSet,
+    target_gpa: PhysAddr,
+    backing_a_gpa: PhysAddr,
+    backing_b_gpa: PhysAddr,
+    original_hpa: PhysAddr,
+    backing_a_hpa: PhysAddr,
+    backing_b_hpa: PhysAddr,
+) -> Result<(), DualMapStatus> {
+    if walked.overflowed()
+        || walked.contains(original_hpa)
+        || walked.contains(backing_a_hpa)
+        || walked.contains(backing_b_hpa)
+    {
+        return Err(DualMapStatus::AliasConflict);
+    }
+
+    if state.zero_page_hpa != 0 {
+        let zp = state.zero_page_hpa & PAGE_ALIGN_MASK;
+        if original_hpa == zp || backing_a_hpa == zp || backing_b_hpa == zp {
+            return Err(DualMapStatus::AliasConflict);
+        }
+    }
+
+    for &hidden_gpa in state.hidden_pages.as_slice() {
+        let hg = hidden_gpa & PAGE_ALIGN_MASK;
+        if target_gpa == hg || backing_a_gpa == hg || backing_b_gpa == hg {
+            return Err(DualMapStatus::AliasConflict);
+        }
+    }
+
+    for addr in [
+        target_gpa,
+        backing_a_gpa,
+        backing_b_gpa,
+        original_hpa,
+        backing_a_hpa,
+        backing_b_hpa,
+    ] {
+        if phys_in_heap_range(addr, state.heap_gpa, state.heap_pages) {
+            return Err(DualMapStatus::AliasConflict);
+        }
+    }
+
+    for entry in &state.list {
+        let eg = entry.gpa & PAGE_ALIGN_MASK;
+        if target_gpa == eg {
+            return Err(DualMapStatus::AlreadyMapped);
+        }
+        if backing_a_gpa == eg || backing_b_gpa == eg {
+            return Err(DualMapStatus::AliasConflict);
+        }
+        for raw_hpa in [entry.original_hpa, entry.shadow_hpa, entry.hyperv_hpa] {
+            let hp = raw_hpa & PAGE_ALIGN_MASK;
+            if hp != 0 && (original_hpa == hp || backing_a_hpa == hp || backing_b_hpa == hp) {
+                return Err(DualMapStatus::AliasConflict);
+            }
+        }
+    }
+
+    if state.retired_pts.contains_phys(original_hpa)
+        || state.retired_pts.contains_phys(backing_a_hpa)
+        || state.retired_pts.contains_phys(backing_b_hpa)
+    {
+        return Err(DualMapStatus::AliasConflict);
+    }
+
+    Ok(())
+}
+
+/// Injectable core for [`dual_map_set`] (`HcType::DualMapSet = 18`).
+///
+/// Maps `req.target_gpa` to backing HPA `A` (`PagePerm::RW`, NX; clearing Intel MBEC `UME`) in
+/// `HYPERV` and backing HPA `B` (`PagePerm::RWX` or `PagePerm::RX` when
+/// [`DUAL_MAP_FLAG_SHADOW_RX`] is set) in `SHADOW`.
+///
+/// Execution and lock-order invariants:
+/// 1. Validates `req` flags/reserved, 4 KiB alignment, 48-bit GPA / canonical VA bounds, and
+///    strict non-empty RAM map upfront with zero locks, walks, or allocations.
+/// 2. Fast duplicate pre-check under `hooks.read()` (dropped immediately).
+/// 3. Read-only bounded translation of `backing_a`, `backing_b` (via `caller_cr3` + `HYPERV`
+///    when [`DUAL_MAP_FLAG_BACKING_VA`] is set, or direct `HYPERV` GPA lookup) and `target_gpa`
+///    with zero locks held, collecting every visited guest and SLAT page-table HPA into a
+///    fixed-size stack [`WalkedTableSet`], enforcing `< 512 GiB` and strict RAM-only
+///    [`PhysMemGuard::is_phys_range_allowed_strict_ram`] on `original_hpa`, `A`, and `B`, and
+///    verifying `A != B`, `B != original_hpa`, `A != original_hpa || ALLOW_A_EQ_ORIG`, and zero
+///    walked-table aliasing.
+/// 4. Best-effort reclamation of already-acked retired PT frames, then lazy `ensure_shadow_fn()`
+///    (Lock Level 1 `SHADOW_MTX`, released strictly before Lock Level 2).
+/// 5. Under `hooks.write()` (Lock Level 2): reclaims eligible `retired_pts`, authoritatively
+///    re-checks duplicates, read-only walks `target_gpa` in both `HYPERV` and `SHADOW` (verifying
+///    both roots agree on `original_hpa` and recording all visited `HYPERV`/`SHADOW` table HPAs),
+///    enforces strict RAM guard and all `HookState` alias checks (zero page, active hooks,
+///    `hidden_pages`, heap range, `retired_pts`, walked tables) BEFORE any split or leaf write,
+///    locates/splits both leaf PTEs (verifying distinctness, leaf presence, and leaf HPA
+///    agreement), pushes `HookInfo` (`dual_mapped: true`, `shadow_owned: false`) FIRST, publishes
+///    `active_hook_count`, stores `shadow_pte -> B` (`RWX`/`RX`) FIRST, then stores
+///    `orig_pte -> A` (`RW`, clearing Intel MBEC `UME`) via aligned `AtomicU64` `Release` stores.
+/// 6. Drops `hooks.write()` strictly before calling `flush_all()` and reports quiesce + epoch in
+///    [`DualMapResponse`]. Any failure leaves zero leaf PTE mutations (still flushing if
+///    `ensure_shadow_fn` newly initialized `SHADOW` / hid heap).
+///
+/// # Safety
+/// - Caller must not already hold `hooks`, `SHADOW_MTX`, or any lock at level `>= 3`, and must
+///   not execute in NMI context.
+/// - `resolve_va`, `resolve_gpa`, and `find_leaf` must uphold live identity-mapped table and
+///   exclusive software-ownership / atomic `Release` publication preconditions
+///   (`docs/PORTING.md` §5 #11, #35, #36, #37).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+unsafe fn dual_map_set_with<
+    FEnsure,
+    FHyperv,
+    FShadow,
+    FResolveVa,
+    FResolveGpa,
+    FFindLeaf,
+    FFlush,
+    FMinAcked,
+    FFreeRetired,
+>(
+    hooks: &HooksLock,
+    guard: PhysMemGuard<'_>,
+    ensure_shadow_fn: FEnsure,
+    mut read_hyperv: FHyperv,
+    mut read_shadow: FShadow,
+    mut resolve_va: FResolveVa,
+    mut resolve_gpa: FResolveGpa,
+    mut find_leaf: FFindLeaf,
+    flush_all: FFlush,
+    mut read_min_acked: FMinAcked,
+    mut free_retired: FFreeRetired,
+    caller_cr3: Cr3,
+    req: DualMapRequest,
+) -> DualMapResponse
+where
+    FEnsure: FnOnce() -> EnsureShadowOutcome,
+    FHyperv: FnMut() -> Cr3,
+    FShadow: FnMut() -> Cr3,
+    FResolveVa: FnMut(Cr3, Cr3, u64, &mut WalkedTableSet) -> Result<PhysAddr, DualMapStatus>,
+    FResolveGpa: FnMut(Cr3, PhysAddr, &mut WalkedTableSet) -> Result<PhysAddr, DualMapStatus>,
+    FFindLeaf: FnMut(Cr3, PhysAddr) -> *mut SlatPte,
+    FFlush: FnOnce() -> cache::QuiesceResult,
+    FMinAcked: FnMut() -> u64,
+    FFreeRetired: FnMut(PhysAddr),
+{
+    if let Err(status) = validate_dual_map_request(req) {
+        return DualMapResponse::err(status);
+    }
+
+    let backing_va_mode = (req.flags & DUAL_MAP_FLAG_BACKING_VA) != 0;
+    let allow_a_eq_orig = (req.flags & DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG) != 0;
+    let shadow_perm = if (req.flags & DUAL_MAP_FLAG_SHADOW_RX) != 0 {
+        PagePerm::RX
+    } else {
+        PagePerm::RWX
+    };
+
+    if backing_va_mode && normalize_cr3(caller_cr3.raw()) == 0 {
+        return DualMapResponse::err(DualMapStatus::TranslationFailed);
+    }
+    if !guard.has_usable_ram() {
+        return DualMapResponse::err(DualMapStatus::GuardRejected);
+    }
+
+    let target_gpa = req.target_gpa;
+
+    // Fast fail-closed duplicate pre-check before walking guest tables or initializing SHADOW.
+    if hooks.active_hook_count() != 0 {
+        let state = hooks.read();
+        if state
+            .list
+            .iter()
+            .any(|entry| (entry.gpa & PAGE_ALIGN_MASK) == target_gpa)
+        {
+            return DualMapResponse::err(DualMapStatus::AlreadyMapped);
+        }
+    }
+
+    // Resolve target original HPA and backing A/B HPAs read-only with zero locks held, collecting
+    // all walked guest and HYPERV SLAT page-table HPAs.
+    let mut walked = WalkedTableSet::new();
+    let pre_hv_cr3 = read_hyperv();
+
+    let (backing_a_gpa, backing_b_gpa) = if backing_va_mode {
+        let gpa_a = match resolve_va(caller_cr3, pre_hv_cr3, req.backing_a, &mut walked) {
+            Ok(gpa) => gpa,
+            Err(status) => return DualMapResponse::err(status),
+        };
+        let gpa_b = match resolve_va(caller_cr3, pre_hv_cr3, req.backing_b, &mut walked) {
+            Ok(gpa) => gpa,
+            Err(status) => return DualMapResponse::err(status),
+        };
+        (gpa_a, gpa_b)
+    } else {
+        (req.backing_a, req.backing_b)
+    };
+
+    let pre_orig_hpa = match resolve_gpa(pre_hv_cr3, target_gpa, &mut walked) {
+        Ok(hpa) => hpa,
+        Err(status) => return DualMapResponse::err(status),
+    };
+    let backing_a_hpa = match resolve_gpa(pre_hv_cr3, backing_a_gpa, &mut walked) {
+        Ok(hpa) => hpa,
+        Err(status) => return DualMapResponse::err(status),
+    };
+    let backing_b_hpa = match resolve_gpa(pre_hv_cr3, backing_b_gpa, &mut walked) {
+        Ok(hpa) => hpa,
+        Err(status) => return DualMapResponse::err(status),
+    };
+
+    if let Err(status) = validate_dual_map_hpa(pre_orig_hpa, guard) {
+        return DualMapResponse::err(status);
+    }
+    if let Err(status) = validate_dual_map_hpa(backing_a_hpa, guard) {
+        return DualMapResponse::err(status);
+    }
+    if let Err(status) = validate_dual_map_hpa(backing_b_hpa, guard) {
+        return DualMapResponse::err(status);
+    }
+    if let Err(status) =
+        check_dual_map_hpa_distinct(pre_orig_hpa, backing_a_hpa, backing_b_hpa, allow_a_eq_orig)
+    {
+        return DualMapResponse::err(status);
+    }
+    if walked.overflowed()
+        || walked.contains(pre_orig_hpa)
+        || walked.contains(backing_a_hpa)
+        || walked.contains(backing_b_hpa)
+    {
+        return DualMapResponse::err(DualMapStatus::AliasConflict);
+    }
+
+    // Reclaim any already-acked retired PT pages before lazy SHADOW construction / splits.
+    let _ = try_reclaim_retired_pts_with(hooks, &mut read_min_acked, &mut free_retired);
+
+    // Lazy SHADOW root construction under Lock Level 1 (`SHADOW_MTX`), released before Lock Level 2.
+    let ensure_out = ensure_shadow_fn();
+    if !ensure_out.ok {
+        if ensure_out.needs_flush {
+            let _ = flush_all();
+        }
+        return DualMapResponse::err(DualMapStatus::OutOfMemory);
+    }
+
+    let commit_result: Result<(), DualMapStatus>;
+    {
+        let mut state = hooks.write();
+
+        if !state.retired_pts.is_empty() {
+            let min_acked = read_min_acked();
+            reclaim_retired_pts_in_state(&mut state, min_acked, &mut free_retired);
+        }
+
+        commit_result = (|| -> Result<(), DualMapStatus> {
+            // Authoritative duplicate check under `HOOKS.write()`.
+            if state
+                .list
+                .iter()
+                .any(|entry| (entry.gpa & PAGE_ALIGN_MASK) == target_gpa)
+            {
+                return Err(DualMapStatus::AlreadyMapped);
+            }
+
+            let hyperv_cr3 = read_hyperv();
+            let shadow_cr3 = read_shadow();
+            if shadow_cr3.raw() == 0 {
+                return Err(DualMapStatus::OutOfMemory);
+            }
+
+            // Authoritative read-only walks in BOTH roots strictly before any split or mutation:
+            // verify both roots are mapped, within `< 512 GiB`, and agree on `original_hpa`,
+            // while recording all walked HYPERV and SHADOW table HPAs.
+            let hv_orig_hpa = resolve_gpa(hyperv_cr3, target_gpa, &mut walked)?;
+            let sh_orig_hpa = resolve_gpa(shadow_cr3, target_gpa, &mut walked)?;
+            validate_dual_map_hpa(hv_orig_hpa, guard)?;
+            validate_dual_map_hpa(sh_orig_hpa, guard)?;
+            if hv_orig_hpa != sh_orig_hpa {
+                return Err(DualMapStatus::AliasConflict);
+            }
+            let original_hpa = hv_orig_hpa;
+
+            check_dual_map_hpa_distinct(
+                original_hpa,
+                backing_a_hpa,
+                backing_b_hpa,
+                allow_a_eq_orig,
+            )?;
+
+            check_dual_map_state_aliases(
+                &state,
+                &walked,
+                target_gpa,
+                backing_a_gpa,
+                backing_b_gpa,
+                original_hpa,
+                backing_a_hpa,
+                backing_b_hpa,
+            )?;
+
+            // Locate (splitting large pages if needed) both 4 KiB leaf PTEs.
+            let orig_pte = find_leaf(hyperv_cr3, target_gpa);
+            if orig_pte.is_null() {
+                return Err(DualMapStatus::OutOfMemory);
+            }
+            let shadow_pte = find_leaf(shadow_cr3, target_gpa);
+            if shadow_pte.is_null() {
+                return Err(DualMapStatus::OutOfMemory);
+            }
+            if orig_pte == shadow_pte {
+                return Err(DualMapStatus::AliasConflict);
+            }
+
+            // SAFETY: Both `orig_pte` and `shadow_pte` are non-null, 8-byte-aligned, distinct,
+            // live, initialized, and exclusively software-owned under `HOOKS.write()`
+            // (`docs/PORTING.md` §5 #11, #36).
+            let mut orig_entry = unsafe { orig_pte.read_volatile() };
+            let mut shadow_entry = unsafe { shadow_pte.read_volatile() };
+
+            // Verify leaf presence and exact HPA agreement on the snapshotted leaves.
+            if !arch::slat_is_present(orig_entry) || !arch::slat_is_present(shadow_entry) {
+                return Err(DualMapStatus::TranslationFailed);
+            }
+            let leaf_hv_hpa = orig_entry.page_frame_number() << PAGE_SHIFT;
+            let leaf_sh_hpa = shadow_entry.page_frame_number() << PAGE_SHIFT;
+            if leaf_hv_hpa != leaf_sh_hpa || leaf_hv_hpa != original_hpa {
+                return Err(DualMapStatus::AliasConflict);
+            }
+
+            let orig_hyperv_perm = encode_slat_perm(orig_entry);
+
+            // 1. Push `HookInfo` FIRST so slab OOM fails cleanly with zero PTE mutations.
+            state
+                .list
+                .push_front(HookInfo {
+                    gpa: target_gpa,
+                    original_hpa,
+                    shadow_hpa: backing_b_hpa,
+                    hyperv_hpa: backing_a_hpa,
+                    shadow_owned: false,
+                    dual_mapped: true,
+                    orig_hyperv_perm,
+                })
+                .map_err(|_| DualMapStatus::OutOfMemory)?;
+
+            // 2. Publish incremented active hook count BEFORE mutating PTEs so no peer vCPU can
+            //    take the zero-hook fast path in `violation::handle`.
+            state.publish_active_hook_count();
+
+            // 3. Store SHADOW leaf -> B (`RWX` or `RX`) FIRST so any vCPU switching to SHADOW
+            //    immediately after `orig_pte` becomes NX observes the ready execute backing.
+            shadow_entry.set_page_frame_number(backing_b_hpa >> PAGE_SHIFT);
+            arch::slat_set_perm(&mut shadow_entry, shadow_perm);
+            // SAFETY: Caller upholds aligned `AtomicU64` `Release` live-leaf publication
+            // preconditions on `shadow_pte` (`docs/PORTING.md` §5 #11, #37).
+            unsafe { store_pte_release(shadow_pte, shadow_entry) };
+
+            // 4. Store HYPERV leaf -> A (`PagePerm::RW`; `slat_set_perm` clears Intel MBEC `UME`).
+            orig_entry.set_page_frame_number(backing_a_hpa >> PAGE_SHIFT);
+            arch::slat_set_perm(&mut orig_entry, PagePerm::RW);
+            // SAFETY: Caller upholds aligned `AtomicU64` `Release` live-leaf publication
+            // preconditions on `orig_pte` (`docs/PORTING.md` §5 #11, #37).
+            unsafe { store_pte_release(orig_pte, orig_entry) };
+
+            Ok(())
+        })();
+    }
+
+    match commit_result {
+        Ok(()) => {
+            // `HOOKS.write()` is strictly dropped before broadcasting cross-vCPU shootdown.
+            let quiesce = flush_all();
+            DualMapResponse::ok(quiesce.fully_acked, quiesce.target_epoch as u32)
+        }
+        Err(status) => {
+            if ensure_out.needs_flush {
+                let _ = flush_all();
+            }
+            DualMapResponse::err(status)
+        }
+    }
+}
+
+/// Injectable core for [`dual_map_remove`] (`HcType::DualMapRemove = 19`).
+///
+/// Restores BOTH `HYPERV` (`original_hpa` + saved `orig_hyperv_perm`) and `SHADOW`
+/// (`original_hpa` + `PagePerm::RW` NX) leaves for an active `dual_mapped` entry at `target_gpa`,
+/// revokes associated `split_exec_grants`, attempts 2 MiB merges in both roots when unblocked,
+/// drops `HOOKS.write()`, broadcasts `flush_all()`, reclaims/enqueues any retired heap-owned PT
+/// pages strictly after epoch ack, and returns [`DualMapResponse`] with quiesce status and epoch.
+///
+/// Fails closed with [`DualMapStatus::NotFound`] on unmapped GPAs or ordinary (non-dual) hooks,
+/// and leaves zero PTE mutations on any failure. Never frees caller guest-RAM backing frames `A`/`B`.
+///
+/// # Safety
+/// Same lock-hierarchy, non-NMI, and live-leaf publication preconditions as [`remove_with_reclaim`].
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+unsafe fn dual_map_remove_with<FHyperv, FShadow, FFindLeaf, FMerge, FFlush, FMinAcked, FFree>(
+    hooks: &HooksLock,
+    mut read_hyperv: FHyperv,
+    mut read_shadow: FShadow,
+    mut find_leaf: FFindLeaf,
+    mut merge_fn: FMerge,
+    flush_all: FFlush,
+    mut read_min_acked: FMinAcked,
+    mut free_page: FFree,
+    target_gpa: PhysAddr,
+) -> DualMapResponse
+where
+    FHyperv: FnMut() -> Cr3,
+    FShadow: FnMut() -> Cr3,
+    FFindLeaf: FnMut(Cr3, PhysAddr) -> *mut SlatPte,
+    FMerge: FnMut(Cr3, PhysAddr, &HookState) -> cr3::MergeOutcome,
+    FFlush: FnOnce() -> cache::QuiesceResult,
+    FMinAcked: FnMut() -> u64,
+    FFree: FnMut(PhysAddr),
+{
+    if let Err(status) = validate_dual_map_remove_gpa(target_gpa) {
+        return DualMapResponse::err(status);
+    }
+
+    let mut retired: [Option<PhysAddr>; 2] = [None, None];
+    let remove_result: Result<(), DualMapStatus>;
+
+    {
+        let mut state = hooks.write();
+
+        if !state.retired_pts.is_empty() {
+            let min_acked = read_min_acked();
+            reclaim_retired_pts_in_state(&mut state, min_acked, &mut free_page);
+        }
+
+        remove_result = (|| -> Result<(), DualMapStatus> {
+            let entry = state
+                .list
+                .iter()
+                .find(|e| e.dual_mapped && (e.gpa & PAGE_ALIGN_MASK) == target_gpa)
+                .copied()
+                .ok_or(DualMapStatus::NotFound)?;
+
+            let hyperv_cr3 = read_hyperv();
+            let shadow_cr3 = read_shadow();
+            if shadow_cr3.raw() == 0 {
+                return Err(DualMapStatus::NotFound);
+            }
+
+            // Locate BOTH leaf slots strictly BEFORE mutating either PTE or unlinking `HookInfo`
+            // so any lookup failure leaves zero PTE mutations and keeps metadata intact.
+            let orig_pte = find_leaf(hyperv_cr3, target_gpa);
+            if orig_pte.is_null() {
+                return Err(DualMapStatus::TranslationFailed);
+            }
+            let shadow_pte = find_leaf(shadow_cr3, target_gpa);
+            if shadow_pte.is_null() {
+                return Err(DualMapStatus::TranslationFailed);
+            }
+            if orig_pte == shadow_pte {
+                return Err(DualMapStatus::AliasConflict);
+            }
+
+            // Restore HYPERV leaf to `original_hpa` + saved `orig_hyperv_perm`.
+            // SAFETY: `orig_pte` is non-null, 8-byte-aligned, live, initialized, and exclusively
+            // software-owned under `HOOKS.write()` (`docs/PORTING.md` §5 #11, #36, #37).
+            let mut orig_entry = unsafe { orig_pte.read_volatile() };
+            orig_entry.set_page_frame_number(entry.original_hpa >> PAGE_SHIFT);
+            restore_slat_perm(&mut orig_entry, entry.orig_hyperv_perm);
+            // SAFETY: Caller upholds aligned `AtomicU64` `Release` live-leaf publication.
+            unsafe { store_pte_release(orig_pte, orig_entry) };
+
+            // Restore SHADOW leaf to `original_hpa` + `PagePerm::RW` (NX).
+            // SAFETY: `shadow_pte` is non-null, 8-byte-aligned, distinct, live, initialized, and
+            // exclusively software-owned under `HOOKS.write()` (`docs/PORTING.md` §5 #11, #36, #37).
+            let mut shadow_entry = unsafe { shadow_pte.read_volatile() };
+            shadow_entry.set_page_frame_number(entry.original_hpa >> PAGE_SHIFT);
+            arch::slat_set_perm(&mut shadow_entry, PagePerm::RW);
+            // SAFETY: Caller upholds aligned `AtomicU64` `Release` live-leaf publication.
+            unsafe { store_pte_release(shadow_pte, shadow_entry) };
+
+            // Unlink the dual-mapped `HookInfo` entry.
+            let mut unlinked = false;
+            state.list.remove_if(|e| {
+                if !unlinked && e.dual_mapped && (e.gpa & PAGE_ALIGN_MASK) == target_gpa {
+                    unlinked = true;
+                    true
+                } else {
+                    false
+                }
+            });
+
+            // Revoke split-execute grants associated with `target_gpa`.
+            // SAFETY: `HOOKS.write()` is held exclusively and caller upholds live-leaf
+            // `find_leaf`/`store_pte_release` preconditions on `shadow_cr3`.
+            unsafe { cleanup_split_exec_grants(&mut state, shadow_cr3, target_gpa, &mut find_leaf) };
+
+            // Attempt 2 MiB merge in both roots when all four attachment inventories are clear.
+            if !is_2mb_merge_blocked(&state, target_gpa) {
+                let hv_out = merge_fn(hyperv_cr3, target_gpa, &state);
+                if hv_out.owned_by_heap {
+                    retired[0] = hv_out.replaced_pt_phys;
+                }
+                let sh_out = merge_fn(shadow_cr3, target_gpa, &state);
+                if sh_out.owned_by_heap && sh_out.replaced_pt_phys != retired[0] {
+                    retired[1] = sh_out.replaced_pt_phys;
+                }
+            }
+
+            Ok(())
+        })();
+    }
+
+    if let Err(status) = remove_result {
+        return DualMapResponse::err(status);
+    }
+
+    // `HOOKS.write()` is strictly dropped before broadcasting cross-vCPU shootdown.
+    let quiesce = flush_all();
+
+    let has_newly_retired = retired.iter().any(Option::is_some);
+    if has_newly_retired || hooks.retired_pt_count() > 0 {
+        let mut state = hooks.write();
+        let min_acked = read_min_acked();
+        reclaim_retired_pts_in_state(&mut state, min_acked, &mut free_page);
+
+        for pt_phys in retired.into_iter().flatten() {
+            if quiesce.target_epoch > 0 {
+                if quiesce.target_epoch <= min_acked {
+                    free_page(pt_phys);
+                } else {
+                    let _ = state.retired_pts.push(RetiredPt {
+                        pt_phys,
+                        retire_epoch: quiesce.target_epoch,
+                    });
+                }
+            }
+        }
+    }
+
+    DualMapResponse::ok(quiesce.fully_acked, quiesce.target_epoch as u32)
+}
+
+/// Installs a dual-backing SLAT mapping on `req.target_gpa` (`HcType::DualMapSet = 18`):
+/// `HYPERV` maps `target_gpa` to backing HPA `A` (`PagePerm::RW`, NX, clearing Intel MBEC `UME`),
+/// while `SHADOW` maps `target_gpa` to backing HPA `B` (`PagePerm::RWX` or `PagePerm::RX`).
+///
+/// # Concurrency & Lock Order (`docs/PORTING.md` §4)
+/// - Must **never** be called from NMI context.
+/// - Caller must **not** hold [`SHADOW_MTX`] (Lock Level 1), [`HOOKS`] (Lock Level 2), or any
+///   lock at level `>= 3`.
+///
+/// # Safety
+/// - `slat::cr3::init()` must have completed (happens-before this call), and live identity-mapped
+///   `HYPERV`, `SHADOW` (when published), and `caller_cr3` guest tables must uphold bounded walk,
+///   [`cr3::init_shadow`], [`hide_heap`], [`cr3::find_split_leaf`], live leaf-PTE atomic `Release`
+///   publication (`docs/PORTING.md` §5 #11, #35, #36, #37), and [`cache::flush_all`] preconditions.
+#[must_use]
+pub unsafe fn dual_map_set(caller_cr3: Cr3, req: DualMapRequest) -> DualMapResponse {
+    #[cfg(test)]
+    let _guard_read = mem::guest::test_guard_sync::read_guard();
+    let guard = active_phys_mem_guard();
+    // SAFETY: Caller upholds all non-NMI, lock-hierarchy, live guest/SLAT table, `ensure_shadow`,
+    // `find_split_leaf`, live-leaf atomic `Release` publication, and `cache::flush_all` contracts.
+    unsafe {
+        dual_map_set_with(
+            &HOOKS,
+            guard,
+            || ensure_shadow(),
+            cr3::hyperv,
+            cr3::shadow,
+            |guest_cr3, slat_cr3, va, walked| {
+                translate_va_with_slat_bounded_recording(guest_cr3, slat_cr3, va, walked)
+            },
+            |slat_cr3, gpa, walked| translate_slat_bounded_recording(slat_cr3, gpa, walked),
+            |root, addr| cr3::find_split_leaf(root, addr),
+            || cache::flush_all(),
+            cache::min_acked_epoch,
+            |pt_phys| free_retired_pt_page(pt_phys),
+            caller_cr3,
+            req,
+        )
+    }
+}
+
+/// Removes an active dual-backing SLAT mapping on `target_gpa` (`HcType::DualMapRemove = 19`),
+/// restoring both `HYPERV` (`original_hpa` + original permissions) and `SHADOW` (`original_hpa` +
+/// `PagePerm::RW` NX), revoking split-execute grants, merging 2 MiB regions when unblocked, and
+/// broadcasting a bounded epoch-acked SLAT shootdown.
+///
+/// # Concurrency & Lock Order (`docs/PORTING.md` §4)
+/// - Must **never** be called from NMI context.
+/// - Caller must **not** hold [`HOOKS`] (Lock Level 2) or any lock at level `>= 3`.
+///
+/// # Safety
+/// Same preconditions as [`remove`].
+#[must_use]
+pub unsafe fn dual_map_remove(target_gpa: PhysAddr) -> DualMapResponse {
+    // SAFETY: Caller upholds all non-NMI, lock-hierarchy, `cr3::init()`/`init_shadow()`
+    // happens-before, `find_split_leaf`/`merge_with_state`, live-leaf atomic `Release`
+    // publication, and `cache::flush_all` preconditions.
+    unsafe {
+        dual_map_remove_with(
+            &HOOKS,
+            cr3::hyperv,
+            cr3::shadow,
+            |root, addr| cr3::find_split_leaf(root, addr),
+            |root, addr, state| {
+                let mut out = cr3::merge_with_state(root, addr, state);
+                if out.owned_by_heap
+                    && let Some(pt_phys) = out.replaced_pt_phys
+                {
+                    let ptr = mem::map_phys::<u8>(pt_phys as usize).cast_const();
+                    out.owned_by_heap = page::is_freeable_page(ptr);
+                }
+                out
+            },
+            || cache::flush_all(),
+            cache::min_acked_epoch,
+            |pt_phys| free_retired_pt_page(pt_phys),
+            target_gpa,
         )
     }
 }
@@ -1978,6 +2750,7 @@ mod tests {
                     original_hpa: 0x0040_3000,
                     shadow_hpa: 0x0090_3000,
                     shadow_owned: true,
+                    ..HookInfo::default()
                 }),
                 Ok(())
             );
@@ -1987,6 +2760,7 @@ mod tests {
                     original_hpa: 0x0081_2000,
                     shadow_hpa: 0x0091_2000,
                     shadow_owned: true,
+                    ..HookInfo::default()
                 }),
                 Ok(())
             );
@@ -2262,7 +3036,10 @@ mod tests {
                         gpa: GPA,
                         original_hpa: ORIG_PFN << PAGE_SHIFT,
                         shadow_hpa: SHADOW_HPA,
+                        hyperv_hpa: ORIG_PFN << PAGE_SHIFT,
                         shadow_owned: true,
+                        dual_mapped: false,
+                        orig_hyperv_perm: PagePerm::RWX.0,
                     }]
                 );
             }
@@ -2425,6 +3202,7 @@ mod tests {
                             original_hpa: 0x0200_0000 + (i as u64) * (PAGE_SIZE as u64),
                             shadow_hpa: 0x0300_0000 + (i as u64) * (PAGE_SIZE as u64),
                             shadow_owned: true,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -3862,7 +4640,10 @@ mod tests {
                         gpa: TARGET_GPA,
                         original_hpa: ORIG_PFN << PAGE_SHIFT,
                         shadow_hpa: SHADOW_PFN_2 << PAGE_SHIFT,
+                        hyperv_hpa: ORIG_PFN << PAGE_SHIFT,
                         shadow_owned: true,
+                        dual_mapped: false,
+                        orig_hyperv_perm: PagePerm::RWX.0,
                     }]
                 );
             }
@@ -3973,7 +4754,10 @@ mod tests {
                         gpa: TARGET_GPA,
                         original_hpa: ORIG_PFN << PAGE_SHIFT,
                         shadow_hpa: SHADOW_PFN_1 << PAGE_SHIFT,
+                        hyperv_hpa: ORIG_PFN << PAGE_SHIFT,
                         shadow_owned: true,
+                        dual_mapped: false,
+                        orig_hyperv_perm: PagePerm::RWX.0,
                     }]
                 );
                 assert!(state.retired_pts.is_empty());
@@ -4401,13 +5185,19 @@ mod tests {
                         gpa: GPA_0,
                         original_hpa: ORIG_PFN_0 << PAGE_SHIFT,
                         shadow_hpa: NEW_SH_PFN_0 << PAGE_SHIFT,
+                        hyperv_hpa: ORIG_PFN_0 << PAGE_SHIFT,
                         shadow_owned: true,
+                        dual_mapped: false,
+                        orig_hyperv_perm: PagePerm::RWX.0,
                     },
                     HookInfo {
                         gpa: GPA_1,
                         original_hpa: ORIG_PFN_1 << PAGE_SHIFT,
                         shadow_hpa: NEW_SH_PFN_1 << PAGE_SHIFT,
+                        hyperv_hpa: ORIG_PFN_1 << PAGE_SHIFT,
                         shadow_owned: true,
+                        dual_mapped: false,
+                        orig_hyperv_perm: PagePerm::RWX.0,
                     },
                 ]
             );
@@ -4850,6 +5640,7 @@ mod tests {
                         original_hpa: 0x0099_0000,
                         shadow_hpa: 0x0099_1000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );
@@ -5343,6 +6134,1483 @@ mod tests {
         // SAFETY: Serialized single-threaded fixture with 0 usable pages; clean teardown.
         unsafe {
             with_reserved(HVA_HEAP_PAGE_COUNT, run_oom);
+        }
+    }
+
+    #[cfg(feature = "intel")]
+    const RX_PERM_BITS: u64 = 0x0000_0000_0000_0405; // R=1, W=0, X=1, UME=1
+    #[cfg(feature = "amd")]
+    const RX_PERM_BITS: u64 = 0x0000_0000_0000_0001; // P=1, W=0, XD=0
+
+    #[test]
+    fn dual_map_set_happy_path_rwx_rx_ordering_and_flush_after_unlock() {
+        use crate::mem::guest::{PhysGuardRange, PhysMemGuard};
+        use shared::hypercall::{
+            DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG, DUAL_MAP_FLAG_SHADOW_RX, DualMapRequest,
+            DualMapResponse, DualMapStatus,
+        };
+
+        let run = || {
+            assert_hooks_clean();
+            let _reset = HooksResetGuard;
+
+            const HV_CR3: Cr3 = Cr3(0x0001_001E);
+            const SH_CR3: Cr3 = Cr3(0x0002_001E);
+            const CALLER_CR3: Cr3 = Cr3(0x0003_0000);
+            const GPA_1: PhysAddr = 0x0040_7000;
+            const GPA_2: PhysAddr = 0x0040_8000;
+            const GPA_3: PhysAddr = 0x0040_9000;
+            const ORIG_PFN_1: u64 = 0x0000_0001_1000;
+            const BACK_A_GPA_1: PhysAddr = 0x0050_1000;
+            const BACK_B_GPA_1: PhysAddr = 0x0050_2000;
+            const BACK_A_PFN_1: u64 = 0x0000_0002_1000;
+            const BACK_B_PFN_1: u64 = 0x0000_0003_1000;
+
+            const ORIG_PFN_2: u64 = 0x0000_0001_2000;
+            const BACK_A_GPA_2: PhysAddr = 0x0050_3000;
+            const BACK_B_GPA_2: PhysAddr = 0x0050_4000;
+            const BACK_A_PFN_2: u64 = 0x0000_0002_2000;
+            const BACK_B_PFN_2: u64 = 0x0000_0003_2000;
+
+            const ORIG_PFN_3: u64 = 0x0000_0001_3000;
+            const BACK_B_GPA_3: PhysAddr = 0x0050_5000;
+            const BACK_B_PFN_3: u64 = 0x0000_0003_3000;
+
+            let ram = [PhysGuardRange::from_start_end(0x0000_1000, 0x0000_FFFF_0000)];
+            let guard = PhysMemGuard {
+                heap_range: PhysGuardRange::EMPTY,
+                boot_img: PhysGuardRange::EMPTY,
+                ram_ranges: Some(&ram),
+            };
+
+            let orig1 = MockPte::new(make_pte_raw(ORIG_PFN_1, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
+            let shadow1 = MockPte::new(make_pte_raw(ORIG_PFN_1, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+
+            let expected_orig1_after =
+                make_pte_raw(BACK_A_PFN_1, ORIG_DIRTY_ATTRS, RW_PERM_BITS);
+            let expected_shadow1_after =
+                make_pte_raw(BACK_B_PFN_1, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS);
+
+            let events = RefCell::new(Vec::new());
+            let shadow_mtx = SpinLock::new(());
+            let shadow_published = Cell::new(false);
+
+            let req1 = DualMapRequest {
+                target_gpa: GPA_1,
+                backing_a: BACK_A_GPA_1,
+                backing_b: BACK_B_GPA_1,
+                flags: 0,
+                reserved: 0,
+            };
+
+            // SAFETY: Both `MockPte` cells are live, aligned, initialized, and exclusively owned.
+            let resp1 = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || {
+                        assert!(is_hooks_unlocked(&HOOKS));
+                        let ensured = ensure_shadow_with(
+                            &shadow_mtx,
+                            || {
+                                if shadow_published.get() {
+                                    SH_CR3
+                                } else {
+                                    Cr3::from_raw(0)
+                                }
+                            },
+                            || {
+                                shadow_published.set(true);
+                                true
+                            },
+                            || {
+                                let _g = HOOKS.write();
+                                HideOutcome {
+                                    ok: true,
+                                    mutated: true,
+                                }
+                            },
+                        );
+                        events.borrow_mut().push("ensure_shadow");
+                        ensured
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| panic!("GPA mode must not invoke resolve_va"),
+                    |root, gpa, walked| {
+                        walked.record(0x0000_9000);
+                        match (root.raw(), gpa) {
+                            (r, GPA_1) if r == HV_CR3.raw() || r == SH_CR3.raw() => {
+                                Ok(ORIG_PFN_1 << PAGE_SHIFT)
+                            }
+                            (r, BACK_A_GPA_1) if r == HV_CR3.raw() => Ok(BACK_A_PFN_1 << PAGE_SHIFT),
+                            (r, BACK_B_GPA_1) if r == HV_CR3.raw() => Ok(BACK_B_PFN_1 << PAGE_SHIFT),
+                            _ => Err(DualMapStatus::TranslationFailed),
+                        }
+                    },
+                    |root, addr| {
+                        assert!(is_hooks_write_locked(&HOOKS));
+                        assert_eq!(addr, GPA_1);
+                        if root.raw() == HV_CR3.raw() {
+                            events.borrow_mut().push("find_leaf_hv");
+                            orig1.as_ptr()
+                        } else {
+                            assert_eq!(root.raw(), SH_CR3.raw());
+                            events.borrow_mut().push("find_leaf_sh");
+                            shadow1.as_ptr()
+                        }
+                    },
+                    || {
+                        assert!(
+                            is_hooks_unlocked(&HOOKS),
+                            "HOOKS.write() must be dropped strictly before flush_all"
+                        );
+                        assert!(shadow_mtx.try_lock().is_some());
+                        assert_eq!(HOOKS.active_hook_count(), 1);
+                        assert_eq!(orig1.load_raw(), expected_orig1_after);
+                        assert_eq!(shadow1.load_raw(), expected_shadow1_after);
+                        events.borrow_mut().push("flush_all");
+                        cache::QuiesceResult {
+                            fully_acked: true,
+                            target_epoch: 17,
+                        }
+                    },
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    req1,
+                )
+            };
+
+            assert_eq!(resp1, DualMapResponse::ok(true, 17));
+            assert!(resp1.is_ok());
+            assert!(resp1.is_quiesced());
+            assert_eq!(resp1.epoch(), 17);
+            assert_eq!(
+                events.borrow().as_slice(),
+                &["ensure_shadow", "find_leaf_hv", "find_leaf_sh", "flush_all"]
+            );
+            assert_eq!(orig1.load_raw(), expected_orig1_after);
+            assert_eq!(shadow1.load_raw(), expected_shadow1_after);
+            {
+                let state = HOOKS.read();
+                let entries: Vec<HookInfo> = state.list.iter().copied().collect();
+                assert_eq!(
+                    entries,
+                    [HookInfo {
+                        gpa: GPA_1,
+                        original_hpa: ORIG_PFN_1 << PAGE_SHIFT,
+                        shadow_hpa: BACK_B_PFN_1 << PAGE_SHIFT,
+                        hyperv_hpa: BACK_A_PFN_1 << PAGE_SHIFT,
+                        shadow_owned: false,
+                        dual_mapped: true,
+                        orig_hyperv_perm: PagePerm::RWX.0,
+                    }]
+                );
+            }
+
+            // 2. SHADOW_RX mode + non-quiesced shootdown result propagation.
+            let orig2 = MockPte::new(make_pte_raw(ORIG_PFN_2, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
+            let shadow2 = MockPte::new(make_pte_raw(ORIG_PFN_2, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+            let req2 = DualMapRequest {
+                target_gpa: GPA_2,
+                backing_a: BACK_A_GPA_2,
+                backing_b: BACK_B_GPA_2,
+                flags: DUAL_MAP_FLAG_SHADOW_RX,
+                reserved: 0,
+            };
+            // SAFETY: Both `MockPte` cells are live, aligned, initialized, and exclusively owned.
+            let resp2 = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || EnsureShadowOutcome {
+                        ok: true,
+                        needs_flush: false,
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| panic!("GPA mode must not invoke resolve_va"),
+                    |_, gpa, _| match gpa {
+                        GPA_2 => Ok(ORIG_PFN_2 << PAGE_SHIFT),
+                        BACK_A_GPA_2 => Ok(BACK_A_PFN_2 << PAGE_SHIFT),
+                        BACK_B_GPA_2 => Ok(BACK_B_PFN_2 << PAGE_SHIFT),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            orig2.as_ptr()
+                        } else {
+                            shadow2.as_ptr()
+                        }
+                    },
+                    || cache::QuiesceResult {
+                        fully_acked: false,
+                        target_epoch: 18,
+                    },
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    req2,
+                )
+            };
+            assert_eq!(resp2, DualMapResponse::ok(false, 18));
+            assert!(resp2.is_ok());
+            assert!(!resp2.is_quiesced());
+            assert_eq!(resp2.epoch(), 18);
+            assert_eq!(
+                orig2.load_raw(),
+                make_pte_raw(BACK_A_PFN_2, ORIG_DIRTY_ATTRS, RW_PERM_BITS)
+            );
+            assert_eq!(
+                shadow2.load_raw(),
+                make_pte_raw(BACK_B_PFN_2, SHADOW_DIRTY_ATTRS, RX_PERM_BITS)
+            );
+
+            // 3. ALLOW_A_EQ_ORIG: rejected without flag, accepted with flag; B == orig always rejected.
+            let orig3 = MockPte::new(make_pte_raw(ORIG_PFN_3, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
+            let shadow3 = MockPte::new(make_pte_raw(ORIG_PFN_3, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+            let orig3_init = orig3.load_raw();
+            let shadow3_init = shadow3.load_raw();
+
+            let req_a_eq_no_flag = DualMapRequest {
+                target_gpa: GPA_3,
+                backing_a: GPA_3,
+                backing_b: BACK_B_GPA_3,
+                flags: 0,
+                reserved: 0,
+            };
+            let resp_no_flag = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || panic!("A==orig without flag must reject before ensure_shadow"),
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |_, gpa, _| match gpa {
+                        GPA_3 => Ok(ORIG_PFN_3 << PAGE_SHIFT),
+                        BACK_B_GPA_3 => Ok(BACK_B_PFN_3 << PAGE_SHIFT),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |_, _| panic!("must not touch leaves on alias conflict"),
+                    || panic!("must not flush on alias conflict"),
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    req_a_eq_no_flag,
+                )
+            };
+            assert_eq!(resp_no_flag, DualMapResponse::err(DualMapStatus::AliasConflict));
+            assert_eq!(orig3.load_raw(), orig3_init);
+            assert_eq!(shadow3.load_raw(), shadow3_init);
+
+            // B == orig must ALWAYS fail even with ALLOW_A_EQ_ORIG.
+            let req_b_eq_orig = DualMapRequest {
+                target_gpa: GPA_3,
+                backing_a: BACK_B_GPA_3,
+                backing_b: GPA_3,
+                flags: DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG,
+                reserved: 0,
+            };
+            let resp_b_eq = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || panic!("B==orig must reject before ensure_shadow"),
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |_, gpa, _| match gpa {
+                        GPA_3 => Ok(ORIG_PFN_3 << PAGE_SHIFT),
+                        BACK_B_GPA_3 => Ok(BACK_B_PFN_3 << PAGE_SHIFT),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |_, _| panic!("must not touch leaves on B==orig"),
+                    || panic!("must not flush on B==orig"),
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    req_b_eq_orig,
+                )
+            };
+            assert_eq!(resp_b_eq, DualMapResponse::err(DualMapStatus::AliasConflict));
+
+            // A == orig WITH ALLOW_A_EQ_ORIG succeeds.
+            let req_a_eq_ok = DualMapRequest {
+                target_gpa: GPA_3,
+                backing_a: GPA_3,
+                backing_b: BACK_B_GPA_3,
+                flags: DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG,
+                reserved: 0,
+            };
+            let resp_a_eq_ok = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || EnsureShadowOutcome {
+                        ok: true,
+                        needs_flush: false,
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |_, gpa, _| match gpa {
+                        GPA_3 => Ok(ORIG_PFN_3 << PAGE_SHIFT),
+                        BACK_B_GPA_3 => Ok(BACK_B_PFN_3 << PAGE_SHIFT),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            orig3.as_ptr()
+                        } else {
+                            shadow3.as_ptr()
+                        }
+                    },
+                    || cache::QuiesceResult {
+                        fully_acked: true,
+                        target_epoch: 19,
+                    },
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    req_a_eq_ok,
+                )
+            };
+            assert_eq!(resp_a_eq_ok, DualMapResponse::ok(true, 19));
+            assert_eq!(
+                orig3.load_raw(),
+                make_pte_raw(ORIG_PFN_3, ORIG_DIRTY_ATTRS, RW_PERM_BITS)
+            );
+            assert_eq!(
+                shadow3.load_raw(),
+                make_pte_raw(BACK_B_PFN_3, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS)
+            );
+        };
+        // SAFETY: Serialized single-threaded fixture; all state resets before teardown.
+        unsafe {
+            with_heap(run);
+        }
+    }
+
+    #[test]
+    fn dual_map_set_rejects_invalid_guard_alias_duplicate_oom_with_zero_pte_mutation() {
+        use crate::mem::guest::{PhysGuardRange, PhysMemGuard};
+        use shared::hypercall::{
+            DUAL_MAP_FLAG_BACKING_VA, DualMapRequest, DualMapResponse, DualMapStatus,
+        };
+
+        const HV_CR3: Cr3 = Cr3(0x0001_001E);
+        const SH_CR3: Cr3 = Cr3(0x0002_001E);
+        const CALLER_CR3: Cr3 = Cr3(0x0003_0000);
+        const TARGET_GPA: PhysAddr = 0x0040_1000;
+        const BACK_A_GPA: PhysAddr = 0x0040_2000;
+        const BACK_B_GPA: PhysAddr = 0x0040_3000;
+        const ORIG_HPA: PhysAddr = 0x0011_0000;
+        const BACK_A_HPA: PhysAddr = 0x0012_0000;
+        const BACK_B_HPA: PhysAddr = 0x0013_0000;
+        const HEAP_HPA: PhysAddr = 0x0014_0000;
+        const BOOT_HPA: PhysAddr = 0x0015_0000;
+        const MMIO_HPA: PhysAddr = 0x00FE_0000;
+        const ZERO_HPA: PhysAddr = 0x0016_0000;
+        const RETIRED_HPA: PhysAddr = 0x0017_0000;
+        const WALKED_PT_HPA: PhysAddr = 0x0018_0000;
+
+        let ram = [PhysGuardRange::from_start_end(0x0010_0000, 0x0020_0000)];
+        let guard = PhysMemGuard {
+            heap_range: PhysGuardRange::from_start_end(HEAP_HPA, HEAP_HPA + PAGE_SIZE as u64),
+            boot_img: PhysGuardRange::from_start_end(BOOT_HPA, BOOT_HPA + PAGE_SIZE as u64),
+            ram_ranges: Some(&ram),
+        };
+
+        let base_req = DualMapRequest {
+            target_gpa: TARGET_GPA,
+            backing_a: BACK_A_GPA,
+            backing_b: BACK_B_GPA,
+            flags: 0,
+            reserved: 0,
+        };
+
+        let run = || {
+            assert_hooks_clean();
+            let _reset = HooksResetGuard;
+
+            let orig_init = make_pte_raw(ORIG_HPA >> PAGE_SHIFT, ORIG_DIRTY_ATTRS, RWX_PERM_BITS);
+            let shadow_init =
+                make_pte_raw(ORIG_HPA >> PAGE_SHIFT, SHADOW_DIRTY_ATTRS, RW_PERM_BITS);
+            let orig_pte = MockPte::new(orig_init);
+            let shadow_pte = MockPte::new(shadow_init);
+
+            // 1. Upfront request validation rejections (flags, reserved, alignment, >= 2^48, VA mode).
+            let syntactic_cases = [
+                (
+                    DualMapRequest {
+                        flags: 1 << 3,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidFlags,
+                ),
+                (
+                    DualMapRequest {
+                        reserved: 1,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidFlags,
+                ),
+                (
+                    DualMapRequest {
+                        target_gpa: TARGET_GPA | 1,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    DualMapRequest {
+                        target_gpa: PHYS_48_LIMIT,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    DualMapRequest {
+                        backing_a: BACK_A_GPA | 0x800,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    DualMapRequest {
+                        backing_b: PHYS_48_LIMIT,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    DualMapRequest {
+                        backing_a: 0,
+                        backing_b: 0x0000_7FF6_0001_0000,
+                        flags: DUAL_MAP_FLAG_BACKING_VA,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    DualMapRequest {
+                        backing_a: 0x0000_8000_0000_0000,
+                        backing_b: 0x0000_7FF6_0001_0000,
+                        flags: DUAL_MAP_FLAG_BACKING_VA,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    DualMapRequest {
+                        backing_a: 0x0000_7FF6_0001_0000,
+                        backing_b: 0x0000_7FF6_0002_0001,
+                        flags: DUAL_MAP_FLAG_BACKING_VA,
+                        ..base_req
+                    },
+                    DualMapStatus::InvalidAddress,
+                ),
+            ];
+            for (bad_req, expected) in syntactic_cases {
+                let resp = unsafe {
+                    dual_map_set_with(
+                        &HOOKS,
+                        guard,
+                        || panic!("syntactic failure must not call ensure_shadow"),
+                        || panic!("syntactic failure must not read_hyperv"),
+                        || panic!("syntactic failure must not read_shadow"),
+                        |_, _, _, _| panic!("syntactic failure must not walk VA"),
+                        |_, _, _| panic!("syntactic failure must not walk GPA"),
+                        |_, _| panic!("syntactic failure must not find_leaf"),
+                        || panic!("syntactic failure must not flush"),
+                        || 0,
+                        |_| {},
+                        CALLER_CR3,
+                        bad_req,
+                    )
+                };
+                assert_eq!(resp, DualMapResponse::err(expected));
+            }
+
+            // 2. Missing RAM map (`None`) and empty RAM map (`Some(&[])`) fail closed (`GuardRejected`).
+            for bad_guard in [
+                PhysMemGuard::UNRESTRICTED,
+                PhysMemGuard {
+                    heap_range: PhysGuardRange::EMPTY,
+                    boot_img: PhysGuardRange::EMPTY,
+                    ram_ranges: Some(&[]),
+                },
+            ] {
+                let resp = unsafe {
+                    dual_map_set_with(
+                        &HOOKS,
+                        bad_guard,
+                        || panic!("missing RAM map must reject before ensure_shadow"),
+                        || panic!("missing RAM map must reject before read_hyperv"),
+                        || SH_CR3,
+                        |_, _, _, _| unreachable!(),
+                        |_, _, _| unreachable!(),
+                        |_, _| unreachable!(),
+                        || panic!("must not flush"),
+                        || 0,
+                        |_| {},
+                        CALLER_CR3,
+                        base_req,
+                    )
+                };
+                assert_eq!(resp, DualMapResponse::err(DualMapStatus::GuardRejected));
+            }
+
+            // 3. Strict PhysMemGuard rejections for heap_range, boot_img (before wipe), MMIO, and >= 512 GiB HPA.
+            for (o, a, b, expected) in [
+                (HEAP_HPA, BACK_A_HPA, BACK_B_HPA, DualMapStatus::GuardRejected),
+                (ORIG_HPA, HEAP_HPA, BACK_B_HPA, DualMapStatus::GuardRejected),
+                (ORIG_HPA, BACK_A_HPA, HEAP_HPA, DualMapStatus::GuardRejected),
+                (BOOT_HPA, BACK_A_HPA, BACK_B_HPA, DualMapStatus::GuardRejected),
+                (ORIG_HPA, BOOT_HPA, BACK_B_HPA, DualMapStatus::GuardRejected),
+                (ORIG_HPA, BACK_A_HPA, BOOT_HPA, DualMapStatus::GuardRejected),
+                (MMIO_HPA, BACK_A_HPA, BACK_B_HPA, DualMapStatus::GuardRejected),
+                (ORIG_HPA, MMIO_HPA, BACK_B_HPA, DualMapStatus::GuardRejected),
+                (ORIG_HPA, BACK_A_HPA, MMIO_HPA, DualMapStatus::GuardRejected),
+                (
+                    IDENTITY_MAP_LIMIT,
+                    BACK_A_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    ORIG_HPA,
+                    IDENTITY_MAP_LIMIT,
+                    BACK_B_HPA,
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    IDENTITY_MAP_LIMIT,
+                    DualMapStatus::InvalidAddress,
+                ),
+                (
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    BACK_A_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+            ] {
+                let resp = unsafe {
+                    dual_map_set_with(
+                        &HOOKS,
+                        guard,
+                        || panic!("guard/oob/alias failure must reject before ensure_shadow"),
+                        || HV_CR3,
+                        || SH_CR3,
+                        |_, _, _, _| unreachable!(),
+                        |_, gpa, _| match gpa {
+                            TARGET_GPA => Ok(o),
+                            BACK_A_GPA => Ok(a),
+                            BACK_B_GPA => Ok(b),
+                            _ => Err(DualMapStatus::TranslationFailed),
+                        },
+                        |_, _| panic!("must not touch leaves"),
+                        || panic!("must not flush"),
+                        || 0,
+                        |_| {},
+                        CALLER_CR3,
+                        base_req,
+                    )
+                };
+                assert_eq!(resp, DualMapResponse::err(expected));
+            }
+
+            // 4. HYPERV and SHADOW disagree on `original_hpa` -> AliasConflict, zero PTE mutation.
+            let resp_disagree = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || EnsureShadowOutcome {
+                        ok: true,
+                        needs_flush: false,
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |root, gpa, _| match (root.raw(), gpa) {
+                        (r, TARGET_GPA) if r == HV_CR3.raw() => Ok(ORIG_HPA),
+                        (r, TARGET_GPA) if r == SH_CR3.raw() => Ok(ORIG_HPA + 0x1000),
+                        (_, BACK_A_GPA) => Ok(BACK_A_HPA),
+                        (_, BACK_B_GPA) => Ok(BACK_B_HPA),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |_, _| panic!("root disagreement must reject before find_leaf"),
+                    || panic!("must not flush"),
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    base_req,
+                )
+            };
+            assert_eq!(
+                resp_disagree,
+                DualMapResponse::err(DualMapStatus::AliasConflict)
+            );
+
+            // 5. Alias against HookState inventories: zero_page_hpa, hidden_pages, state.heap_gpa,
+            //    active hook GPA/HPAs, retired_pts, and walked page-table HPAs.
+            {
+                let mut state = HOOKS.write();
+                state.zero_page_hpa = ZERO_HPA;
+                state.heap_gpa = 0x0019_0000;
+                state.heap_pages = 2;
+                let mut hidden = SlabVec::with_capacity(4).unwrap();
+                hidden.try_push(0x0040_9000).unwrap();
+                state.hidden_pages = hidden;
+                assert!(
+                    state
+                        .retired_pts
+                        .push(RetiredPt {
+                            pt_phys: RETIRED_HPA,
+                            retire_epoch: 99,
+                        })
+                        .is_ok()
+                );
+                assert_eq!(
+                    state.list.push_front(HookInfo {
+                        gpa: 0x0040_A000,
+                        original_hpa: 0x001A_0000,
+                        shadow_hpa: 0x001B_0000,
+                        hyperv_hpa: 0x001C_0000,
+                        shadow_owned: false,
+                        dual_mapped: true,
+                        orig_hyperv_perm: PagePerm::RWX.0,
+                    }),
+                    Ok(())
+                );
+            }
+
+            let alias_cases: &[(PhysAddr, PhysAddr, PhysAddr, PhysAddr, PhysAddr, PhysAddr, DualMapStatus)] = &[
+                // Duplicate target GPA against active hook/dual-map
+                (
+                    0x0040_A000,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::AlreadyMapped,
+                ),
+                // Backing A aliases zero_page_hpa
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    ZERO_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Target GPA is in hidden_pages
+                (
+                    0x0040_9000,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Backing B GPA is in hidden_pages
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    0x0040_9000,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Backing A HPA overlaps state.heap_gpa
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    0x0019_1000,
+                    BACK_B_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Backing B HPA aliases active hook's original_hpa, shadow_hpa, or hyperv_hpa
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    0x001A_0000,
+                    DualMapStatus::AliasConflict,
+                ),
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    0x001B_0000,
+                    DualMapStatus::AliasConflict,
+                ),
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    0x001C_0000,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Backing A GPA equals active hook's GPA
+                (
+                    TARGET_GPA,
+                    0x0040_A000,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Backing B HPA aliases retired PT
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    BACK_A_HPA,
+                    RETIRED_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+                // Backing A HPA aliases walked page-table HPA
+                (
+                    TARGET_GPA,
+                    BACK_A_GPA,
+                    BACK_B_GPA,
+                    ORIG_HPA,
+                    WALKED_PT_HPA,
+                    BACK_B_HPA,
+                    DualMapStatus::AliasConflict,
+                ),
+            ];
+
+            for &(t_gpa, a_gpa, b_gpa, o_hpa, a_hpa, b_hpa, expected) in alias_cases {
+                let req = DualMapRequest {
+                    target_gpa: t_gpa,
+                    backing_a: a_gpa,
+                    backing_b: b_gpa,
+                    flags: 0,
+                    reserved: 0,
+                };
+                let resp = unsafe {
+                    dual_map_set_with(
+                        &HOOKS,
+                        guard,
+                        || EnsureShadowOutcome {
+                            ok: true,
+                            needs_flush: false,
+                        },
+                        || HV_CR3,
+                        || SH_CR3,
+                        |_, _, _, _| unreachable!(),
+                        |_, gpa, walked| {
+                            walked.record(WALKED_PT_HPA);
+                            if gpa == t_gpa {
+                                Ok(o_hpa)
+                            } else if gpa == a_gpa {
+                                Ok(a_hpa)
+                            } else if gpa == b_gpa {
+                                Ok(b_hpa)
+                            } else {
+                                Err(DualMapStatus::TranslationFailed)
+                            }
+                        },
+                        |_, _| panic!("alias/dup case must reject before find_leaf"),
+                        || panic!("alias/dup case must not flush"),
+                        || 0,
+                        |_| {},
+                        CALLER_CR3,
+                        req,
+                    )
+                };
+                assert_eq!(resp, DualMapResponse::err(expected));
+            }
+
+            // 6. Non-present leaf in HYPERV or SHADOW -> TranslationFailed, zero PTE mutation.
+            let non_present = MockPte::new(0);
+            let resp_np = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || EnsureShadowOutcome {
+                        ok: true,
+                        needs_flush: false,
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |_, gpa, _| match gpa {
+                        TARGET_GPA => Ok(ORIG_HPA),
+                        BACK_A_GPA => Ok(BACK_A_HPA),
+                        BACK_B_GPA => Ok(BACK_B_HPA),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            orig_pte.as_ptr()
+                        } else {
+                            non_present.as_ptr()
+                        }
+                    },
+                    || panic!("non-present leaf must not flush"),
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    base_req,
+                )
+            };
+            assert_eq!(
+                resp_np,
+                DualMapResponse::err(DualMapStatus::TranslationFailed)
+            );
+            assert_eq!(orig_pte.load_raw(), orig_init);
+            assert_eq!(shadow_pte.load_raw(), shadow_init);
+            assert_eq!(non_present.load_raw(), 0);
+        };
+        // SAFETY: Serialized single-threaded fixture; all state resets before teardown.
+        unsafe {
+            with_heap(run);
+        }
+
+        // 7. Slab OOM under `HOOKS.write()` leaves both PTEs untouched (and flushes iff ensure_shadow
+        //    newly initialized SHADOW / hid heap).
+        let run_oom = || {
+            assert_hooks_clean();
+            assert_eq!(page::free_count(), 0);
+            let _reset = HooksResetGuard;
+
+            let orig_init = make_pte_raw(ORIG_HPA >> PAGE_SHIFT, ORIG_DIRTY_ATTRS, RWX_PERM_BITS);
+            let shadow_init =
+                make_pte_raw(ORIG_HPA >> PAGE_SHIFT, SHADOW_DIRTY_ATTRS, RW_PERM_BITS);
+            let orig_pte = MockPte::new(orig_init);
+            let shadow_pte = MockPte::new(shadow_init);
+            let flushed = Cell::new(false);
+
+            let resp = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || EnsureShadowOutcome {
+                        ok: true,
+                        needs_flush: true,
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |_, gpa, _| match gpa {
+                        TARGET_GPA => Ok(ORIG_HPA),
+                        BACK_A_GPA => Ok(BACK_A_HPA),
+                        BACK_B_GPA => Ok(BACK_B_HPA),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            orig_pte.as_ptr()
+                        } else {
+                            shadow_pte.as_ptr()
+                        }
+                    },
+                    || {
+                        assert!(is_hooks_unlocked(&HOOKS));
+                        flushed.set(true);
+                        cache::QuiesceResult {
+                            fully_acked: true,
+                            target_epoch: 1,
+                        }
+                    },
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    base_req,
+                )
+            };
+            assert_eq!(resp, DualMapResponse::err(DualMapStatus::OutOfMemory));
+            assert!(flushed.get(), "ensure_shadow needs_flush must still flush");
+            assert_eq!(orig_pte.load_raw(), orig_init);
+            assert_eq!(shadow_pte.load_raw(), shadow_init);
+            assert!(HOOKS.read().list.is_empty());
+        };
+        // SAFETY: Serialized single-threaded fixture with 0 usable pages; clean teardown.
+        unsafe {
+            with_reserved(HVA_HEAP_PAGE_COUNT, run_oom);
+        }
+    }
+
+    #[test]
+    fn dual_map_remove_restores_both_leaves_revokes_split_grants_and_blocks_swap_and_hook_remove() {
+        use crate::mem::guest::{PhysGuardRange, PhysMemGuard};
+        use shared::hypercall::{
+            DUAL_MAP_FLAG_SHADOW_RX, DualMapRequest, DualMapResponse, DualMapStatus,
+        };
+
+        let run = || {
+            assert_hooks_clean();
+            let _reset = HooksResetGuard;
+
+            const HV_CR3: Cr3 = Cr3(0x0001_001E);
+            const SH_CR3: Cr3 = Cr3(0x0002_001E);
+            const CALLER_CR3: Cr3 = Cr3(0x0003_0000);
+            const DUAL_GPA: PhysAddr = 0x0040_1000;
+            const NEIGHBOR_GPA: PhysAddr = 0x0040_2000;
+            const ORD_GPA: PhysAddr = 0x0060_1000;
+            const BACK_A_GPA: PhysAddr = 0x0050_1000;
+            const BACK_B_GPA: PhysAddr = 0x0050_2000;
+            const ORIG_HPA: PhysAddr = 0x0011_0000;
+            const BACK_A_HPA: PhysAddr = 0x0012_0000;
+            const BACK_B_HPA: PhysAddr = 0x0013_0000;
+            const ORD_ORIG_HPA: PhysAddr = 0x0014_0000;
+            const ORD_SH_HPA: PhysAddr = 0x0015_0000;
+
+            let ram = [PhysGuardRange::from_start_end(0x0010_0000, 0x0020_0000)];
+            let guard = PhysMemGuard {
+                heap_range: PhysGuardRange::EMPTY,
+                boot_img: PhysGuardRange::EMPTY,
+                ram_ranges: Some(&ram),
+            };
+
+            // Use a non-RWX original permission on HYPERV:
+            // - Intel: split MBEC user-only exec (`R=1, W=0, X=0, UME=1` == `0x0401`)
+            // - AMD: `RX` (`P=1, W=0, XD=0`)
+            #[cfg(feature = "intel")]
+            const CUSTOM_ORIG_PERM: u64 = 0x0000_0000_0000_0401;
+            #[cfg(feature = "amd")]
+            const CUSTOM_ORIG_PERM: u64 = RX_PERM_BITS;
+
+            let dual_orig_init =
+                make_pte_raw(ORIG_HPA >> PAGE_SHIFT, ORIG_DIRTY_ATTRS, CUSTOM_ORIG_PERM);
+            let dual_sh_init =
+                make_pte_raw(ORIG_HPA >> PAGE_SHIFT, SHADOW_DIRTY_ATTRS, RW_PERM_BITS);
+            let dual_orig_pte = MockPte::new(dual_orig_init);
+            let dual_sh_pte = MockPte::new(dual_sh_init);
+            let neighbor_sh_pte = MockPte::new(make_pte_raw(0x199, SHADOW_DIRTY_ATTRS, RWX_PERM_BITS));
+
+            let ord_orig_pte =
+                MockPte::new(make_pte_raw(ORD_ORIG_HPA >> PAGE_SHIFT, ORIG_DIRTY_ATTRS, RWX_PERM_BITS));
+            let ord_sh_pte =
+                MockPte::new(make_pte_raw(ORD_ORIG_HPA >> PAGE_SHIFT, SHADOW_DIRTY_ATTRS, RW_PERM_BITS));
+
+            // Install one ordinary hook (ORD_GPA) and one dual-mapped entry (DUAL_GPA).
+            assert!(unsafe {
+                add_with(
+                    &HOOKS,
+                    || true,
+                    || HV_CR3,
+                    || SH_CR3,
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            ord_orig_pte.as_ptr()
+                        } else {
+                            ord_sh_pte.as_ptr()
+                        }
+                    },
+                    || {},
+                    ORD_GPA,
+                    ORD_SH_HPA,
+                )
+            });
+
+            let set_resp = unsafe {
+                dual_map_set_with(
+                    &HOOKS,
+                    guard,
+                    || EnsureShadowOutcome {
+                        ok: true,
+                        needs_flush: false,
+                    },
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _, _, _| unreachable!(),
+                    |_, gpa, _| match gpa {
+                        DUAL_GPA => Ok(ORIG_HPA),
+                        BACK_A_GPA => Ok(BACK_A_HPA),
+                        BACK_B_GPA => Ok(BACK_B_HPA),
+                        _ => Err(DualMapStatus::TranslationFailed),
+                    },
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            dual_orig_pte.as_ptr()
+                        } else {
+                            dual_sh_pte.as_ptr()
+                        }
+                    },
+                    || cache::QuiesceResult {
+                        fully_acked: true,
+                        target_epoch: 30,
+                    },
+                    || 0,
+                    |_| {},
+                    CALLER_CR3,
+                    DualMapRequest {
+                        target_gpa: DUAL_GPA,
+                        backing_a: BACK_A_GPA,
+                        backing_b: BACK_B_GPA,
+                        flags: DUAL_MAP_FLAG_SHADOW_RX,
+                        reserved: 0,
+                    },
+                )
+            };
+            assert_eq!(set_resp, DualMapResponse::ok(true, 30));
+            let dual_hv_active = make_pte_raw(BACK_A_HPA >> PAGE_SHIFT, ORIG_DIRTY_ATTRS, RW_PERM_BITS);
+            let dual_sh_active = make_pte_raw(BACK_B_HPA >> PAGE_SHIFT, SHADOW_DIRTY_ATTRS, RX_PERM_BITS);
+            assert_eq!(dual_orig_pte.load_raw(), dual_hv_active);
+            assert_eq!(dual_sh_pte.load_raw(), dual_sh_active);
+
+            // Attach a split-execute grant owned by DUAL_GPA -> NEIGHBOR_GPA.
+            {
+                let mut state = HOOKS.write();
+                let mut grants = SlabVec::with_capacity(4).unwrap();
+                grants
+                    .try_push(SplitExecGrant {
+                        hook_gpa: DUAL_GPA,
+                        page_gpa: NEIGHBOR_GPA,
+                    })
+                    .unwrap();
+                state.split_exec_grants = grants;
+            }
+
+            // 1. HookSwap and HookSwapPair MUST reject dual-mapped entries with zero alloc/mutation/flush.
+            assert!(!unsafe {
+                swap_pages_with(
+                    &HOOKS,
+                    || SH_CR3,
+                    || panic!("HookSwap on dual_mapped must reject before alloc"),
+                    |_, _| panic!("must not free"),
+                    |_, _| panic!("must not copy"),
+                    |_, _| panic!("must not walk"),
+                    || panic!("must not flush"),
+                    || 0,
+                    |_| panic!("must not free retired"),
+                    [(DUAL_GPA, 0x0000_7FF6_0010_0000)],
+                    PAGE_SIZE as u64,
+                )
+            });
+            assert!(!unsafe {
+                swap_pages_with(
+                    &HOOKS,
+                    || SH_CR3,
+                    || panic!("HookSwapPair with dual_mapped must reject before alloc"),
+                    |_, _| panic!("must not free"),
+                    |_, _| panic!("must not copy"),
+                    |_, _| panic!("must not walk"),
+                    || panic!("must not flush"),
+                    || 0,
+                    |_| panic!("must not free retired"),
+                    [
+                        (ORD_GPA, 0x0000_7FF6_0010_0000),
+                        (DUAL_GPA, 0x0000_7FF6_0020_0000),
+                    ],
+                    PAGE_SIZE as u64,
+                )
+            });
+            assert_eq!(dual_orig_pte.load_raw(), dual_hv_active);
+            assert_eq!(dual_sh_pte.load_raw(), dual_sh_active);
+
+            // 2. Ordinary HookRemove MUST fail closed on dual_mapped entry without mutating PTEs or flushing.
+            assert!(!unsafe {
+                remove_with(
+                    &HOOKS,
+                    || HV_CR3,
+                    || SH_CR3,
+                    |_, _| panic!("HookRemove on dual_mapped must not touch leaves"),
+                    |_, _, _| panic!("HookRemove on dual_mapped must not merge"),
+                    || panic!("HookRemove on dual_mapped must not flush"),
+                    DUAL_GPA,
+                )
+            });
+            assert_eq!(dual_orig_pte.load_raw(), dual_hv_active);
+            assert_eq!(dual_sh_pte.load_raw(), dual_sh_active);
+            assert_eq!(HOOKS.active_hook_count(), 2);
+
+            // 3. DualMapRemove MUST reject ordinary hooks (`NotFound`) and misaligned/OOB GPAs (`InvalidAddress`).
+            assert_eq!(
+                unsafe {
+                    dual_map_remove_with(
+                        &HOOKS,
+                        || HV_CR3,
+                        || SH_CR3,
+                        |_, _| panic!("DualMapRemove on ordinary hook must not touch leaves"),
+                        |_, _, _| panic!("must not merge"),
+                        || panic!("must not flush"),
+                        || 0,
+                        |_| panic!("must not free"),
+                        ORD_GPA,
+                    )
+                },
+                DualMapResponse::err(DualMapStatus::NotFound)
+            );
+            for bad_gpa in [DUAL_GPA | 1, PHYS_48_LIMIT] {
+                assert_eq!(
+                    unsafe {
+                        dual_map_remove_with(
+                            &HOOKS,
+                            || panic!("invalid GPA must reject upfront"),
+                            || SH_CR3,
+                            |_, _| unreachable!(),
+                            |_, _, _| unreachable!(),
+                            || panic!("must not flush"),
+                            || 0,
+                            |_| unreachable!(),
+                            bad_gpa,
+                        )
+                    },
+                    DualMapResponse::err(DualMapStatus::InvalidAddress)
+                );
+            }
+
+            // 4. DualMapRemove on DUAL_GPA restores BOTH leaves (exact original HYPERV perm + SHADOW RW),
+            //    revokes NEIGHBOR_GPA's execute bit, attempts merge in both roots, flushes after unlock,
+            //    and never frees guest RAM backing A or B.
+            let merge_roots = RefCell::new(Vec::new());
+            let freed = RefCell::new(Vec::new());
+            let rm_resp = unsafe {
+                dual_map_remove_with(
+                    &HOOKS,
+                    || HV_CR3,
+                    || SH_CR3,
+                    |root, addr| {
+                        if root.raw() == HV_CR3.raw() && addr == DUAL_GPA {
+                            dual_orig_pte.as_ptr()
+                        } else if root.raw() == SH_CR3.raw() && addr == DUAL_GPA {
+                            dual_sh_pte.as_ptr()
+                        } else if root.raw() == SH_CR3.raw() && addr == NEIGHBOR_GPA {
+                            neighbor_sh_pte.as_ptr()
+                        } else {
+                            ptr::null_mut()
+                        }
+                    },
+                    |root, addr, state| {
+                        assert_eq!(addr, DUAL_GPA);
+                        assert!(!is_2mb_merge_blocked(state, addr));
+                        merge_roots.borrow_mut().push(root.raw());
+                        cr3::MergeOutcome {
+                            ok: true,
+                            replaced_pt_phys: None,
+                            owned_by_heap: false,
+                        }
+                    },
+                    || {
+                        assert!(is_hooks_unlocked(&HOOKS));
+                        assert_eq!(dual_orig_pte.load_raw(), dual_orig_init);
+                        assert_eq!(dual_sh_pte.load_raw(), dual_sh_init);
+                        cache::QuiesceResult {
+                            fully_acked: true,
+                            target_epoch: 31,
+                        }
+                    },
+                    || 31,
+                    |phys| freed.borrow_mut().push(phys),
+                    DUAL_GPA,
+                )
+            };
+            assert_eq!(rm_resp, DualMapResponse::ok(true, 31));
+            assert_eq!(dual_orig_pte.load_raw(), dual_orig_init);
+            assert_eq!(dual_sh_pte.load_raw(), dual_sh_init);
+            assert_eq!(
+                neighbor_sh_pte.load_raw(),
+                make_pte_raw(0x199, SHADOW_DIRTY_ATTRS, RW_PERM_BITS)
+            );
+            assert_eq!(merge_roots.borrow().as_slice(), &[HV_CR3.raw(), SH_CR3.raw()]);
+            assert!(
+                freed.borrow().is_empty(),
+                "guest RAM dual backings must never be passed to page::free"
+            );
+            assert_eq!(HOOKS.active_hook_count(), 1);
+            assert!(HOOKS.read().split_exec_grants.is_empty());
+
+            // 5. Ordinary HookRemove still removes ORD_GPA cleanly.
+            assert!(unsafe {
+                remove_with(
+                    &HOOKS,
+                    || HV_CR3,
+                    || SH_CR3,
+                    |root, _| {
+                        if root.raw() == HV_CR3.raw() {
+                            ord_orig_pte.as_ptr()
+                        } else {
+                            ord_sh_pte.as_ptr()
+                        }
+                    },
+                    |_, _, _| {},
+                    || {},
+                    ORD_GPA,
+                )
+            });
+            assert_eq!(HOOKS.active_hook_count(), 0);
+        };
+        // SAFETY: Serialized single-threaded fixture; all state resets before teardown.
+        unsafe {
+            with_heap(run);
+        }
+    }
+
+    #[test]
+    fn dual_map_va_mode_walked_table_alias_and_2mb_merge_blocking_end_to_end() {
+        use crate::mem::guest::{PhysGuardRange, PhysMemGuard};
+        use crate::mem::map::test_override;
+        use crate::mem::map_phys;
+        use shared::hypercall::{
+            DUAL_MAP_FLAG_BACKING_VA, DualMapRequest, DualMapResponse, DualMapStatus,
+        };
+
+        #[cfg(feature = "intel")]
+        const SLAT_NONLEAF: u64 = 0x0000_0000_0000_0407; // R|W|X|UME
+        #[cfg(feature = "amd")]
+        const SLAT_NONLEAF: u64 = 0x0000_0000_0000_0007; // P|W|U
+        #[cfg(feature = "intel")]
+        const LARGE_2M_HV_FLAGS: u64 = 0x0000_0000_0000_0487; // R|W|X|UME|PS
+        #[cfg(feature = "intel")]
+        const LARGE_2M_SH_FLAGS: u64 = 0x0000_0000_0000_0083; // R|W|PS (NX)
+        #[cfg(feature = "amd")]
+        const LARGE_2M_HV_FLAGS: u64 = 0x0000_0000_0000_0087; // P|W|U|PS
+        #[cfg(feature = "amd")]
+        const LARGE_2M_SH_FLAGS: u64 = 0x8000_0000_0000_0087; // P|W|U|PS|XD
+        const GUEST_PTE_RW: u64 = 0x0000_0000_0000_0007;
+
+        let make_slat_table = |frame: usize| ((frame as u64) << PAGE_SHIFT) | SLAT_NONLEAF;
+        let make_guest_table = |frame: usize| ((frame as u64) << PAGE_SHIFT) | GUEST_PTE_RW;
+        let write_word = |frame: usize, idx: usize, val: u64| {
+            // SAFETY: In-bounds 8-byte-aligned entry inside the active synthetic RAM arena.
+            unsafe {
+                map_phys::<u64>(frame * PAGE_SIZE)
+                    .add(idx)
+                    .write_volatile(val);
+            }
+        };
+        let read_word = |frame: usize, idx: usize| -> u64 {
+            // SAFETY: In-bounds 8-byte-aligned entry inside the active synthetic RAM arena.
+            unsafe { map_phys::<u64>(frame * PAGE_SIZE).add(idx).read_volatile() }
+        };
+
+        let usable_pages = 32;
+        let reserved = HVA_HEAP_PAGE_COUNT - usable_pages;
+
+        let run = || {
+            assert_hooks_clean();
+            let _reset = HooksResetGuard;
+
+            let probe = page::alloc(1).expect("probe");
+            let probe_idx = page::index_of(probe.as_ptr()).unwrap();
+            // SAFETY: `probe` resides at `probe_idx` in the contiguous 32 MiB arena.
+            let arena_base = unsafe { probe.as_ptr().sub(probe_idx * PAGE_SIZE) };
+            // SAFETY: Exclusively owned probe page.
+            unsafe { page::free(probe.as_ptr(), 1) };
+
+            // SAFETY: `arena_base` spans 32 MiB for closure; serialized single-threaded test.
+            unsafe {
+                test_override::with_identity_map(arena_base, || {
+                    let hv_pml4 = 1usize;
+                    let hv_pdpt = 2usize;
+                    let hv_pd = 3usize;
+                    let hv_pt0 = 4usize; // covers 0x0000_0000..0x0020_0000
+                    let sh_pml4 = 5usize;
+                    let sh_pdpt = 6usize;
+                    let sh_pd = 7usize;
+                    let sh_pt0 = 8usize;
+                    let g_pml4 = 9usize;
+                    let g_pdpt = 10usize;
+                    let g_pd = 11usize;
+                    let g_pt = 12usize;
+                    let backing_a_frame = 13usize;
+                    let backing_b_frame = 14usize;
+
+                    for f in 1..=14 {
+                        map_phys::<u8>(f * PAGE_SIZE).write_bytes(0, PAGE_SIZE);
+                    }
+
+                    write_word(hv_pml4, 0, make_slat_table(hv_pdpt));
+                    write_word(hv_pdpt, 0, make_slat_table(hv_pd));
+                    write_word(hv_pd, 0, make_slat_table(hv_pt0));
+                    // PDE[1] covers 2 MiB region 0x0020_0000..0x0040_0000 as a 2 MiB large page!
+                    let large_hv_raw = 0x0020_0000u64 | LARGE_2M_HV_FLAGS;
+                    let large_sh_raw = 0x0020_0000u64 | LARGE_2M_SH_FLAGS;
+                    write_word(hv_pd, 1, large_hv_raw);
+
+                    write_word(sh_pml4, 0, make_slat_table(sh_pdpt));
+                    write_word(sh_pdpt, 0, make_slat_table(sh_pd));
+                    write_word(sh_pd, 0, make_slat_table(sh_pt0));
+                    write_word(sh_pd, 1, large_sh_raw);
+
+                    // Identity-map guest tables and backing frames + SLAT table frames in HYPERV PT0.
+                    for f in 1..=14 {
+                        write_word(hv_pt0, f, make_pte_raw(f as u64, 0, RWX_PERM_BITS));
+                        write_word(sh_pt0, f, make_pte_raw(f as u64, 0, RW_PERM_BITS));
+                    }
+
+                    // Guest CR3 maps:
+                    // - VA 0x1000 -> backing_a_frame GPA
+                    // - VA 0x2000 -> backing_b_frame GPA
+                    // - VA 0x3000 -> g_pt GPA (aliases a walked guest page-table HPA!)
+                    // - VA 0x4000 -> hv_pd GPA (aliases a walked HYPERV SLAT table HPA!)
+                    write_word(g_pml4, 0, make_guest_table(g_pdpt));
+                    write_word(g_pdpt, 0, make_guest_table(g_pd));
+                    write_word(g_pd, 0, make_guest_table(g_pt));
+                    write_word(
+                        g_pt,
+                        1,
+                        ((backing_a_frame as u64) << PAGE_SHIFT) | GUEST_PTE_RW,
+                    );
+                    write_word(
+                        g_pt,
+                        2,
+                        ((backing_b_frame as u64) << PAGE_SHIFT) | GUEST_PTE_RW,
+                    );
+                    write_word(g_pt, 3, ((g_pt as u64) << PAGE_SHIFT) | GUEST_PTE_RW);
+                    write_word(g_pt, 4, ((hv_pd as u64) << PAGE_SHIFT) | GUEST_PTE_RW);
+
+                    let hv_cr3 = Cr3((hv_pml4 as u64) << PAGE_SHIFT);
+                    let sh_cr3 = Cr3((sh_pml4 as u64) << PAGE_SHIFT);
+                    let guest_cr3 = Cr3((g_pml4 as u64) << PAGE_SHIFT);
+
+                    let target_gpa: PhysAddr = 0x0020_5000; // inside 2 MiB PDE[1]
+                    let ram = [PhysGuardRange::from_start_end(0x0000_1000, 0x0100_0000)];
+                    let guard = PhysMemGuard {
+                        heap_range: PhysGuardRange::from_start_end(
+                            (reserved * PAGE_SIZE) as u64,
+                            (HVA_HEAP_PAGE_COUNT * PAGE_SIZE) as u64,
+                        ),
+                        boot_img: PhysGuardRange::EMPTY,
+                        ram_ranges: Some(&ram),
+                    };
+
+                    // 1. Backing VA aliasing a walked guest PT HPA (VA 0x3000) or walked SLAT table HPA
+                    //    (VA 0x4000) MUST fail with AliasConflict and leave 2 MiB PDEs unsplit!
+                    for bad_va_a in [0x3000u64, 0x4000] {
+                        let resp = dual_map_set_with(
+                            &HOOKS,
+                            guard,
+                            || panic!("walked-table alias must reject before ensure_shadow"),
+                            || hv_cr3,
+                            || sh_cr3,
+                            |gcr3, scr3, va, walked| {
+                                translate_va_with_slat_bounded_recording(gcr3, scr3, va, walked)
+                            },
+                            |scr3, gpa, walked| translate_slat_bounded_recording(scr3, gpa, walked),
+                            |root, addr| cr3::find_split_leaf(root, addr),
+                            || panic!("must not flush"),
+                            || 0,
+                            |_| {},
+                            guest_cr3,
+                            DualMapRequest {
+                                target_gpa,
+                                backing_a: bad_va_a,
+                                backing_b: 0x2000,
+                                flags: DUAL_MAP_FLAG_BACKING_VA,
+                                reserved: 0,
+                            },
+                        );
+                        assert_eq!(resp, DualMapResponse::err(DualMapStatus::AliasConflict));
+                        assert_eq!(read_word(hv_pd, 1), large_hv_raw);
+                        assert_eq!(read_word(sh_pd, 1), large_sh_raw);
+                    }
+
+                    // 2. Valid VA-mode DualMapSet splits the 2 MiB PDE in both roots and installs A/B.
+                    let free_before = page::free_count();
+                    let resp = dual_map_set_with(
+                        &HOOKS,
+                        guard,
+                        || EnsureShadowOutcome {
+                            ok: true,
+                            needs_flush: false,
+                        },
+                        || hv_cr3,
+                        || sh_cr3,
+                        |gcr3, scr3, va, walked| {
+                            translate_va_with_slat_bounded_recording(gcr3, scr3, va, walked)
+                        },
+                        |scr3, gpa, walked| translate_slat_bounded_recording(scr3, gpa, walked),
+                        |root, addr| cr3::find_split_leaf(root, addr),
+                        || cache::QuiesceResult {
+                            fully_acked: true,
+                            target_epoch: 50,
+                        },
+                        || 0,
+                        |_| {},
+                        guest_cr3,
+                        DualMapRequest {
+                            target_gpa,
+                            backing_a: 0x1000,
+                            backing_b: 0x2000,
+                            flags: DUAL_MAP_FLAG_BACKING_VA,
+                            reserved: 0,
+                        },
+                    );
+                    assert_eq!(resp, DualMapResponse::ok(true, 50));
+                    // 2 split PT pages + 1 slab page for HookList node.
+                    assert_eq!(page::free_count(), free_before - 3);
+
+                    // Both PDE[1] entries are now non-large 4 KiB PT pointers.
+                    let hv_pde_split = read_word(hv_pd, 1);
+                    let sh_pde_split = read_word(sh_pd, 1);
+                    assert_ne!(hv_pde_split, large_hv_raw);
+                    assert_ne!(sh_pde_split, large_sh_raw);
+
+                    // Dual entry MUST block 2 MiB merge in BOTH HYPERV and SHADOW!
+                    {
+                        let state = HOOKS.read();
+                        assert!(is_2mb_merge_blocked(&state, target_gpa));
+                        assert!(!cr3::merge_with_state(hv_cr3, target_gpa, &state).ok);
+                        assert!(!cr3::merge_with_state(sh_cr3, target_gpa, &state).ok);
+                    }
+                    assert_eq!(read_word(hv_pd, 1), hv_pde_split);
+                    assert_eq!(read_word(sh_pd, 1), sh_pde_split);
+
+                    // 3. DualMapRemove restores both leaves, merges both 2 MiB PDEs back, and
+                    //    reclaims BOTH heap-owned retired 4 KiB split PT frames after epoch ack!
+                    let free_before_rm = page::free_count();
+                    let rm_resp = dual_map_remove_with(
+                        &HOOKS,
+                        || hv_cr3,
+                        || sh_cr3,
+                        |root, addr| cr3::find_split_leaf(root, addr),
+                        |root, addr, state| {
+                            let mut out = cr3::merge_with_state(root, addr, state);
+                            if out.owned_by_heap
+                                && let Some(pt_phys) = out.replaced_pt_phys
+                            {
+                                let ptr = mem::map_phys::<u8>(pt_phys as usize).cast_const();
+                                out.owned_by_heap = page::is_freeable_page(ptr);
+                            }
+                            out
+                        },
+                        || cache::QuiesceResult {
+                            fully_acked: true,
+                            target_epoch: 51,
+                        },
+                        || 51,
+                        |pt_phys| free_retired_pt_page(pt_phys),
+                        target_gpa,
+                    );
+                    assert_eq!(rm_resp, DualMapResponse::ok(true, 51));
+                    assert_eq!(read_word(hv_pd, 1), large_hv_raw);
+                    assert_eq!(read_word(sh_pd, 1), large_sh_raw);
+                    assert_eq!(
+                        page::free_count(),
+                        free_before_rm + 2,
+                        "both heap-owned 4 KiB split PT frames must be reclaimed after ack"
+                    );
+                    assert_eq!(HOOKS.active_hook_count(), 0);
+                });
+            }
+        };
+        // SAFETY: Serialized single-threaded fixture; all allocations/state drop before teardown.
+        unsafe {
+            with_reserved(reserved, run);
         }
     }
 }

@@ -1,14 +1,16 @@
 use core::mem::{offset_of, size_of};
 
 use pe::{
-    DataDirectories, DataDirectory, DosHeader, ExportDirectory, FileHeader, ImageMut, ImageRef,
-    NtHeaders, OptionalHeader64, RelocBlock, RelocEntry, RelocError, RelocInfo, RelocType,
-    ScanOptions, SectionCharacteristics, SectionHeader, SigPattern, count_tokens, parse_sig,
+    DataDirectories, DataDirectory, DosHeader, ExportDirectory, ExportOrdinalInfo, FileHeader,
+    ImageMut, ImageRef, ImportDescriptor, ImportDescriptorInfo, ImportError, ImportLookup,
+    ImportThunkInfo, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS_PER_MODULE, NtHeaders, ORDINAL_FLAG64,
+    OptionalHeader64, RelocBlock, RelocEntry, RelocError, RelocInfo, RelocType, ScanOptions,
+    SectionCharacteristics, SectionHeader, SigPattern, TlsDirectory64, count_tokens, parse_sig,
     parse_sig_into, scan_range, sig,
 };
 
 /// Builder for a synthetic mapped PE32+ image with configurable `lfanew` alignment, sections,
-/// exports, and base relocations.
+/// exports, imports, TLS, and base relocations.
 struct SyntheticPeBuilder {
     buf: Vec<u8>,
     lfanew: usize,
@@ -17,7 +19,9 @@ struct SyntheticPeBuilder {
     entry_point_rva: u32,
     sections: Vec<SectionHeader>,
     export_dir: DataDirectory,
+    import_dir: DataDirectory,
     reloc_dir: DataDirectory,
+    tls_dir: DataDirectory,
 }
 
 impl SyntheticPeBuilder {
@@ -30,7 +34,9 @@ impl SyntheticPeBuilder {
             entry_point_rva: 0x1000,
             sections: Vec::new(),
             export_dir: DataDirectory::default(),
+            import_dir: DataDirectory::default(),
             reloc_dir: DataDirectory::default(),
+            tls_dir: DataDirectory::default(),
         }
     }
 
@@ -48,6 +54,10 @@ impl SyntheticPeBuilder {
     }
 
     fn write_u32(&mut self, rva: usize, val: u32) {
+        self.write_bytes(rva, &val.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, rva: usize, val: u64) {
         self.write_bytes(rva, &val.to_le_bytes());
     }
 
@@ -116,7 +126,9 @@ impl SyntheticPeBuilder {
 
         let data_dirs = DataDirectories {
             exports: self.export_dir,
+            imports: self.import_dir,
             basereloc: self.reloc_dir,
+            tls: self.tls_dir,
             ..DataDirectories::default()
         };
 
@@ -3712,4 +3724,1300 @@ fn exports_bytes_wrapping_ordinal_and_duplicate_names_preserve_table_order() {
             },
         ]
     );
+}
+
+#[test]
+fn file_header_and_data_directory_constants_match_pe32_plus_spec() {
+    assert_eq!(FileHeader::MACHINE_X64, 0x8664);
+    assert_eq!(FileHeader::MACHINE_ARM64, 0xAA64);
+    assert_eq!(FileHeader::CHAR_RELOCS_STRIPPED, 0x0001);
+    assert_eq!(FileHeader::CHAR_EXECUTABLE_IMAGE, 0x0002);
+    assert_eq!(FileHeader::CHAR_DLL, 0x2000);
+
+    assert_eq!(DataDirectory::COUNT, 16);
+    assert_eq!(DataDirectory::EXPORT_INDEX, 0);
+    assert_eq!(DataDirectory::IMPORT_INDEX, 1);
+    assert_eq!(DataDirectory::RESOURCE_INDEX, 2);
+    assert_eq!(DataDirectory::EXCEPTION_INDEX, 3);
+    assert_eq!(DataDirectory::SECURITY_INDEX, 4);
+    assert_eq!(DataDirectory::BASERELOC_INDEX, 5);
+    assert_eq!(DataDirectory::DEBUG_INDEX, 6);
+    assert_eq!(DataDirectory::ARCHITECTURE_INDEX, 7);
+    assert_eq!(DataDirectory::GLOBALPTR_INDEX, 8);
+    assert_eq!(DataDirectory::TLS_INDEX, 9);
+    assert_eq!(DataDirectory::LOAD_CONFIG_INDEX, 10);
+    assert_eq!(DataDirectory::BOUND_IMPORT_INDEX, 11);
+    assert_eq!(DataDirectory::IAT_INDEX, 12);
+    assert_eq!(DataDirectory::DELAY_IMPORT_INDEX, 13);
+    assert_eq!(DataDirectory::COM_DESCRIPTOR_INDEX, 14);
+
+    let dirs = DataDirectories {
+        exports: DataDirectory { virtual_address: 0x100, size: 1 },
+        imports: DataDirectory { virtual_address: 0x200, size: 2 },
+        resource: DataDirectory { virtual_address: 0x300, size: 3 },
+        exception: DataDirectory { virtual_address: 0x400, size: 4 },
+        security: DataDirectory { virtual_address: 0x500, size: 5 },
+        basereloc: DataDirectory { virtual_address: 0x600, size: 6 },
+        debug: DataDirectory { virtual_address: 0x700, size: 7 },
+        architecture: DataDirectory { virtual_address: 0x800, size: 8 },
+        globalptr: DataDirectory { virtual_address: 0x900, size: 9 },
+        tls: DataDirectory { virtual_address: 0xA00, size: 10 },
+        load_config: DataDirectory { virtual_address: 0xB00, size: 11 },
+        bound_import: DataDirectory { virtual_address: 0xC00, size: 12 },
+        iat: DataDirectory { virtual_address: 0xD00, size: 13 },
+        delay_import: DataDirectory { virtual_address: 0xE00, size: 14 },
+        com_descriptor: DataDirectory { virtual_address: 0xF00, size: 15 },
+        reserved: DataDirectory::default(),
+    };
+
+    assert_eq!(dirs.get(DataDirectory::EXPORT_INDEX), Some(dirs.exports));
+    assert_eq!(dirs.get(DataDirectory::IMPORT_INDEX), Some(dirs.imports));
+    assert_eq!(dirs.get(DataDirectory::RESOURCE_INDEX), Some(dirs.resource));
+    assert_eq!(dirs.get(DataDirectory::EXCEPTION_INDEX), Some(dirs.exception));
+    assert_eq!(dirs.get(DataDirectory::SECURITY_INDEX), Some(dirs.security));
+    assert_eq!(dirs.get(DataDirectory::BASERELOC_INDEX), Some(dirs.basereloc));
+    assert_eq!(dirs.get(DataDirectory::DEBUG_INDEX), Some(dirs.debug));
+    assert_eq!(dirs.get(DataDirectory::ARCHITECTURE_INDEX), Some(dirs.architecture));
+    assert_eq!(dirs.get(DataDirectory::GLOBALPTR_INDEX), Some(dirs.globalptr));
+    assert_eq!(dirs.get(DataDirectory::TLS_INDEX), Some(dirs.tls));
+    assert_eq!(dirs.get(DataDirectory::LOAD_CONFIG_INDEX), Some(dirs.load_config));
+    assert_eq!(dirs.get(DataDirectory::BOUND_IMPORT_INDEX), Some(dirs.bound_import));
+    assert_eq!(dirs.get(DataDirectory::IAT_INDEX), Some(dirs.iat));
+    assert_eq!(dirs.get(DataDirectory::DELAY_IMPORT_INDEX), Some(dirs.delay_import));
+    assert_eq!(dirs.get(DataDirectory::COM_DESCRIPTOR_INDEX), Some(dirs.com_descriptor));
+}
+
+#[test]
+fn export_find_by_ordinal_named_ordinal_only_forwarded_sparse_and_bounds() {
+    // Part 1: Mixed table with named, ordinal-only, sparse zero slot, forwarded, and end-boundary.
+    let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+    let exp_rva = 0x2000u32;
+    let exp_size = 0x200u32;
+    b.export_dir = DataDirectory {
+        virtual_address: exp_rva,
+        size: exp_size,
+    };
+
+    let funcs_rva = exp_rva + 0x40;
+    let names_rva = exp_rva + 0x60;
+    let ords_rva = exp_rva + 0x80;
+    let name0_rva = exp_rva + 0xA0;
+    let fwd_str_rva = exp_rva + 0x180;
+
+    b.write_struct(
+        exp_rva as usize,
+        &ExportDirectory {
+            characteristics: 0,
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            name: 0,
+            base: 10,
+            number_of_functions: 5,
+            number_of_names: 1,
+            address_of_functions: funcs_rva,
+            address_of_names: names_rva,
+            address_of_name_ordinals: ords_rva,
+        },
+    );
+
+    b.write_u32(funcs_rva as usize, 0x1100); // ord 10: named
+    b.write_u32(funcs_rva as usize + 4, 0x1200); // ord 11: ordinal-only
+    b.write_u32(funcs_rva as usize + 8, 0); // ord 12: sparse unused hole
+    b.write_u32(funcs_rva as usize + 12, fwd_str_rva); // ord 13: forwarded
+    b.write_u32(funcs_rva as usize + 16, exp_rva + exp_size); // ord 14: exact dir_end (not forwarded)
+
+    b.write_u32(names_rva as usize, name0_rva);
+    b.write_u16(ords_rva as usize, 0);
+    b.write_bytes(name0_rva as usize, b"NamedFn\0");
+    b.write_bytes(fwd_str_rva as usize, b"NTDLL.RtlMoveMemory\0");
+
+    let mut raw = b.build();
+    let img = ImageRef::from_bytes(&raw).expect("valid PE");
+
+    assert_eq!(
+        img.find_export_by_ordinal(10),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 10,
+            rva: 0x1100,
+        })
+    );
+    assert_eq!(
+        img.find_export_by_ordinal(11),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 11,
+            rva: 0x1200,
+        })
+    );
+    assert_eq!(img.find_export_by_ordinal(12), None); // sparse empty slot
+    assert_eq!(
+        img.find_export_by_ordinal(13),
+        Some(ExportOrdinalInfo {
+            forwarded: true,
+            ordinal: 13,
+            rva: fwd_str_rva,
+        })
+    );
+    assert_eq!(
+        img.find_export_by_ordinal(14),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 14,
+            rva: exp_rva + exp_size,
+        })
+    );
+    assert_eq!(img.find_export_by_ordinal(0), None);
+    assert_eq!(img.find_export_by_ordinal(9), None);
+    assert_eq!(img.find_export_by_ordinal(15), None);
+    assert_eq!(img.find_export_by_ordinal(u16::MAX), None);
+
+    // ImageMut mirror must return identical results.
+    let img_mut = ImageMut::from_bytes(&mut raw).expect("valid ImageMut");
+    assert_eq!(
+        img_mut.find_export_by_ordinal(11),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 11,
+            rva: 0x1200,
+        })
+    );
+    assert_eq!(
+        img_mut.find_export_by_ordinal(13),
+        Some(ExportOrdinalInfo {
+            forwarded: true,
+            ordinal: 13,
+            rva: fwd_str_rva,
+        })
+    );
+
+    // Part 2: Pure ordinal-only export table (number_of_names == 0, zero name/ordinal-name RVAs).
+    let mut b_ord = SyntheticPeBuilder::new(0x4000, 0x44);
+    b_ord.export_dir = DataDirectory {
+        virtual_address: 0x2001,
+        size: 0x100,
+    };
+    b_ord.write_struct(
+        0x2001,
+        &ExportDirectory {
+            characteristics: 0,
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            name: 0,
+            base: 1,
+            number_of_functions: 3,
+            number_of_names: 0,
+            address_of_functions: 0x2041,
+            address_of_names: 0,
+            address_of_name_ordinals: 0,
+        },
+    );
+    b_ord.write_u32(0x2041, 0x1050); // ord 1
+    b_ord.write_u32(0x2045, 0x2001); // ord 2: exact dir_begin -> forwarded
+    b_ord.write_u32(0x2049, 0x2000); // ord 3: dir_begin - 1 -> not forwarded
+
+    let ord_bytes = b_ord.build();
+    // Place inside 1-byte-unaligned slice to verify unaligned safety.
+    let mut backing = vec![0xCCu8; ord_bytes.len() + 2];
+    let unaligned = &mut backing[1..1 + ord_bytes.len()];
+    unaligned.copy_from_slice(&ord_bytes);
+
+    let ord_img = ImageRef::from_bytes(unaligned).expect("unaligned ordinal-only PE");
+    assert_eq!(ord_img.exports().count(), 0);
+    assert_eq!(ord_img.exports_bytes().count(), 0);
+    assert_eq!(
+        ord_img.find_export_by_ordinal(1),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 1,
+            rva: 0x1050,
+        })
+    );
+    assert_eq!(
+        ord_img.find_export_by_ordinal(2),
+        Some(ExportOrdinalInfo {
+            forwarded: true,
+            ordinal: 2,
+            rva: 0x2001,
+        })
+    );
+    assert_eq!(
+        ord_img.find_export_by_ordinal(3),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 3,
+            rva: 0x2000,
+        })
+    );
+    assert_eq!(ord_img.find_export_by_ordinal(0), None);
+    assert_eq!(ord_img.find_export_by_ordinal(4), None);
+
+    // Part 3: Edge bases (base == 0, base == u16::MAX, base > u16::MAX) and malformed directories.
+    let mut b_zero_base = SyntheticPeBuilder::new(0x3000, 0x80);
+    b_zero_base.export_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: 0x80,
+    };
+    b_zero_base.write_struct(
+        0x2000,
+        &ExportDirectory {
+            base: 0,
+            number_of_functions: 1,
+            address_of_functions: 0x2040,
+            ..ExportDirectory::default()
+        },
+    );
+    b_zero_base.write_u32(0x2040, 0x1234);
+    let raw_zb = b_zero_base.build();
+    let img_zb = ImageRef::from_bytes(&raw_zb).unwrap();
+    assert_eq!(
+        img_zb.find_export_by_ordinal(0),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: 0,
+            rva: 0x1234,
+        })
+    );
+    assert_eq!(img_zb.find_export_by_ordinal(1), None);
+
+    let mut b_max_u16 = SyntheticPeBuilder::new(0x3000, 0x80);
+    b_max_u16.export_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: 0x80,
+    };
+    b_max_u16.write_struct(
+        0x2000,
+        &ExportDirectory {
+            base: u32::from(u16::MAX),
+            number_of_functions: 1,
+            address_of_functions: 0x2040,
+            ..ExportDirectory::default()
+        },
+    );
+    b_max_u16.write_u32(0x2040, 0x1555);
+    let raw_max16 = b_max_u16.build();
+    let img_max16 = ImageRef::from_bytes(&raw_max16).unwrap();
+    assert_eq!(
+        img_max16.find_export_by_ordinal(u16::MAX),
+        Some(ExportOrdinalInfo {
+            forwarded: false,
+            ordinal: u16::MAX,
+            rva: 0x1555,
+        })
+    );
+    assert_eq!(img_max16.find_export_by_ordinal(u16::MAX - 1), None);
+
+    // base > u16::MAX -> no u16 ordinal can match
+    let mut b_over = SyntheticPeBuilder::new(0x3000, 0x80);
+    b_over.export_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: 0x80,
+    };
+    b_over.write_struct(
+        0x2000,
+        &ExportDirectory {
+            base: 0x0001_0000,
+            number_of_functions: 2,
+            address_of_functions: 0x2040,
+            ..ExportDirectory::default()
+        },
+    );
+    b_over.write_u32(0x2040, 0x1600);
+    let raw_over = b_over.build();
+    let img_over = ImageRef::from_bytes(&raw_over).unwrap();
+    assert_eq!(img_over.find_export_by_ordinal(u16::MAX), None);
+
+    // Absent export directory, truncated (< 40 bytes), OOB directory, and OOB EAT span -> None.
+    let no_exp = SyntheticPeBuilder::new(0x2000, 0x80).build();
+    assert_eq!(ImageRef::from_bytes(&no_exp).unwrap().find_export_by_ordinal(1), None);
+
+    let mut trunc_dir = SyntheticPeBuilder::new(0x3000, 0x80);
+    trunc_dir.export_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: 39,
+    };
+    assert_eq!(
+        ImageRef::from_bytes(&trunc_dir.build())
+            .unwrap()
+            .find_export_by_ordinal(1),
+        None
+    );
+
+    let mut oob_eat = SyntheticPeBuilder::new(0x3000, 0x80);
+    oob_eat.export_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: 0x80,
+    };
+    oob_eat.write_struct(
+        0x2000,
+        &ExportDirectory {
+            base: 1,
+            number_of_functions: 0x1000,
+            address_of_functions: 0x2FF0,
+            ..ExportDirectory::default()
+        },
+    );
+    assert_eq!(
+        ImageRef::from_bytes(&oob_eat.build())
+            .unwrap()
+            .find_export_by_ordinal(1),
+        None
+    );
+}
+
+#[test]
+fn imports_normal_ilt_iat_and_original_first_thunk_zero_fallback() {
+    // ABI layout checks for ImportDescriptor (20 bytes).
+    assert_eq!(size_of::<ImportDescriptor>(), 20);
+    assert_eq!(ImportDescriptor::SIZE, 20);
+    assert_eq!(offset_of!(ImportDescriptor, original_first_thunk), 0x00);
+    assert_eq!(offset_of!(ImportDescriptor, time_date_stamp), 0x04);
+    assert_eq!(offset_of!(ImportDescriptor, forwarder_chain), 0x08);
+    assert_eq!(offset_of!(ImportDescriptor, name), 0x0C);
+    assert_eq!(offset_of!(ImportDescriptor, first_thunk), 0x10);
+
+    let mut b = SyntheticPeBuilder::new(0x4000, 0x44);
+    let imp_rva = 0x2000u32;
+    // 2 descriptors + 1 null terminator = 3 * 20 = 60 bytes.
+    b.import_dir = DataDirectory {
+        virtual_address: imp_rva,
+        size: 3 * ImportDescriptor::SIZE as u32,
+    };
+
+    // Module 0: KERNEL32.dll — separate ILT (0x2100) and IAT (0x2200).
+    let dll0_name_rva = 0x2080u32;
+    let ilt0_rva = 0x2100u32;
+    let iat0_rva = 0x2200u32;
+    let ibn0_rva = 0x2300u32;
+    let ibn1_rva = 0x2320u32;
+
+    let desc0 = ImportDescriptor {
+        original_first_thunk: ilt0_rva,
+        time_date_stamp: 0,
+        forwarder_chain: 0,
+        name: dll0_name_rva,
+        first_thunk: iat0_rva,
+    };
+    b.write_struct(imp_rva as usize, &desc0);
+    b.write_bytes(dll0_name_rva as usize, b"KERNEL32.dll\0");
+
+    // ILT0: [Name("VirtualAlloc", hint=0x123), Ordinal(42), Name("ExitProcess", hint=0), 0]
+    b.write_u64(ilt0_rva as usize, u64::from(ibn0_rva));
+    b.write_u64(ilt0_rva as usize + 8, ORDINAL_FLAG64 | 42);
+    b.write_u64(ilt0_rva as usize + 16, u64::from(ibn1_rva));
+    b.write_u64(ilt0_rva as usize + 24, 0);
+
+    // Distinct placeholder values in IAT0 to verify ILT is authoritative when OriginalFirstThunk != 0.
+    b.write_u64(iat0_rva as usize, 0xDEAD_BEEF_0000_0001);
+    b.write_u64(iat0_rva as usize + 8, 0xDEAD_BEEF_0000_0002);
+    b.write_u64(iat0_rva as usize + 16, 0xDEAD_BEEF_0000_0003);
+    b.write_u64(iat0_rva as usize + 24, 0);
+
+    b.write_u16(ibn0_rva as usize, 0x0123);
+    b.write_bytes(ibn0_rva as usize + 2, b"VirtualAlloc\0");
+    b.write_u16(ibn1_rva as usize, 0x0000);
+    b.write_bytes(ibn1_rva as usize + 2, b"ExitProcess\0");
+
+    // Module 1: WS2_32.dll — OriginalFirstThunk == 0 fallback to FirstThunk (0x2400).
+    let dll1_name_rva = 0x20A0u32;
+    let iat1_rva = 0x2400u32;
+    let ibn2_rva = 0x2500u32;
+
+    let desc1 = ImportDescriptor {
+        original_first_thunk: 0,
+        time_date_stamp: 0,
+        forwarder_chain: 0,
+        name: dll1_name_rva,
+        first_thunk: iat1_rva,
+    };
+    b.write_struct(imp_rva as usize + ImportDescriptor::SIZE, &desc1);
+    b.write_bytes(dll1_name_rva as usize, b"WS2_32.dll\0");
+
+    // IAT1 acts as lookup table: [Ordinal(115), Name("WSAStartup", hint=7), 0]
+    b.write_u64(iat1_rva as usize, ORDINAL_FLAG64 | 115);
+    b.write_u64(iat1_rva as usize + 8, u64::from(ibn2_rva));
+    b.write_u64(iat1_rva as usize + 16, 0);
+
+    b.write_u16(ibn2_rva as usize, 7);
+    b.write_bytes(ibn2_rva as usize + 2, b"WSAStartup\0");
+
+    // Null terminator descriptor at imp_rva + 40 is already zero-filled.
+    let pe_bytes = b.build();
+
+    // Test both on aligned slice and on 1-byte-unaligned slice, plus ImageMut.
+    let mut unaligned_backing = vec![0x55u8; pe_bytes.len() + 2];
+    let unaligned = &mut unaligned_backing[1..1 + pe_bytes.len()];
+    unaligned.copy_from_slice(&pe_bytes);
+
+    let assert_imports = |img: ImageRef<'_>| {
+        let mut desc_iter = img.imports();
+        let descs: Vec<ImportDescriptorInfo<'_>> = desc_iter
+            .by_ref()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid import descriptors");
+        assert!(desc_iter.next().is_none(), "descriptor iterator must fuse");
+
+        assert_eq!(descs.len(), 2);
+        assert_eq!(descs[0].name, "KERNEL32.dll");
+        assert_eq!(descs[0].descriptor, desc0);
+        assert_eq!(descs[0].lookup_table_rva(), ilt0_rva);
+        assert_eq!(descs[0].iat_rva(), iat0_rva);
+
+        assert_eq!(descs[1].name, "WS2_32.dll");
+        assert_eq!(descs[1].descriptor, desc1);
+        assert_eq!(descs[1].lookup_table_rva(), iat1_rva);
+        assert_eq!(descs[1].iat_rva(), iat1_rva);
+
+        let mut thunks0_iter = img.import_thunks(&descs[0].descriptor);
+        let thunks0: Vec<ImportThunkInfo<'_>> = thunks0_iter
+            .by_ref()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid ILT+IAT thunks");
+        assert!(thunks0_iter.next().is_none(), "thunk iterator must fuse");
+        assert_eq!(
+            thunks0,
+            vec![
+                ImportThunkInfo {
+                    index: 0,
+                    iat_rva: iat0_rva,
+                    lookup: ImportLookup::Name {
+                        hint: 0x0123,
+                        name: "VirtualAlloc",
+                    },
+                },
+                ImportThunkInfo {
+                    index: 1,
+                    iat_rva: iat0_rva + 8,
+                    lookup: ImportLookup::Ordinal(42),
+                },
+                ImportThunkInfo {
+                    index: 2,
+                    iat_rva: iat0_rva + 16,
+                    lookup: ImportLookup::Name {
+                        hint: 0x0000,
+                        name: "ExitProcess",
+                    },
+                },
+            ]
+        );
+
+        let mut thunks1_iter = img.import_thunks(&descs[1].descriptor);
+        let thunks1: Vec<ImportThunkInfo<'_>> = thunks1_iter
+            .by_ref()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid OriginalFirstThunk=0 fallback thunks");
+        assert!(thunks1_iter.next().is_none(), "thunk iterator must fuse");
+        assert_eq!(
+            thunks1,
+            vec![
+                ImportThunkInfo {
+                    index: 0,
+                    iat_rva: iat1_rva,
+                    lookup: ImportLookup::Ordinal(115),
+                },
+                ImportThunkInfo {
+                    index: 1,
+                    iat_rva: iat1_rva + 8,
+                    lookup: ImportLookup::Name {
+                        hint: 7,
+                        name: "WSAStartup",
+                    },
+                },
+            ]
+        );
+    };
+
+    assert_imports(ImageRef::from_bytes(&pe_bytes).unwrap());
+    assert_imports(ImageRef::from_bytes(unaligned).unwrap());
+
+    let img_mut = ImageMut::from_bytes(unaligned).unwrap();
+    let descs_mut: Vec<_> = img_mut
+        .imports()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("ImageMut imports");
+    assert_eq!(descs_mut.len(), 2);
+    let thunks_mut: Vec<_> = img_mut
+        .import_thunks(&descs_mut[1].descriptor)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("ImageMut import_thunks");
+    assert_eq!(thunks_mut.len(), 2);
+
+    // Absent import directory -> empty cleanly.
+    let no_imp = SyntheticPeBuilder::new(0x2000, 0x80).build();
+    let img_no = ImageRef::from_bytes(&no_imp).unwrap();
+    assert_eq!(img_no.imports().count(), 0);
+
+    // Null-only import directory (single 20-byte zero terminator) -> empty cleanly.
+    let mut empty_imp = SyntheticPeBuilder::new(0x3000, 0x80);
+    empty_imp.import_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: ImportDescriptor::SIZE as u32,
+    };
+    let raw_empty = empty_imp.build();
+    assert_eq!(ImageRef::from_bytes(&raw_empty).unwrap().imports().count(), 0);
+}
+
+#[test]
+fn imports_errors_truncated_descriptors_strings_invalid_name_thunk_and_caps() {
+    // 1. Half-populated import directories (va != 0, size == 0) and (va == 0, size != 0).
+    for dir in [
+        DataDirectory { virtual_address: 0x2000, size: 0 },
+        DataDirectory { virtual_address: 0, size: 40 },
+    ] {
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = dir;
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.imports();
+        let err = it.next().unwrap().unwrap_err();
+        assert!(matches!(err, ImportError::TruncatedDescriptor { .. }));
+        assert!(!format!("{err}").is_empty());
+        assert!(it.next().is_none());
+    }
+
+    // 2. Directory smaller than 20 bytes & directory extending past image bounds.
+    for dir in [
+        DataDirectory { virtual_address: 0x2000, size: 19 },
+        DataDirectory { virtual_address: 0x2FF0, size: 40 },
+    ] {
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = dir;
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.imports();
+        assert!(matches!(
+            it.next(),
+            Some(Err(ImportError::TruncatedDescriptor { .. }))
+        ));
+        assert!(it.next().is_none());
+    }
+
+    // 3. Unterminated descriptor table (valid descriptor followed by 0 or 10 trailing bytes, no null).
+    for dir_size in [20u32, 30u32] {
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = DataDirectory {
+            virtual_address: 0x2000,
+            size: dir_size,
+        };
+        b.write_struct(
+            0x2000,
+            &ImportDescriptor {
+                original_first_thunk: 0,
+                time_date_stamp: 0,
+                forwarder_chain: 0,
+                name: 0x2100,
+                first_thunk: 0x2200,
+            },
+        );
+        b.write_bytes(0x2100, b"A.dll\0");
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.imports();
+        assert_eq!(it.next().unwrap().unwrap().name, "A.dll");
+        assert_eq!(
+            it.next(),
+            Some(Err(ImportError::TruncatedDescriptor { offset: 0x2014 }))
+        );
+        assert!(it.next().is_none());
+    }
+
+    // 4. Non-null descriptor with name == 0 or first_thunk == 0 -> InvalidDescriptor.
+    for bad_desc in [
+        ImportDescriptor {
+            name: 0,
+            first_thunk: 0x2200,
+            ..ImportDescriptor::default()
+        },
+        ImportDescriptor {
+            name: 0x2100,
+            first_thunk: 0,
+            ..ImportDescriptor::default()
+        },
+    ] {
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = DataDirectory {
+            virtual_address: 0x2000,
+            size: 40,
+        };
+        b.write_struct(0x2000, &bad_desc);
+        b.write_bytes(0x2100, b"A.dll\0");
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.imports();
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(err, ImportError::InvalidDescriptor { offset: 0x2000 });
+        assert!(!format!("{err}").is_empty());
+        assert!(it.next().is_none());
+    }
+
+    // 5. DLL name string errors: OOB, unterminated before EOF, empty "", non-ASCII.
+    {
+        // OOB name RVA
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = DataDirectory { virtual_address: 0x2000, size: 40 };
+        b.write_struct(
+            0x2000,
+            &ImportDescriptor { name: 0x3000, first_thunk: 0x2200, ..ImportDescriptor::default() },
+        );
+        let raw = b.build();
+        let mut it = ImageRef::from_bytes(&raw).unwrap().imports();
+        assert_eq!(it.next(), Some(Err(ImportError::TruncatedString { rva: 0x3000 })));
+        assert!(it.next().is_none());
+
+        // Unterminated DLL name at end of image
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = DataDirectory { virtual_address: 0x2000, size: 40 };
+        b.write_struct(
+            0x2000,
+            &ImportDescriptor { name: 0x2FFC, first_thunk: 0x2200, ..ImportDescriptor::default() },
+        );
+        b.write_bytes(0x2FFC, b"ABCD");
+        let raw = b.build();
+        let mut it = ImageRef::from_bytes(&raw).unwrap().imports();
+        assert_eq!(it.next(), Some(Err(ImportError::TruncatedString { rva: 0x2FFC })));
+        assert!(it.next().is_none());
+
+        // Empty DLL name
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = DataDirectory { virtual_address: 0x2000, size: 40 };
+        b.write_struct(
+            0x2000,
+            &ImportDescriptor { name: 0x2100, first_thunk: 0x2200, ..ImportDescriptor::default() },
+        );
+        b.write_bytes(0x2100, b"\0");
+        let raw = b.build();
+        let mut it = ImageRef::from_bytes(&raw).unwrap().imports();
+        assert_eq!(it.next(), Some(Err(ImportError::InvalidString { rva: 0x2100 })));
+        assert!(it.next().is_none());
+
+        // Non-ASCII DLL name
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.import_dir = DataDirectory { virtual_address: 0x2000, size: 40 };
+        b.write_struct(
+            0x2000,
+            &ImportDescriptor { name: 0x2100, first_thunk: 0x2200, ..ImportDescriptor::default() },
+        );
+        b.write_bytes(0x2100, b"BAD\x80.dll\0");
+        let raw = b.build();
+        let mut it = ImageRef::from_bytes(&raw).unwrap().imports();
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(err, ImportError::InvalidString { rva: 0x2100 });
+        assert!(!format!("{err}").is_empty());
+        assert!(it.next().is_none());
+    }
+
+    // 6. Thunk table errors: zero first_thunk, truncated ILT, truncated IAT.
+    {
+        let raw = SyntheticPeBuilder::new(0x3000, 0x80).build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.import_thunks(&ImportDescriptor::default());
+        assert_eq!(it.next(), Some(Err(ImportError::TruncatedThunkTable { rva: 0 })));
+        assert!(it.next().is_none());
+
+        // Truncated ILT (non-zero thunk at 0x2FF8, no room for terminator at 0x3000)
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.write_u64(0x2FF8, ORDINAL_FLAG64 | 1);
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let desc = ImportDescriptor {
+            original_first_thunk: 0x2FF8,
+            first_thunk: 0x2200,
+            name: 0x2100,
+            ..ImportDescriptor::default()
+        };
+        let mut it = img.import_thunks(&desc);
+        assert_eq!(it.next().unwrap().unwrap().lookup, ImportLookup::Ordinal(1));
+        assert_eq!(it.next(), Some(Err(ImportError::TruncatedThunkTable { rva: 0x3000 })));
+        assert!(it.next().is_none());
+
+        // Truncated IAT (ILT has 2 thunks, IAT starts at 0x2FF8 with room for only 1)
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.write_u64(0x2200, ORDINAL_FLAG64 | 1);
+        b.write_u64(0x2208, ORDINAL_FLAG64 | 2);
+        b.write_u64(0x2210, 0);
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let desc = ImportDescriptor {
+            original_first_thunk: 0x2200,
+            first_thunk: 0x2FF8,
+            name: 0x2100,
+            ..ImportDescriptor::default()
+        };
+        let mut it = img.import_thunks(&desc);
+        assert_eq!(it.next().unwrap().unwrap().iat_rva, 0x2FF8);
+        assert_eq!(it.next(), Some(Err(ImportError::TruncatedThunkTable { rva: 0x3000 })));
+        assert!(it.next().is_none());
+    }
+
+    // 7. Invalid name thunks: bit 31 set, upper 32 bits set (pre-bound VA), hint OOB/1-byte-left,
+    //    truncated function name, empty function name, non-ASCII function name.
+    {
+        for bad_thunk in [
+            0x0000_0000_8000_2500u64, // bit 31 set
+            0x0000_7FF8_0000_2500u64, // upper bits set (bound VA)
+            0x0000_0000_0000_2FFFu64, // only 1 byte left before EOF for 2-byte hint
+            0x0000_0000_0000_3000u64, // completely OOB
+        ] {
+            let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+            b.write_u64(0x2200, bad_thunk);
+            b.write_u64(0x2208, 0);
+            let raw = b.build();
+            let img = ImageRef::from_bytes(&raw).unwrap();
+            let desc = ImportDescriptor {
+                original_first_thunk: 0x2200,
+                first_thunk: 0x2300,
+                name: 0x2100,
+                ..ImportDescriptor::default()
+            };
+            let mut it = img.import_thunks(&desc);
+            let err = it.next().unwrap().unwrap_err();
+            assert_eq!(
+                err,
+                ImportError::InvalidNameThunk {
+                    thunk: bad_thunk,
+                    iat_rva: 0x2300,
+                }
+            );
+            assert!(!format!("{err}").is_empty());
+            assert!(it.next().is_none());
+        }
+
+        // Hint fits at 0x2FFC..0x2FFE, name bytes "AB" lack NUL before EOF -> TruncatedString
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.write_u64(0x2200, 0x2FFC);
+        b.write_u16(0x2FFC, 5);
+        b.write_bytes(0x2FFE, b"AB");
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let desc = ImportDescriptor {
+            original_first_thunk: 0x2200,
+            first_thunk: 0x2300,
+            name: 0x2100,
+            ..ImportDescriptor::default()
+        };
+        let mut it = img.import_thunks(&desc);
+        assert_eq!(it.next(), Some(Err(ImportError::TruncatedString { rva: 0x2FFE })));
+        assert!(it.next().is_none());
+
+        // Empty import function name -> InvalidString
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.write_u64(0x2200, 0x2500);
+        b.write_u16(0x2500, 1);
+        b.write_bytes(0x2502, b"\0");
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.import_thunks(&desc);
+        assert_eq!(it.next(), Some(Err(ImportError::InvalidString { rva: 0x2502 })));
+        assert!(it.next().is_none());
+
+        // Non-ASCII import function name -> InvalidString
+        let mut b = SyntheticPeBuilder::new(0x3000, 0x80);
+        b.write_u64(0x2200, 0x2500);
+        b.write_u16(0x2500, 1);
+        b.write_bytes(0x2502, b"Bad\xFFName\0");
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.import_thunks(&desc);
+        assert_eq!(it.next(), Some(Err(ImportError::InvalidString { rva: 0x2502 })));
+        assert!(it.next().is_none());
+    }
+
+    // 8. Cap enforcement: MAX_IMPORT_DESCRIPTORS (512 exact succeeds; 513 fails with DescriptorLimitExceeded).
+    {
+        let dir_rva = 0x1000usize;
+        let name_rva = 0x0800u32;
+        let iat_rva = 0x0900u32;
+        let max_bytes = (MAX_IMPORT_DESCRIPTORS + 2) * ImportDescriptor::SIZE;
+        let img_size = (dir_rva + max_bytes + 0x1000) & !0xFFF;
+
+        // Exact cap: 512 descriptors + 1 null terminator -> succeeds.
+        let mut b = SyntheticPeBuilder::new(img_size, 0x80);
+        b.import_dir = DataDirectory {
+            virtual_address: dir_rva as u32,
+            size: ((MAX_IMPORT_DESCRIPTORS + 1) * ImportDescriptor::SIZE) as u32,
+        };
+        b.write_bytes(name_rva as usize, b"M.dll\0");
+        for i in 0..MAX_IMPORT_DESCRIPTORS {
+            b.write_struct(
+                dir_rva + i * ImportDescriptor::SIZE,
+                &ImportDescriptor {
+                    original_first_thunk: 0,
+                    time_date_stamp: 0,
+                    forwarder_chain: 0,
+                    name: name_rva,
+                    first_thunk: iat_rva,
+                },
+            );
+        }
+        let raw_exact = b.build();
+        let img_exact = ImageRef::from_bytes(&raw_exact).unwrap();
+        let ok_descs: Vec<_> = img_exact
+            .imports()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("exact MAX_IMPORT_DESCRIPTORS must succeed");
+        assert_eq!(ok_descs.len(), MAX_IMPORT_DESCRIPTORS);
+
+        // Cap + 1: 513 descriptors + 1 null terminator -> 512 Ok then DescriptorLimitExceeded.
+        let mut b_over = SyntheticPeBuilder::new(img_size, 0x80);
+        b_over.import_dir = DataDirectory {
+            virtual_address: dir_rva as u32,
+            size: ((MAX_IMPORT_DESCRIPTORS + 2) * ImportDescriptor::SIZE) as u32,
+        };
+        b_over.write_bytes(name_rva as usize, b"M.dll\0");
+        for i in 0..=MAX_IMPORT_DESCRIPTORS {
+            b_over.write_struct(
+                dir_rva + i * ImportDescriptor::SIZE,
+                &ImportDescriptor {
+                    original_first_thunk: 0,
+                    time_date_stamp: 0,
+                    forwarder_chain: 0,
+                    name: name_rva,
+                    first_thunk: iat_rva,
+                },
+            );
+        }
+        let raw_over = b_over.build();
+        let img_over = ImageRef::from_bytes(&raw_over).unwrap();
+        let mut it = img_over.imports();
+        for _ in 0..MAX_IMPORT_DESCRIPTORS {
+            assert!(it.next().unwrap().is_ok());
+        }
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(err, ImportError::DescriptorLimitExceeded);
+        assert!(!format!("{err}").is_empty());
+        assert!(it.next().is_none());
+    }
+
+    // 9. Cap enforcement: MAX_IMPORTS_PER_MODULE (16384 exact succeeds; 16385 fails with ImportLimitExceeded).
+    {
+        let iat_rva = 0x1000usize;
+        let thunk_bytes = (MAX_IMPORTS_PER_MODULE + 2) * 8;
+        let img_size = (iat_rva + thunk_bytes + 0x1000) & !0xFFF;
+
+        // Exact cap: 16384 ordinal thunks + 0 terminator -> succeeds.
+        let mut b = SyntheticPeBuilder::new(img_size, 0x80);
+        for i in 0..MAX_IMPORTS_PER_MODULE {
+            b.write_u64(iat_rva + i * 8, ORDINAL_FLAG64 | ((i as u64) & 0xFFFF));
+        }
+        b.write_u64(iat_rva + MAX_IMPORTS_PER_MODULE * 8, 0);
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let desc = ImportDescriptor {
+            original_first_thunk: 0,
+            first_thunk: iat_rva as u32,
+            name: 0x0800,
+            ..ImportDescriptor::default()
+        };
+        let thunks: Vec<_> = img
+            .import_thunks(&desc)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("exact MAX_IMPORTS_PER_MODULE must succeed");
+        assert_eq!(thunks.len(), MAX_IMPORTS_PER_MODULE);
+
+        // Cap + 1: 16385th non-zero thunk triggers ImportLimitExceeded and fuses.
+        let mut b_over = SyntheticPeBuilder::new(img_size, 0x80);
+        for i in 0..=MAX_IMPORTS_PER_MODULE {
+            b_over.write_u64(iat_rva + i * 8, ORDINAL_FLAG64 | 1);
+        }
+        b_over.write_u64(iat_rva + (MAX_IMPORTS_PER_MODULE + 1) * 8, 0);
+        let raw_over = b_over.build();
+        let img_over = ImageRef::from_bytes(&raw_over).unwrap();
+        let mut it = img_over.import_thunks(&desc);
+        for _ in 0..MAX_IMPORTS_PER_MODULE {
+            assert!(it.next().unwrap().is_ok());
+        }
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(err, ImportError::ImportLimitExceeded);
+        assert!(!format!("{err}").is_empty());
+        assert!(it.next().is_none());
+    }
+}
+
+#[test]
+fn tls_directory64_layout_reading_and_bounds() {
+    // ABI layout assertions for IMAGE_TLS_DIRECTORY64 (40 bytes).
+    assert_eq!(size_of::<TlsDirectory64>(), 40);
+    assert_eq!(TlsDirectory64::SIZE, 40);
+    assert_eq!(offset_of!(TlsDirectory64, start_address_of_raw_data), 0x00);
+    assert_eq!(offset_of!(TlsDirectory64, end_address_of_raw_data), 0x08);
+    assert_eq!(offset_of!(TlsDirectory64, address_of_index), 0x10);
+    assert_eq!(offset_of!(TlsDirectory64, address_of_callbacks), 0x18);
+    assert_eq!(offset_of!(TlsDirectory64, size_of_zero_fill), 0x20);
+    assert_eq!(offset_of!(TlsDirectory64, characteristics), 0x24);
+
+    let expected = TlsDirectory64 {
+        start_address_of_raw_data: 0x0000_0001_4000_3000,
+        end_address_of_raw_data: 0x0000_0001_4000_3040,
+        address_of_index: 0x0000_0001_4000_3100,
+        address_of_callbacks: 0x0000_0001_4000_3120,
+        size_of_zero_fill: 0x18,
+        characteristics: 0x0050_0000, // alignment field == 5 (16-byte align)
+    };
+    assert_eq!(expected.raw_data_len(), Some(0x40));
+    assert_eq!(expected.alignment(), 5);
+
+    let inverted = TlsDirectory64 {
+        start_address_of_raw_data: 0x2000,
+        end_address_of_raw_data: 0x1FFF,
+        ..TlsDirectory64::default()
+    };
+    assert_eq!(inverted.raw_data_len(), None);
+
+    let mut b = SyntheticPeBuilder::new(0x4000, 0x44);
+    b.tls_dir = DataDirectory {
+        virtual_address: 0x2003, // intentionally unaligned RVA
+        size: TlsDirectory64::SIZE as u32,
+    };
+    b.write_struct(0x2003, &expected);
+    let pe_bytes = b.build();
+
+    // Verify reading on a 1-byte-unaligned backing buffer and through ImageMut.
+    let mut backing = vec![0xAAu8; pe_bytes.len() + 2];
+    let unaligned = &mut backing[1..1 + pe_bytes.len()];
+    unaligned.copy_from_slice(&pe_bytes);
+
+    let img = ImageRef::from_bytes(unaligned).unwrap();
+    assert_eq!(img.tls_directory(), Some(expected));
+
+    let img_mut = ImageMut::from_bytes(unaligned).unwrap();
+    assert_eq!(img_mut.tls_directory(), Some(expected));
+
+    // Absent TLS directory -> None.
+    let absent = SyntheticPeBuilder::new(0x2000, 0x80).build();
+    assert_eq!(ImageRef::from_bytes(&absent).unwrap().tls_directory(), None);
+
+    // Truncated TLS directory (39 bytes < 40) -> None.
+    let mut trunc = SyntheticPeBuilder::new(0x3000, 0x80);
+    trunc.tls_dir = DataDirectory {
+        virtual_address: 0x2000,
+        size: 39,
+    };
+    assert_eq!(
+        ImageRef::from_bytes(&trunc.build()).unwrap().tls_directory(),
+        None
+    );
+
+    // OOB TLS directory -> None.
+    let mut oob = SyntheticPeBuilder::new(0x3000, 0x80);
+    oob.tls_dir = DataDirectory {
+        virtual_address: 0x2FE0,
+        size: 40,
+    };
+    assert_eq!(
+        ImageRef::from_bytes(&oob.build()).unwrap().tls_directory(),
+        None
+    );
+}
+
+#[test]
+fn relocs_strict_valid_dir64_absolute_and_all_failure_cases() {
+    // 1. Valid multi-block stream: DIR64 + ABSOLUTE padding, header-only 8-byte block, and 10-byte even block.
+    {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x44);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3001, // intentionally unaligned
+            size: 16 + 8 + 10,
+        };
+        // Block 1 (offset 0, size 16): Dir64, Absolute, Dir64, Absolute
+        b.write_struct(
+            0x3001,
+            &RelocBlock {
+                virtual_address: 0x1000,
+                size_of_block: 16,
+            },
+        );
+        b.write_u16(0x3009, RelocEntry::new(RelocType::Dir64, 0x010).raw());
+        b.write_u16(0x300B, RelocEntry::new(RelocType::Absolute, 0x000).raw());
+        b.write_u16(0x300D, RelocEntry::new(RelocType::Dir64, 0x028).raw());
+        b.write_u16(0x300F, RelocEntry::new(RelocType::Absolute, 0x123).raw());
+
+        // Block 2 (offset 16, size 8): valid empty header-only block
+        b.write_struct(
+            0x3011,
+            &RelocBlock {
+                virtual_address: 0x2000,
+                size_of_block: 8,
+            },
+        );
+
+        // Block 3 (offset 24, size 10): single Dir64 entry (even size >= 8)
+        b.write_struct(
+            0x3019,
+            &RelocBlock {
+                virtual_address: 0x3000,
+                size_of_block: 10,
+            },
+        );
+        b.write_u16(0x3021, RelocEntry::new(RelocType::Dir64, 0xFFF).raw());
+
+        let raw = b.build();
+        let mut backing = vec![0x77u8; raw.len() + 2];
+        let unaligned = &mut backing[1..1 + raw.len()];
+        unaligned.copy_from_slice(&raw);
+
+        let img = ImageRef::from_bytes(unaligned).unwrap();
+        let mut it = img.relocs_strict();
+        let got: Vec<RelocInfo> = it
+            .by_ref()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid strict relocs");
+        assert!(it.next().is_none(), "strict reloc iterator must fuse");
+        assert_eq!(
+            got,
+            vec![
+                RelocInfo { reloc_type: RelocType::Dir64, rva: 0x1010 },
+                RelocInfo { reloc_type: RelocType::Dir64, rva: 0x1028 },
+                RelocInfo { reloc_type: RelocType::Dir64, rva: 0x3FFF },
+            ]
+        );
+
+        let img_mut = ImageMut::from_bytes(unaligned).unwrap();
+        let got_mut: Vec<RelocInfo> = img_mut
+            .relocs_strict()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("ImageMut strict relocs");
+        assert_eq!(got_mut, got);
+
+        // Absent relocation directory -> empty cleanly.
+        let no_reloc = SyntheticPeBuilder::new(0x2000, 0x80).build();
+        assert_eq!(
+            ImageRef::from_bytes(&no_reloc).unwrap().relocs_strict().count(),
+            0
+        );
+    }
+
+    // 2. block_size < 8 (0, 4, 7): strict iterator yields Err(MalformedBlock) instead of silently fusing,
+    //    while existing lenient RelocIter still silently stops.
+    for bad_size in [0u32, 4u32, 7u32] {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3000,
+            size: 20,
+        };
+        // Valid block 1 (size 12)
+        b.write_struct(
+            0x3000,
+            &RelocBlock {
+                virtual_address: 0x1000,
+                size_of_block: 12,
+            },
+        );
+        b.write_u16(0x3008, RelocEntry::new(RelocType::Dir64, 0x008).raw());
+        b.write_u16(0x300A, RelocEntry::new(RelocType::Absolute, 0).raw());
+        // Malformed block 2 (offset 12, remaining 8)
+        b.write_struct(
+            0x300C,
+            &RelocBlock {
+                virtual_address: 0x2000,
+                size_of_block: bad_size,
+            },
+        );
+
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+
+        // Lenient RelocIter keeps existing behavior (silently stops after block 1).
+        let lenient: Vec<_> = img.relocs().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            lenient,
+            vec![RelocInfo { reloc_type: RelocType::Dir64, rva: 0x1008 }]
+        );
+
+        // Strict RelocStrictIter explicitly rejects block 2 and fuses.
+        let mut it = img.relocs_strict();
+        assert_eq!(
+            it.next(),
+            Some(Ok(RelocInfo { reloc_type: RelocType::Dir64, rva: 0x1008 }))
+        );
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(
+            err,
+            RelocError::MalformedBlock {
+                dir_offset: 12,
+                block_size: bad_size,
+                remaining: 8,
+            }
+        );
+        assert!(!format!("{err}").is_empty());
+        assert!(it.next().is_none());
+    }
+
+    // 3. Odd block_size (9, 11): rejected as MalformedBlock.
+    for odd_size in [9u32, 11u32] {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3000,
+            size: 16,
+        };
+        b.write_struct(
+            0x3000,
+            &RelocBlock {
+                virtual_address: 0x1000,
+                size_of_block: odd_size,
+            },
+        );
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.relocs_strict();
+        assert_eq!(
+            it.next(),
+            Some(Err(RelocError::MalformedBlock {
+                dir_offset: 0,
+                block_size: odd_size,
+                remaining: 16,
+            }))
+        );
+        assert!(it.next().is_none());
+    }
+
+    // 4. Block overrun past dir.size (block_size > remaining, including u32::MAX).
+    for overrun_size in [16u32, 0x100u32, u32::MAX] {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3000,
+            size: 12,
+        };
+        b.write_struct(
+            0x3000,
+            &RelocBlock {
+                virtual_address: 0x1000,
+                size_of_block: overrun_size,
+            },
+        );
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.relocs_strict();
+        assert_eq!(
+            it.next(),
+            Some(Err(RelocError::MalformedBlock {
+                dir_offset: 0,
+                block_size: overrun_size,
+                remaining: 12,
+            }))
+        );
+        assert!(it.next().is_none());
+    }
+
+    // 5. Trailing truncated bytes (< 8) after a valid block inside dir.size.
+    {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3000,
+            size: 12 + 4,
+        };
+        b.write_struct(
+            0x3000,
+            &RelocBlock {
+                virtual_address: 0x1000,
+                size_of_block: 12,
+            },
+        );
+        b.write_u16(0x3008, RelocEntry::new(RelocType::Absolute, 0).raw());
+        b.write_u16(0x300A, RelocEntry::new(RelocType::Absolute, 0).raw());
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.relocs_strict();
+        assert_eq!(
+            it.next(),
+            Some(Err(RelocError::MalformedBlock {
+                dir_offset: 12,
+                block_size: 0,
+                remaining: 4,
+            }))
+        );
+        assert!(it.next().is_none());
+    }
+
+    // 6. Directory extending past image bounds & half-populated directories.
+    for dir in [
+        DataDirectory { virtual_address: 0x3FF0, size: 32 },
+        DataDirectory { virtual_address: 0x3000, size: 0 },
+        DataDirectory { virtual_address: 0, size: 16 },
+    ] {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = dir;
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.relocs_strict();
+        assert!(matches!(
+            it.next(),
+            Some(Err(RelocError::MalformedBlock { dir_offset: 0, .. }))
+        ));
+        assert!(it.next().is_none());
+    }
+
+    // 7. Unknown relocation type nibble (11..=15): yields UnknownType and fuses immediately.
+    for raw_type in 11u16..=15u16 {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3000,
+            size: 14,
+        };
+        b.write_struct(
+            0x3000,
+            &RelocBlock {
+                virtual_address: 0x1000,
+                size_of_block: 14,
+            },
+        );
+        b.write_u16(0x3008, RelocEntry::new(RelocType::Dir64, 0x004).raw());
+        b.write_u16(0x300A, (raw_type << 12) | 0x055);
+        b.write_u16(0x300C, RelocEntry::new(RelocType::Dir64, 0x080).raw());
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.relocs_strict();
+        assert_eq!(
+            it.next(),
+            Some(Ok(RelocInfo { reloc_type: RelocType::Dir64, rva: 0x1004 }))
+        );
+        assert_eq!(
+            it.next(),
+            Some(Err(RelocError::UnknownType {
+                raw_type,
+                page_rva: 0x1000,
+                offset: 0x055,
+            }))
+        );
+        assert!(it.next().is_none(), "strict reloc iterator must fuse after UnknownType");
+    }
+
+    // 8. RVA overflow: u32::MAX exact succeeds, Absolute padding skipped, overflow yields RvaOverflow and fuses.
+    {
+        let mut b = SyntheticPeBuilder::new(0x4000, 0x80);
+        b.reloc_dir = DataDirectory {
+            virtual_address: 0x3000,
+            size: 16,
+        };
+        b.write_struct(
+            0x3000,
+            &RelocBlock {
+                virtual_address: 0xFFFF_FF00,
+                size_of_block: 16,
+            },
+        );
+        b.write_u16(0x3008, RelocEntry::new(RelocType::Dir64, 0x0FF).raw()); // exact u32::MAX
+        b.write_u16(0x300A, RelocEntry::new(RelocType::Absolute, 0x200).raw()); // skipped padding
+        b.write_u16(0x300C, RelocEntry::new(RelocType::Dir64, 0x100).raw()); // overflow!
+        b.write_u16(0x300E, RelocEntry::new(RelocType::Dir64, 0x010).raw()); // unreachable after fuse
+        let raw = b.build();
+        let img = ImageRef::from_bytes(&raw).unwrap();
+        let mut it = img.relocs_strict();
+        assert_eq!(
+            it.next(),
+            Some(Ok(RelocInfo {
+                reloc_type: RelocType::Dir64,
+                rva: 0xFFFF_FFFF,
+            }))
+        );
+        assert_eq!(
+            it.next(),
+            Some(Err(RelocError::RvaOverflow {
+                page_rva: 0xFFFF_FF00,
+                offset: 0x100,
+            }))
+        );
+        assert!(it.next().is_none(), "strict reloc iterator must fuse after RvaOverflow");
+    }
 }

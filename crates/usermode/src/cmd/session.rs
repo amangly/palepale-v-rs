@@ -6,7 +6,9 @@ use windows_sys::Win32::System::Memory::{
 };
 
 use crate::nt::thread::INFINITE;
-use crate::sys::session::{DEFAULT_INVOKE_TIMEOUT_MS, InvokeMode};
+use crate::sys::session::{
+    DEFAULT_INVOKE_TIMEOUT_MS, InvokeMode, MapImageOptions, UnmapImageOptions, UnmapTarget,
+};
 
 use super::alias::AliasMap;
 use super::{is_help_flag, parse_treq_u64, parse_u64_radix};
@@ -36,6 +38,25 @@ pub enum SessionListKind {
     Allocs,
     Modules,
     Loaded,
+    Mapped,
+}
+
+/// Target specifier for `sunmap` (exact remote base address or case-insensitive basename/path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionUnmapTarget {
+    Base(u64),
+    Name(String),
+}
+
+impl SessionUnmapTarget {
+    /// Borrows this owned CLI selector as a [`UnmapTarget`] for [`crate::sys::session::TargetSession::unmap_image`].
+    #[inline]
+    pub fn as_unmap_target(&self) -> UnmapTarget<'_> {
+        match self {
+            Self::Base(base) => UnmapTarget::Base(*base),
+            Self::Name(name) => UnmapTarget::Name(name.as_str()),
+        }
+    }
 }
 
 /// Parses a Win32 page-protection specification (symbolic shorthand, `PAGE_*` name, or numeric
@@ -232,6 +253,12 @@ pub fn parse_list_kind(token: &str) -> Option<SessionListKind> {
         Some(SessionListKind::Modules)
     } else if token.eq_ignore_ascii_case("loaded") || token.eq_ignore_ascii_case("dlls") {
         Some(SessionListKind::Loaded)
+    } else if token.eq_ignore_ascii_case("mapped")
+        || token.eq_ignore_ascii_case("maps")
+        || token.eq_ignore_ascii_case("map")
+        || token.eq_ignore_ascii_case("images")
+    {
+        Some(SessionListKind::Mapped)
     } else {
         None
     }
@@ -987,7 +1014,257 @@ pub(super) fn parse_module_invoke(
     )))
 }
 
-/// Parses `slist [sessions|allocs|regions|modules|loaded|all]`.
+/// Parsed `smap` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedSmap {
+    pub path: String,
+    pub opts: MapImageOptions,
+}
+
+/// Parses `smap <dll_path> [--base <va>] [--strict-base] [--no-entry] [--timeout <ms>] [--hijack <tid>]`.
+/// Returns `Ok(None)` when `-h`/`--help` is encountered before `--`.
+pub(super) fn parse_smap(
+    args: &[String],
+    aliases: &AliasMap,
+) -> Result<Option<ParsedSmap>, String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut preferred_base: Option<u64> = None;
+    let mut strict_base = false;
+    let mut run_entry = true;
+    let mut timeout_ms: Option<u32> = None;
+    let mut hijack_tid: Option<u32> = None;
+    let mut after_double_dash = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if is_help_flag(tok) {
+                return Ok(None);
+            }
+            if let Some(rest) = tok.strip_prefix("--") {
+                let (opt, inline) = match rest.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (rest, None),
+                };
+                if opt.eq_ignore_ascii_case("base") {
+                    if preferred_base.is_some() {
+                        return Err("smap: duplicate --base option".to_string());
+                    }
+                    let val = take_opt_value("smap", "--base", inline, args, &mut i)?;
+                    let va = parse_treq_u64(val, aliases)
+                        .ok_or_else(|| format!("smap: invalid --base address: '{val}'"))?;
+                    preferred_base = Some(va);
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("strict-base") {
+                    if inline.is_some() {
+                        return Err("smap: --strict-base does not accept a value".to_string());
+                    }
+                    strict_base = true;
+                    i += 1;
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("no-entry") {
+                    if inline.is_some() {
+                        return Err("smap: --no-entry does not accept a value".to_string());
+                    }
+                    run_entry = false;
+                    i += 1;
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("timeout") {
+                    if timeout_ms.is_some() {
+                        return Err("smap: duplicate --timeout option".to_string());
+                    }
+                    let val = take_opt_value("smap", "--timeout", inline, args, &mut i)?;
+                    let ms = parse_u64_radix(val)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| format!("smap: invalid --timeout: '{val}'"))?;
+                    if ms == INFINITE {
+                        return Err(format!(
+                            "smap: unbounded timeout (0x{INFINITE:x}) is not allowed"
+                        ));
+                    }
+                    timeout_ms = Some(ms);
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("hijack") {
+                    if hijack_tid.is_some() {
+                        return Err("smap: duplicate --hijack option".to_string());
+                    }
+                    let val = take_opt_value("smap", "--hijack", inline, args, &mut i)?;
+                    let tid = parse_u64_radix(val)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&t| t != 0)
+                        .ok_or_else(|| format!("smap: invalid --hijack thread id: '{val}'"))?;
+                    hijack_tid = Some(tid);
+                    continue;
+                }
+                return Err(format!("smap: unknown option: '{tok}'"));
+            }
+            if is_option_like(tok) {
+                return Err(format!("smap: unknown option: '{tok}'"));
+            }
+        }
+        positionals.push(tok);
+        i += 1;
+    }
+
+    if positionals.is_empty() {
+        return Err("smap: missing required argument: <dll_path>".to_string());
+    }
+    if positionals.len() > 1 {
+        return Err(format!(
+            "smap: unexpected extra argument: '{}'",
+            positionals[1]
+        ));
+    }
+    if positionals[0].is_empty() {
+        return Err("smap: dll_path cannot be empty".to_string());
+    }
+    if strict_base && preferred_base == Some(0) {
+        return Err("smap: --strict-base cannot be combined with --base 0".to_string());
+    }
+
+    let invoke_mode = match hijack_tid {
+        Some(tid) => InvokeMode::ThreadHijack { tid },
+        None => InvokeMode::RemoteThread,
+    };
+
+    Ok(Some(ParsedSmap {
+        path: positionals[0].to_string(),
+        opts: MapImageOptions {
+            preferred_base,
+            strict_base,
+            run_entry,
+            invoke_mode,
+            timeout_ms: timeout_ms.unwrap_or(DEFAULT_INVOKE_TIMEOUT_MS),
+            ..MapImageOptions::default()
+        },
+    }))
+}
+
+/// Parsed `sunmap` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedSunmap {
+    pub target: SessionUnmapTarget,
+    pub opts: UnmapImageOptions,
+}
+
+/// Parses `sunmap <name_or_path_or_base> [--no-detach] [--timeout <ms>] [--hijack <tid>]`.
+/// Returns `Ok(None)` when `-h`/`--help` is encountered before `--`.
+pub(super) fn parse_sunmap(args: &[String]) -> Result<Option<ParsedSunmap>, String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut run_detach = true;
+    let mut timeout_ms: Option<u32> = None;
+    let mut hijack_tid: Option<u32> = None;
+    let mut after_double_dash = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash {
+            if tok == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if is_help_flag(tok) {
+                return Ok(None);
+            }
+            if let Some(rest) = tok.strip_prefix("--") {
+                let (opt, inline) = match rest.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (rest, None),
+                };
+                if opt.eq_ignore_ascii_case("no-detach") {
+                    if inline.is_some() {
+                        return Err("sunmap: --no-detach does not accept a value".to_string());
+                    }
+                    run_detach = false;
+                    i += 1;
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("timeout") {
+                    if timeout_ms.is_some() {
+                        return Err("sunmap: duplicate --timeout option".to_string());
+                    }
+                    let val = take_opt_value("sunmap", "--timeout", inline, args, &mut i)?;
+                    let ms = parse_u64_radix(val)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .ok_or_else(|| format!("sunmap: invalid --timeout: '{val}'"))?;
+                    if ms == INFINITE {
+                        return Err(format!(
+                            "sunmap: unbounded timeout (0x{INFINITE:x}) is not allowed"
+                        ));
+                    }
+                    timeout_ms = Some(ms);
+                    continue;
+                }
+                if opt.eq_ignore_ascii_case("hijack") {
+                    if hijack_tid.is_some() {
+                        return Err("sunmap: duplicate --hijack option".to_string());
+                    }
+                    let val = take_opt_value("sunmap", "--hijack", inline, args, &mut i)?;
+                    let tid = parse_u64_radix(val)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&t| t != 0)
+                        .ok_or_else(|| format!("sunmap: invalid --hijack thread id: '{val}'"))?;
+                    hijack_tid = Some(tid);
+                    continue;
+                }
+                return Err(format!("sunmap: unknown option: '{tok}'"));
+            }
+            if is_option_like(tok) {
+                return Err(format!("sunmap: unknown option: '{tok}'"));
+            }
+        }
+        positionals.push(tok);
+        i += 1;
+    }
+
+    if positionals.is_empty() {
+        return Err("sunmap: missing required argument: <name_or_path_or_base>".to_string());
+    }
+    if positionals.len() > 1 {
+        return Err(format!(
+            "sunmap: unexpected extra argument: '{}'",
+            positionals[1]
+        ));
+    }
+
+    let raw = positionals[0];
+    if raw.is_empty() {
+        return Err("sunmap: target cannot be empty".to_string());
+    }
+
+    let target = if let Some(base) = parse_u64_radix(raw) {
+        SessionUnmapTarget::Base(base)
+    } else {
+        SessionUnmapTarget::Name(raw.to_string())
+    };
+    let invoke_mode = match hijack_tid {
+        Some(tid) => InvokeMode::ThreadHijack { tid },
+        None => InvokeMode::RemoteThread,
+    };
+
+    Ok(Some(ParsedSunmap {
+        target,
+        opts: UnmapImageOptions {
+            run_detach,
+            invoke_mode,
+            timeout_ms: timeout_ms.unwrap_or(DEFAULT_INVOKE_TIMEOUT_MS),
+        },
+    }))
+}
+
+/// Parses `slist [sessions|allocs|regions|modules|loaded|mapped|all]`.
 pub(super) fn parse_slist(args: &[String]) -> Result<Option<SessionListKind>, String> {
     let mut positionals: Vec<&str> = Vec::new();
     let mut after_double_dash = false;
@@ -1013,7 +1290,7 @@ pub(super) fn parse_slist(args: &[String]) -> Result<Option<SessionListKind>, St
         [] => Ok(Some(SessionListKind::All)),
         [kind_tok] => parse_list_kind(kind_tok).map(Some).ok_or_else(|| {
             format!(
-                "slist: unknown list target '{kind_tok}' (expected sessions|allocs|regions|modules|loaded|all)"
+                "slist: unknown list target '{kind_tok}' (expected sessions|allocs|regions|modules|loaded|mapped|all)"
             )
         }),
         [_, extra, ..] => Err(format!("slist: unexpected extra argument: '{extra}'")),

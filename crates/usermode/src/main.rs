@@ -39,8 +39,9 @@ use usermode::sys::lifecycle::{
     LoadDryRunPlan, LoadedModuleReady, ModuleLoadSpec, SharedLifecycleCancel,
 };
 use usermode::sys::session::{
-    InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionError, SessionManager, SessionStatus,
-    TargetSession, TeardownReport,
+    InvokeMode, LoadedModuleRecord, MapImageOptions, MappedModuleInfo, RegionSnapshot,
+    SessionError, SessionManager, SessionStatus, TargetSession, TeardownReport, UnmapImageOptions,
+    UnmapTarget,
 };
 #[cfg(all(windows, not(miri)))]
 use windows_sys::Win32::Foundation::{
@@ -387,11 +388,16 @@ impl MirroredSession {
                 saved_context,
             })
         });
+        let mut regions: Vec<u64> = Vec::new();
+        if !session.is_tainted() {
+            regions.extend(session.regions().iter().map(|r| r.base()));
+            regions.extend(session.mapped_modules().iter().map(|m| m.base()));
+        }
         Self {
             pid: session.pid(),
             creation_time: session.creation_time(),
             suspended_thread,
-            regions: session.regions().iter().map(|r| r.base()).collect(),
+            regions,
         }
     }
 }
@@ -1905,6 +1911,77 @@ impl CommandBackend for TrackedNativeCommandBackend<'_> {
         Ok(session.loaded_modules().to_vec())
     }
 
+    fn session_map_image(
+        &mut self,
+        path: &str,
+        pe_bytes: &[u8],
+        opts: MapImageOptions,
+    ) -> Result<MappedModuleInfo, String> {
+        if is_session_registry_tearing_down() || is_lifecycle_registry_tearing_down() {
+            return Err("console termination in progress".to_string());
+        }
+        if self.sessions.is_open() {
+            let info = self
+                .sessions
+                .map_image(path, pe_bytes, opts)
+                .map_err(|e| e.to_string())?;
+            if !record_session_mirror_unless_tearing_down(self.sessions.active()) {
+                let _ = self
+                    .sessions
+                    .unmap_image_with(info.base, UnmapImageOptions::no_detach());
+                return Err("console termination in progress".to_string());
+            }
+            return Ok(info);
+        }
+        if self.lifecycle.phase() != LifecyclePhase::TargetExited
+            && let Some(session) = self.lifecycle.session_mut()
+        {
+            let info = session
+                .map_image(path, pe_bytes, opts)
+                .map_err(|e| e.to_string())?;
+            if !record_lifecycle_mirror_unless_tearing_down(self.lifecycle) {
+                if let Some(s) = self.lifecycle.session_mut() {
+                    let _ = s.unmap_image_with(info.base, UnmapImageOptions::no_detach());
+                }
+                return Err("console termination in progress".to_string());
+            }
+            return Ok(info);
+        }
+        Err(SessionError::NoActiveSession.to_string())
+    }
+
+    fn session_unmap_image(
+        &mut self,
+        target: UnmapTarget<'_>,
+        opts: UnmapImageOptions,
+    ) -> Result<MappedModuleInfo, String> {
+        if self.sessions.is_open() {
+            let res = self
+                .sessions
+                .unmap_image_with(target, opts)
+                .map_err(|e| e.to_string());
+            sync_session_mirror_if_not_tearing_down(self.sessions.active());
+            return res;
+        }
+        if self.lifecycle.phase() != LifecyclePhase::TargetExited
+            && let Some(session) = self.lifecycle.session_mut()
+        {
+            let res = session
+                .unmap_image_with(target, opts)
+                .map_err(|e| e.to_string());
+            sync_lifecycle_mirror_if_not_tearing_down(self.lifecycle);
+            return res;
+        }
+        Err(SessionError::NoActiveSession.to_string())
+    }
+
+    fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.mapped_module_infos())
+    }
+
     fn lifecycle_launch(
         &mut self,
         spec: &LaunchSpec,
@@ -2402,7 +2479,10 @@ mod tests {
         AttachTarget, LifecycleCancelHandle, LifecycleController, LifecyclePhase, LifecyclePolicy,
         ModuleLoadSpec,
     };
-    use usermode::sys::session::{InvokeMode, SessionManager};
+    use usermode::sys::session::{
+        InvokeMode, MapImageOptions, MappedModuleInfo, SessionManager, UnmapImageOptions,
+        UnmapTarget,
+    };
 
     use super::{
         ACTIVE_LIFECYCLE_MIRROR, ACTIVE_SESSION_MIRROR, ACTIVE_SLAT_HOOKS, AppState,
@@ -3273,6 +3353,24 @@ mod tests {
                 Err("no active target session".to_string())
             }
             fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_map_image(
+                &mut self,
+                _path: &str,
+                _pe_bytes: &[u8],
+                _opts: MapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_unmap_image(
+                &mut self,
+                _target: UnmapTarget<'_>,
+                _opts: UnmapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
                 Err("no active target session".to_string())
             }
             fn lifecycle_launch(

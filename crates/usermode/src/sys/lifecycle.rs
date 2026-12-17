@@ -976,12 +976,27 @@ fn session_error_meta(err: &SessionError) -> LifecycleErrorMeta {
             tainted: !context_restored,
             ..LifecycleErrorMeta::new("invoke_timeout")
         },
+        SessionError::InvokeAborted { .. } => LifecycleErrorMeta {
+            code: "invoke_aborted",
+            tainted: true,
+            ..LifecycleErrorMeta::new("invoke_aborted")
+        },
         SessionError::InvalidModulePath { .. } => LifecycleErrorMeta::new("invalid_module_path"),
         SessionError::ModuleLoadFailed { .. } => LifecycleErrorMeta::new("module_load_failed"),
-        SessionError::ModuleNotFound { .. } | SessionError::LoadedModuleNotFound { .. } => {
+        SessionError::ModuleNotFound { .. }
+        | SessionError::LoadedModuleNotFound { .. }
+        | SessionError::MappedModuleNotFound { .. } => {
             LifecycleErrorMeta::new("module_not_found")
         }
         SessionError::ModuleUnloadFailed { .. } => LifecycleErrorMeta::new("module_unload_failed"),
+        SessionError::PeMap(_) => LifecycleErrorMeta::new("pe_map_error"),
+        SessionError::BaseAddressMismatch { .. } => {
+            LifecycleErrorMeta::new("base_address_mismatch")
+        }
+        SessionError::ImageInitFailed { .. } => LifecycleErrorMeta::new("image_init_failed"),
+        SessionError::RegionOwnedByMappedModule { .. } => {
+            LifecycleErrorMeta::new("region_owned_by_mapped_module")
+        }
         SessionError::InvalidTimeout(_) => LifecycleErrorMeta::new("invalid_timeout"),
         _ => LifecycleErrorMeta::new("session_error"),
     }

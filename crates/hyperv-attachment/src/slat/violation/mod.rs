@@ -1363,6 +1363,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -1644,24 +1645,28 @@ mod tests {
                         original_hpa: 0x1000,
                         shadow_hpa: 0x2000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     },
                     HookInfo {
                         gpa: 0x5000 | 0x321,
                         original_hpa: 0x3000,
                         shadow_hpa: 0x4000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     },
                     HookInfo {
                         gpa: 0x5000 | 0xFFF,
                         original_hpa: 0x5000,
                         shadow_hpa: 0x6000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     },
                     HookInfo {
                         gpa: 0x8000 | 0x001,
                         original_hpa: 0x7000,
                         shadow_hpa: 0x8000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     },
                 ];
                 let expected_list = {
@@ -1943,6 +1948,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -3407,6 +3413,7 @@ mod tests {
                                 original_hpa: 0x10_0000,
                                 shadow_hpa: 0x20_0000,
                                 shadow_owned: false,
+                                ..HookInfo::default()
                             }),
                             Ok(())
                         );
@@ -3469,6 +3476,7 @@ mod tests {
                                 original_hpa: 0x50_0000,
                                 shadow_hpa: 0x60_0000,
                                 shadow_owned: false,
+                                ..HookInfo::default()
                             }),
                             Ok(())
                         );
@@ -3518,6 +3526,7 @@ mod tests {
                                     original_hpa: 0x10_0000,
                                     shadow_hpa: 0x20_0000,
                                     shadow_owned: false,
+                                    ..HookInfo::default()
                                 }),
                                 Ok(())
                             );
@@ -3527,6 +3536,7 @@ mod tests {
                                     original_hpa: 0x30_0000,
                                     shadow_hpa: 0x40_0000,
                                     shadow_owned: false,
+                                    ..HookInfo::default()
                                 }),
                                 Ok(())
                             );
@@ -3607,6 +3617,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -3932,6 +3943,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -4271,6 +4283,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -4409,6 +4422,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -4638,6 +4652,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -5029,6 +5044,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -5397,6 +5413,7 @@ mod tests {
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );
@@ -5667,6 +5684,7 @@ mod tests {
                             original_hpa: 0x10_0000,
                             shadow_hpa: 0x20_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );

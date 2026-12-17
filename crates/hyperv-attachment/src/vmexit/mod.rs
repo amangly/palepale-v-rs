@@ -1301,6 +1301,16 @@ mod tests {
             fn arm_kernel_cr3_capture(&mut self, _: u64) {
                 unreachable!("unexpected arm_kernel_cr3_capture")
             }
+            fn dual_map_set(
+                &mut self,
+                _: Cr3,
+                _: shared::hypercall::DualMapRequest,
+            ) -> shared::hypercall::DualMapResponse {
+                unreachable!("unexpected dual_map_set")
+            }
+            fn dual_map_remove(&mut self, _: PhysAddr) -> shared::hypercall::DualMapResponse {
+                unreachable!("unexpected dual_map_remove")
+            }
         }
 
         // Case A: Authenticated `HcType::Test` hypercall over `ExitReason::Cpuid`.

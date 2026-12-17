@@ -77,11 +77,15 @@ use ia32::cr::Cr3;
 use shared::boot_info::BootInfo;
 use shared::guest_regs::GuestRegs;
 use shared::hypercall::{
-    BIND_SESSION_ACK, CR3_PAGE_TABLE_MASK, HOOK_SHADOW_FLAG_MASK, HOOK_SHADOW_PAGE_SIZE,
-    HYPERCALL_KEY_MASK, HcInfo, HcMemStatus, HcType, HookShadowRequest, HookSwapPairRequest,
-    KERNEL_CR3_FLAG_MASK, KERNEL_CR3_FLAG_REFRESH, MAX_MEM_OP_LEN, MEM_OP_FLAG_MASK,
-    MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_ACK_BIT, MEM_OP_RESP_BYTES_SHIFT, MEM_OP_RESP_STATUS_MASK,
-    MemOpRequest, MemOpResponse, UNBIND_SESSION_ACK, is_valid_key_value, normalize_cr3,
+    BIND_SESSION_ACK, CR3_PAGE_TABLE_MASK, DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG,
+    DUAL_MAP_FLAG_BACKING_VA, DUAL_MAP_FLAG_MASK, DUAL_MAP_FLAG_SHADOW_RX,
+    DUAL_MAP_RESP_ACK_BIT, DUAL_MAP_RESP_EPOCH_SHIFT, DUAL_MAP_RESP_QUIESCED_BIT,
+    DUAL_MAP_RESP_STATUS_MASK, DualMapRequest, DualMapResponse, DualMapStatus,
+    HOOK_SHADOW_FLAG_MASK, HOOK_SHADOW_PAGE_SIZE, HYPERCALL_KEY_MASK, HcInfo, HcMemStatus, HcType,
+    HookShadowRequest, HookSwapPairRequest, KERNEL_CR3_FLAG_MASK, KERNEL_CR3_FLAG_REFRESH,
+    MAX_MEM_OP_LEN, MEM_OP_FLAG_MASK, MEM_OP_FLAG_PHYSICAL, MEM_OP_RESP_ACK_BIT,
+    MEM_OP_RESP_BYTES_SHIFT, MEM_OP_RESP_STATUS_MASK, MemOpRequest, MemOpResponse,
+    UNBIND_SESSION_ACK, is_valid_key_value, normalize_cr3,
 };
 
 /// Return sentinel written to `regs.rax` by [`HcType::Test`] (`hypercall.cpp:21`).
@@ -264,8 +268,29 @@ const _: () = {
     assert!(HcType::BindSession as u64 == 15);
     assert!(HcType::UnbindSession as u64 == 16);
     assert!(HcType::KernelCr3 as u64 == 17);
+    assert!(HcType::DualMapSet as u64 == 18);
+    assert!(HcType::DualMapRemove as u64 == 19);
     assert!(KERNEL_CR3_FLAG_REFRESH == 1);
     assert!(KERNEL_CR3_FLAG_MASK == KERNEL_CR3_FLAG_REFRESH);
+    assert!(DUAL_MAP_FLAG_BACKING_VA == 1);
+    assert!(DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG == 2);
+    assert!(DUAL_MAP_FLAG_SHADOW_RX == 4);
+    assert!(DUAL_MAP_FLAG_MASK == 7);
+    assert!(DUAL_MAP_RESP_STATUS_MASK == 0xFFFF);
+    assert!(DUAL_MAP_RESP_QUIESCED_BIT == (1u64 << 16));
+    assert!(DUAL_MAP_RESP_ACK_BIT == (1u64 << 31));
+    assert!(DUAL_MAP_RESP_EPOCH_SHIFT == 32);
+    assert!(size_of::<DualMapRequest>() == 40);
+    assert!(align_of::<DualMapRequest>() == 8);
+    assert!(offset_of!(DualMapRequest, target_gpa) == 0);
+    assert!(offset_of!(DualMapRequest, backing_a) == 8);
+    assert!(offset_of!(DualMapRequest, backing_b) == 16);
+    assert!(offset_of!(DualMapRequest, flags) == 24);
+    assert!(offset_of!(DualMapRequest, reserved) == 32);
+    assert!(size_of::<DualMapStatus>() == 2);
+    assert!(align_of::<DualMapStatus>() == 2);
+    assert!(size_of::<DualMapResponse>() == 8);
+    assert!(align_of::<DualMapResponse>() == 8);
 
     assert!(size_of::<MemOpRequest>() == 40);
     assert!(align_of::<MemOpRequest>() == 8);
@@ -338,8 +363,14 @@ const _: () = {
     let probe_kcr3 = HcInfo::new(HcType::KernelCr3, SAMPLE_KEY);
     assert!(probe_kcr3.matches_key(SAMPLE_KEY));
     assert!(matches!(probe_kcr3.hc_type(), Some(HcType::KernelCr3)));
+    let probe_dm_set = HcInfo::new(HcType::DualMapSet, SAMPLE_KEY);
+    assert!(probe_dm_set.matches_key(SAMPLE_KEY));
+    assert!(matches!(probe_dm_set.hc_type(), Some(HcType::DualMapSet)));
+    let probe_dm_rm = HcInfo::new(HcType::DualMapRemove, SAMPLE_KEY);
+    assert!(probe_dm_rm.matches_key(SAMPLE_KEY));
+    assert!(matches!(probe_dm_rm.hc_type(), Some(HcType::DualMapRemove)));
     assert!(
-        HcInfo::from_raw((SAMPLE_KEY << 16) | 18)
+        HcInfo::from_raw((SAMPLE_KEY << 16) | 20)
             .hc_type()
             .is_none()
     );
@@ -391,6 +422,8 @@ pub(super) trait HypercallBackend {
     fn probe_kernel_va(&mut self, candidate_cr3: Cr3, probe_va: u64) -> bool;
     fn captured_kernel_cr3(&self) -> u64;
     fn arm_kernel_cr3_capture(&mut self, probe_va: u64);
+    fn dual_map_set(&mut self, caller_cr3: Cr3, req: DualMapRequest) -> DualMapResponse;
+    fn dual_map_remove(&mut self, target_gpa: PhysAddr) -> DualMapResponse;
 }
 
 /// Injectable core of [`handle`] (`hypercall.cpp:11-126`, hardened with per-boot key, CPL-0
@@ -622,6 +655,26 @@ pub(super) fn handle_with<B: HypercallBackend>(regs: &mut GuestRegs, backend: &m
             true
         }
 
+        HcType::DualMapSet => {
+            let req = DualMapRequest::from_args([regs.rdx, regs.r8, regs.r9, regs.r10, regs.r11]);
+            let resp = match mem::guest::validate_dual_map_request(req) {
+                Ok(()) => backend.dual_map_set(caller_cr3, req),
+                Err(status) => DualMapResponse::err(status),
+            };
+            regs.rax = resp.raw();
+            true
+        }
+
+        HcType::DualMapRemove => {
+            let target_gpa = regs.rdx;
+            let resp = match mem::guest::validate_dual_map_remove_gpa(target_gpa) {
+                Ok(()) => backend.dual_map_remove(target_gpa),
+                Err(status) => DualMapResponse::err(status),
+            };
+            regs.rax = resp.raw();
+            true
+        }
+
         HcType::AddLog | HcType::BindSession | HcType::UnbindSession => unreachable!(),
     }
 }
@@ -790,6 +843,20 @@ impl HypercallBackend for RealHypercallBackend {
     #[inline]
     fn arm_kernel_cr3_capture(&mut self, probe_va: u64) {
         arm_kernel_cr3_capture_global(probe_va);
+    }
+
+    #[inline]
+    fn dual_map_set(&mut self, caller_cr3: Cr3, req: DualMapRequest) -> DualMapResponse {
+        // SAFETY: Caller of `handle` guarantees non-NMI context, lock-order cleanliness, and all
+        // `slat::hook::dual_map_set` preconditions.
+        unsafe { slat::hook::dual_map_set(caller_cr3, req) }
+    }
+
+    #[inline]
+    fn dual_map_remove(&mut self, target_gpa: PhysAddr) -> DualMapResponse {
+        // SAFETY: Caller of `handle` guarantees non-NMI context, lock-order cleanliness, and all
+        // `slat::hook::dual_map_remove` preconditions.
+        unsafe { slat::hook::dual_map_remove(target_gpa) }
     }
 }
 
@@ -1040,6 +1107,13 @@ mod tests {
             probe_va: u64,
         },
         ArmKernelCr3Capture(u64),
+        DualMapSet {
+            caller_cr3: u64,
+            req: DualMapRequest,
+        },
+        DualMapRemove {
+            target_gpa: PhysAddr,
+        },
     }
 
     struct MockBackend {
@@ -1061,6 +1135,8 @@ mod tests {
         flush_logs_ret: usize,
         mem_read_ret: MemOpResponse,
         mem_write_ret: MemOpResponse,
+        dual_map_set_ret: DualMapResponse,
+        dual_map_remove_ret: DualMapResponse,
     }
 
     impl MockBackend {
@@ -1089,6 +1165,8 @@ mod tests {
                 flush_logs_ret: 7,
                 mem_read_ret: MemOpResponse::new(HcMemStatus::Ok, 64),
                 mem_write_ret: MemOpResponse::new(HcMemStatus::Ok, 64),
+                dual_map_set_ret: DualMapResponse::ok(true, 11),
+                dual_map_remove_ret: DualMapResponse::ok(true, 12),
             }
         }
 
@@ -1274,6 +1352,19 @@ mod tests {
             self.captured_kernel_cr3_val = 0;
             self.capture_probe_va_val = probe_va;
         }
+
+        fn dual_map_set(&mut self, caller_cr3: Cr3, req: DualMapRequest) -> DualMapResponse {
+            self.calls.push(Call::DualMapSet {
+                caller_cr3: caller_cr3.raw(),
+                req,
+            });
+            self.dual_map_set_ret
+        }
+
+        fn dual_map_remove(&mut self, target_gpa: PhysAddr) -> DualMapResponse {
+            self.calls.push(Call::DualMapRemove { target_gpa });
+            self.dual_map_remove_ret
+        }
     }
 
     fn seeded_regs(rcx: u64) -> GuestRegs {
@@ -1362,6 +1453,8 @@ mod tests {
             HcType::BindSession,
             HcType::UnbindSession,
             HcType::KernelCr3,
+            HcType::DualMapSet,
+            HcType::DualMapRemove,
         ];
 
         for bad_key in [
@@ -1402,7 +1495,7 @@ mod tests {
 
         // Valid per-boot key paired with unknown HcType discriminants must also return false
         // without mutating `regs` or invoking any backend method.
-        for unknown_type in [18u64, 19, 0x00FF, 0x1234, 0xFFFE, 0xFFFF] {
+        for unknown_type in [20u64, 21, 0x00FF, 0x1234, 0xFFFE, 0xFFFF] {
             let mut backend = MockBackend::new();
             let before = seeded_regs((TEST_KEY << 16) | unknown_type);
             let mut regs = before;
@@ -1499,6 +1592,8 @@ mod tests {
             HcType::HookSwap,
             HcType::HookSwapPair,
             HcType::KernelCr3,
+            HcType::DualMapSet,
+            HcType::DualMapRemove,
         ];
 
         // 1. Before BindSession, every non-AddLog/non-BindSession hypercall (including UnbindSession)
@@ -2649,6 +2744,12 @@ mod tests {
             fn arm_kernel_cr3_capture(&mut self, _: u64) {
                 unreachable!("unexpected arm_kernel_cr3_capture")
             }
+            fn dual_map_set(&mut self, _: Cr3, _: DualMapRequest) -> DualMapResponse {
+                unreachable!("unexpected dual_map_set")
+            }
+            fn dual_map_remove(&mut self, _: PhysAddr) -> DualMapResponse {
+                unreachable!("unexpected dual_map_remove")
+            }
         }
 
         // Build a minimal 4-level SLAT + 2 guest address spaces inside `AlignedPages`.
@@ -3644,6 +3745,12 @@ mod tests {
             fn arm_kernel_cr3_capture(&mut self, probe_va: u64) {
                 arm_kernel_cr3_capture_global(probe_va);
             }
+            fn dual_map_set(&mut self, _: Cr3, _: DualMapRequest) -> DualMapResponse {
+                unreachable!("unexpected dual_map_set")
+            }
+            fn dual_map_remove(&mut self, _: PhysAddr) -> DualMapResponse {
+                unreachable!("unexpected dual_map_remove")
+            }
         }
 
         let arena = AlignedPages::new(48);
@@ -3883,6 +3990,118 @@ mod tests {
                     assert_eq!(captured_kernel_cr3(), 0);
                 });
             });
+        }
+    }
+
+    #[test]
+    fn dual_map_set_and_remove_dispatch_and_upfront_validation() {
+        // 1. Valid DualMapSet forwards exact (caller_cr3, DualMapRequest) and writes response to rax.
+        let req = DualMapRequest {
+            target_gpa: 0x0000_0001_0000_0000,
+            backing_a: 0x0000_0002_0000_0000,
+            backing_b: 0x0000_0003_0000_0000,
+            flags: DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG | DUAL_MAP_FLAG_SHADOW_RX,
+            reserved: 0,
+        };
+        {
+            let mut backend = MockBackend::new();
+            backend.dual_map_set_ret = DualMapResponse::ok(true, 99);
+            let mut before = seeded_regs(HcInfo::new(HcType::DualMapSet, TEST_KEY).raw());
+            [before.rdx, before.r8, before.r9, before.r10, before.r11] = req.to_args();
+            let mut regs = before;
+            assert!(handle_with(&mut regs, &mut backend));
+            assert_only_rax_changed(&before, &regs, DualMapResponse::ok(true, 99).raw());
+            assert_eq!(
+                backend.calls,
+                std::vec![
+                    Call::GuestCr3,
+                    Call::DualMapSet {
+                        caller_cr3: DEFAULT_CR3,
+                        req,
+                    }
+                ]
+            );
+        }
+
+        // 2. Invalid flags/reserved/address fail upfront in `handle_with` with zero backend call.
+        for (bad_req, expected_status) in [
+            (
+                DualMapRequest {
+                    flags: 1 << 3,
+                    ..req
+                },
+                DualMapStatus::InvalidFlags,
+            ),
+            (
+                DualMapRequest {
+                    reserved: 1,
+                    ..req
+                },
+                DualMapStatus::InvalidFlags,
+            ),
+            (
+                DualMapRequest {
+                    target_gpa: 0x1001,
+                    ..req
+                },
+                DualMapStatus::InvalidAddress,
+            ),
+            (
+                DualMapRequest {
+                    backing_a: 0x0000_8000_0000_0000,
+                    backing_b: 0x0000_7FF6_0001_0000,
+                    flags: DUAL_MAP_FLAG_BACKING_VA,
+                    ..req
+                },
+                DualMapStatus::InvalidAddress,
+            ),
+        ] {
+            let mut backend = MockBackend::new();
+            let mut before = seeded_regs(HcInfo::new(HcType::DualMapSet, TEST_KEY).raw());
+            [before.rdx, before.r8, before.r9, before.r10, before.r11] = bad_req.to_args();
+            let mut regs = before;
+            assert!(handle_with(&mut regs, &mut backend));
+            assert_only_rax_changed(
+                &before,
+                &regs,
+                DualMapResponse::err(expected_status).raw(),
+            );
+            assert_eq!(backend.calls, std::vec![Call::GuestCr3]);
+        }
+
+        // 3. Valid DualMapRemove forwards exact 4 KiB-aligned target_gpa and writes response to rax.
+        {
+            let mut backend = MockBackend::new();
+            backend.dual_map_remove_ret = DualMapResponse::ok(false, 100);
+            let mut before = seeded_regs(HcInfo::new(HcType::DualMapRemove, TEST_KEY).raw());
+            before.rdx = 0x0000_0001_0000_0000;
+            let mut regs = before;
+            assert!(handle_with(&mut regs, &mut backend));
+            assert_only_rax_changed(&before, &regs, DualMapResponse::ok(false, 100).raw());
+            assert_eq!(
+                backend.calls,
+                std::vec![
+                    Call::GuestCr3,
+                    Call::DualMapRemove {
+                        target_gpa: 0x0000_0001_0000_0000,
+                    }
+                ]
+            );
+        }
+
+        // 4. Unaligned / >= 2^48 DualMapRemove fails upfront without calling backend.
+        for bad_gpa in [0x0000_0001_0000_0001u64, 1u64 << 48] {
+            let mut backend = MockBackend::new();
+            let mut before = seeded_regs(HcInfo::new(HcType::DualMapRemove, TEST_KEY).raw());
+            before.rdx = bad_gpa;
+            let mut regs = before;
+            assert!(handle_with(&mut regs, &mut backend));
+            assert_only_rax_changed(
+                &before,
+                &regs,
+                DualMapResponse::err(DualMapStatus::InvalidAddress).raw(),
+            );
+            assert_eq!(backend.calls, std::vec![Call::GuestCr3]);
         }
     }
 }

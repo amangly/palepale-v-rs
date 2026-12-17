@@ -3816,6 +3816,7 @@ mod tests {
                             original_hpa: 0x0406_4000,
                             shadow_hpa: 0x0900_0000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );

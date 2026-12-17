@@ -1,5 +1,6 @@
 //! System subsystem: kernel metadata cache, guest virtual-memory transport,
-//! PE image dumping, read-only attachment diagnostics, and system initialization.
+//! PE image dumping, offline PE32+ DLL preparation, read-only attachment diagnostics,
+//! and system initialization.
 //!
 //! Reference source: `reference-hyper-reV/usermode/src/sys/`.
 
@@ -8,6 +9,7 @@ pub mod diagnose_output;
 pub mod dump;
 pub mod kernel;
 pub mod lifecycle;
+pub mod pe_map;
 pub mod process;
 pub mod session;
 

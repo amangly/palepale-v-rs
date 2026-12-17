@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 use ia32::cr::Cr3;
 use shared::boot_info::{BootInfo, MAX_RAM_RANGES, PhysRange};
 use shared::hypercall::{
+    DUAL_MAP_FLAG_BACKING_VA, DUAL_MAP_FLAG_MASK, DualMapRequest, DualMapStatus,
     HOOK_SHADOW_FLAG_MASK, HOOK_SHADOW_PAGE_SIZE, HcMemStatus, HookShadowRequest,
     HookSwapPairRequest, MAX_MEM_OP_LEN, MEM_OP_FLAG_MASK, MEM_OP_FLAG_PHYSICAL, MemOpRequest,
     MemOpResponse,
@@ -633,6 +634,260 @@ pub const fn validate_hook_swap_pair_request(req: HookSwapPairRequest) -> bool {
         && is_valid_va_range(req.staging1_va, req.staging_len)
 }
 
+/// Validates a [`DualMapRequest`] (`HcType::DualMapSet`) upfront before any guest/SLAT
+/// page-table walk, lock acquisition, or shadow-root initialization.
+///
+/// Validation order:
+/// 1. `flags` / `reserved`: rejects unknown flag bits outside [`DUAL_MAP_FLAG_MASK`] or any
+///    non-zero `reserved` value with [`DualMapStatus::InvalidFlags`].
+/// 2. `target_gpa`: requires 4 KiB alignment and `< 2^48` ([`PHYS_48_LIMIT`]), otherwise
+///    [`DualMapStatus::InvalidAddress`].
+/// 3. `backing_a`, `backing_b`:
+///    - When [`DUAL_MAP_FLAG_BACKING_VA`] is set: requires non-zero, 4 KiB-aligned canonical
+///      48-bit 4 KiB virtual page ranges (`is_valid_va_range(va, PAGE_SIZE)`).
+///    - Otherwise (GPA mode): requires 4 KiB alignment and `< 2^48` ([`PHYS_48_LIMIT`]).
+#[inline]
+pub const fn validate_dual_map_request(req: DualMapRequest) -> Result<(), DualMapStatus> {
+    const PAGE_MASK_U64: u64 = PAGE_MASK as u64;
+    if (req.flags & !DUAL_MAP_FLAG_MASK) != 0 || req.reserved != 0 {
+        return Err(DualMapStatus::InvalidFlags);
+    }
+    if (req.target_gpa & PAGE_MASK_U64) != 0 || req.target_gpa >= PHYS_48_LIMIT {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    if (req.flags & DUAL_MAP_FLAG_BACKING_VA) != 0 {
+        if req.backing_a == 0
+            || (req.backing_a & PAGE_MASK_U64) != 0
+            || !is_valid_va_range(req.backing_a, PAGE_SIZE as u64)
+        {
+            return Err(DualMapStatus::InvalidAddress);
+        }
+        if req.backing_b == 0
+            || (req.backing_b & PAGE_MASK_U64) != 0
+            || !is_valid_va_range(req.backing_b, PAGE_SIZE as u64)
+        {
+            return Err(DualMapStatus::InvalidAddress);
+        }
+    } else {
+        if (req.backing_a & PAGE_MASK_U64) != 0 || req.backing_a >= PHYS_48_LIMIT {
+            return Err(DualMapStatus::InvalidAddress);
+        }
+        if (req.backing_b & PAGE_MASK_U64) != 0 || req.backing_b >= PHYS_48_LIMIT {
+            return Err(DualMapStatus::InvalidAddress);
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `target_gpa` argument for `HcType::DualMapRemove` (`19`) upfront: requires
+/// 4 KiB alignment and `< 2^48` ([`PHYS_48_LIMIT`]), otherwise [`DualMapStatus::InvalidAddress`].
+#[inline]
+pub const fn validate_dual_map_remove_gpa(target_gpa: u64) -> Result<(), DualMapStatus> {
+    if (target_gpa & (PAGE_MASK as u64)) != 0 || target_gpa >= PHYS_48_LIMIT {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    Ok(())
+}
+
+/// Fixed-capacity deduplicating set of 4 KiB-aligned host physical page-table addresses visited
+/// during bounded guest and SLAT page-table walks (zero heap allocation, Ring -1 stack-safe).
+///
+/// Capacity `64` comfortably covers the worst-case distinct table HPAs across two 2D VA walks
+/// plus target/backing SLAT walks (`<= 56` total table visits). Any overflow marks `overflowed`
+/// so callers fail closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkedTableSet {
+    hpas: [PhysAddr; Self::CAP],
+    len: usize,
+    overflowed: bool,
+}
+
+impl Default for WalkedTableSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WalkedTableSet {
+    pub const CAP: usize = 64;
+
+    #[must_use]
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            hpas: [0; Self::CAP],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, hpa: PhysAddr) {
+        let page = hpa & !(PAGE_MASK as u64);
+        let mut i = 0;
+        while i < self.len {
+            if self.hpas[i] == page {
+                return;
+            }
+            i += 1;
+        }
+        if self.len < Self::CAP {
+            self.hpas[self.len] = page;
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn contains(&self, hpa: PhysAddr) -> bool {
+        let page = hpa & !(PAGE_MASK as u64);
+        let mut i = 0;
+        while i < self.len {
+            if self.hpas[i] == page {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn as_slice(&self) -> &[PhysAddr] {
+        &self.hpas[..self.len]
+    }
+}
+
+/// Walks `slat_cr3` for a 4 KiB-aligned `gpa`, recording every visited intermediate SLAT table
+/// HPA into `walked` and enforcing `(0, IDENTITY_MAP_LIMIT)` (`< 512 GiB`) on every intermediate
+/// table and the resulting 4 KiB leaf HPA.
+///
+/// # Safety
+/// Same SLAT preconditions as [`translate_slat_bounded`].
+#[inline]
+pub unsafe fn translate_slat_bounded_recording(
+    slat_cr3: Cr3,
+    gpa: u64,
+    walked: &mut WalkedTableSet,
+) -> Result<PhysAddr, DualMapStatus> {
+    if (gpa & (PAGE_MASK as u64)) != 0 || gpa >= PHYS_48_LIMIT {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    let mut table_oob = false;
+    // SAFETY: Closure enforces `0 < pa`, 4 KiB alignment, and `pa + PAGE_SIZE <= IDENTITY_MAP_LIMIT`
+    // strictly before returning any non-null pointer to `translate_slat_with`.
+    let hpa = unsafe {
+        translate_slat_with(slat_cr3, gpa as usize, |pa| {
+            let pa_u64 = pa as u64;
+            if pa_u64 == 0 {
+                return core::ptr::null();
+            }
+            if !pa_u64.is_multiple_of(PAGE_SIZE as u64)
+                || pa_u64
+                    .checked_add(PAGE_SIZE as u64)
+                    .is_none_or(|end| end > IDENTITY_MAP_LIMIT)
+            {
+                table_oob = true;
+                return core::ptr::null();
+            }
+            walked.record(pa_u64);
+            map_phys::<u64>(pa).cast_const()
+        })
+    };
+    if walked.overflowed() {
+        return Err(DualMapStatus::AliasConflict);
+    }
+    if table_oob {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    if hpa == 0 {
+        return Err(DualMapStatus::TranslationFailed);
+    }
+    if (hpa & (PAGE_MASK as u64)) != 0
+        || hpa
+            .checked_add(PAGE_SIZE as u64)
+            .is_none_or(|end| end > IDENTITY_MAP_LIMIT)
+    {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    Ok(hpa)
+}
+
+/// Walks `guest_cr3` (ordinary 4-level paging) through `slat_cr3` for a 4 KiB-aligned canonical
+/// `va`, recording every visited guest page-table HPA **and** every visited SLAT table HPA into
+/// `walked`, and returning the resolved 4 KiB-aligned leaf GPA (`< PHYS_48_LIMIT`).
+///
+/// # Safety
+/// Same SLAT and guest page-table preconditions as [`translate_va_with_slat_bounded`].
+#[inline]
+pub unsafe fn translate_va_with_slat_bounded_recording(
+    guest_cr3: Cr3,
+    slat_cr3: Cr3,
+    va: u64,
+    walked: &mut WalkedTableSet,
+) -> Result<PhysAddr, DualMapStatus> {
+    if va == 0 || (va & (PAGE_MASK as u64)) != 0 || !is_valid_va_range(va, PAGE_SIZE as u64) {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    if shared::hypercall::normalize_cr3(guest_cr3.raw()) == 0 {
+        return Err(DualMapStatus::TranslationFailed);
+    }
+    let mut inner_err: Option<DualMapStatus> = None;
+    // SAFETY: Every guest table GPA is translated through `translate_slat_bounded_recording`,
+    // which bounds all SLAT and guest table HPAs to `(0, IDENTITY_MAP_LIMIT)` before returning a
+    // non-null pointer to `translate_va_with`.
+    let gpa = unsafe {
+        translate_va_with(guest_cr3, va as usize, |table_gpa| {
+            // SAFETY: Forwarded SLAT table invariants from caller.
+            match translate_slat_bounded_recording(slat_cr3, table_gpa as u64, walked) {
+                Ok(table_hpa) => {
+                    walked.record(table_hpa);
+                    map_phys::<u64>(table_hpa as usize).cast_const()
+                }
+                Err(status) => {
+                    if inner_err.is_none() {
+                        inner_err = Some(status);
+                    }
+                    core::ptr::null()
+                }
+            }
+        })
+    };
+    if walked.overflowed() {
+        return Err(DualMapStatus::AliasConflict);
+    }
+    if let Some(status) = inner_err {
+        return Err(status);
+    }
+    if gpa == 0 {
+        return Err(DualMapStatus::TranslationFailed);
+    }
+    if (gpa & (PAGE_MASK as u64)) != 0 || gpa >= PHYS_48_LIMIT {
+        return Err(DualMapStatus::InvalidAddress);
+    }
+    Ok(gpa)
+}
+
 /// Maps a 4 KiB-aligned host physical page-table address strictly within `(0, IDENTITY_MAP_LIMIT)`,
 /// returning null (stopping the walk before dereference) for physical address `0`, unaligned
 /// addresses, or any 4 KiB page reaching or exceeding 512 GiB.
@@ -929,6 +1184,41 @@ impl<'a> PhysMemGuard<'a> {
         match self.ram_ranges {
             Some(ram) => is_covered_by_ram(ram, pa, len),
             None => true,
+        }
+    }
+
+    /// Returns `true` iff a platform usable-RAM allow-list is configured (`Some(ram)`) and
+    /// contains at least one non-empty range.
+    #[must_use]
+    #[inline]
+    pub const fn has_usable_ram(&self) -> bool {
+        match self.ram_ranges {
+            Some(ram) => has_any_nonempty_range(ram),
+            None => false,
+        }
+    }
+
+    /// Strict RAM-only physical-range check for SLAT dual-backing (`HcType::DualMapSet`).
+    ///
+    /// Unlike [`Self::is_phys_range_allowed`], fails closed when `ram_ranges` is `None` (no
+    /// platform RAM map configured) or empty. Requires `pa != 0`, `len != 0`, non-overflowing
+    /// `[pa, pa + len) <= IDENTITY_MAP_LIMIT` (`< 512 GiB`), disjoint from `heap_range` and
+    /// `boot_img` (before wipe), and completely covered by usable RAM in `ram_ranges`.
+    #[must_use]
+    #[inline]
+    pub const fn is_phys_range_allowed_strict_ram(&self, pa: u64, len: u64) -> bool {
+        if pa == 0 || len == 0 {
+            return false;
+        }
+        let Some(end) = pa.checked_add(len) else {
+            return false;
+        };
+        if end > IDENTITY_MAP_LIMIT || self.overlaps_protected(pa, len) {
+            return false;
+        }
+        match self.ram_ranges {
+            Some(ram) => is_covered_by_ram(ram, pa, len),
+            None => false,
         }
     }
 }
@@ -1983,6 +2273,77 @@ const _: () = {
     assert!(protected.overlaps(0x11_FFFF, 1));
     assert!(protected.overlaps(0x11_FFFF, 2));
     assert!(!protected.overlaps(0x12_0000, 0x1000));
+
+    // Pin `validate_dual_map_request`, `validate_dual_map_remove_gpa`, `WalkedTableSet` size,
+    // and strict RAM-only `PhysMemGuard::is_phys_range_allowed_strict_ram`.
+    assert!(core::mem::size_of::<WalkedTableSet>() <= 544);
+    let dm_valid_gpa = DualMapRequest {
+        target_gpa: 0x0010_0000,
+        backing_a: 0x0020_0000,
+        backing_b: 0x0030_0000,
+        flags: 0,
+        reserved: 0,
+    };
+    assert!(validate_dual_map_request(dm_valid_gpa).is_ok());
+    let dm_bad_flags = DualMapRequest {
+        flags: 1 << 3,
+        ..dm_valid_gpa
+    };
+    assert!(matches!(
+        validate_dual_map_request(dm_bad_flags),
+        Err(DualMapStatus::InvalidFlags)
+    ));
+    let dm_bad_reserved = DualMapRequest {
+        reserved: 1,
+        ..dm_valid_gpa
+    };
+    assert!(matches!(
+        validate_dual_map_request(dm_bad_reserved),
+        Err(DualMapStatus::InvalidFlags)
+    ));
+    let dm_unaligned_target = DualMapRequest {
+        target_gpa: 0x0010_0001,
+        ..dm_valid_gpa
+    };
+    assert!(matches!(
+        validate_dual_map_request(dm_unaligned_target),
+        Err(DualMapStatus::InvalidAddress)
+    ));
+    let dm_oob_target = DualMapRequest {
+        target_gpa: PHYS_48_LIMIT,
+        ..dm_valid_gpa
+    };
+    assert!(matches!(
+        validate_dual_map_request(dm_oob_target),
+        Err(DualMapStatus::InvalidAddress)
+    ));
+    let dm_valid_va = DualMapRequest {
+        target_gpa: 0x0010_0000,
+        backing_a: 0x0000_7FF6_0010_0000,
+        backing_b: 0xFFFF_F800_0010_0000,
+        flags: DUAL_MAP_FLAG_BACKING_VA,
+        reserved: 0,
+    };
+    assert!(validate_dual_map_request(dm_valid_va).is_ok());
+    let dm_noncanon_va = DualMapRequest {
+        backing_a: 0x0000_8000_0000_0000,
+        ..dm_valid_va
+    };
+    assert!(matches!(
+        validate_dual_map_request(dm_noncanon_va),
+        Err(DualMapStatus::InvalidAddress)
+    ));
+    assert!(validate_dual_map_remove_gpa(0x0010_0000).is_ok());
+    assert!(matches!(
+        validate_dual_map_remove_gpa(0x0010_0001),
+        Err(DualMapStatus::InvalidAddress)
+    ));
+    assert!(matches!(
+        validate_dual_map_remove_gpa(PHYS_48_LIMIT),
+        Err(DualMapStatus::InvalidAddress)
+    ));
+    assert!(!PhysMemGuard::UNRESTRICTED.has_usable_ram());
+    assert!(!PhysMemGuard::UNRESTRICTED.is_phys_range_allowed_strict_ram(0x10_0000, 0x1000));
     assert!(protected.overlaps(0x00_0000, 0x20_0000));
     assert!(protected.overlaps(u64::MAX, 2));
     assert!(!PhysGuardRange::EMPTY.overlaps(0x10_0000, 0x1000));

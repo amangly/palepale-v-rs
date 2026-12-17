@@ -84,9 +84,10 @@ $env:TMP = (Resolve-Path target\user-test-tmp).Path
 $env:TEMP = $env:TMP
 
 # Full workspace & crate suites (verified counts from latest runs in comments)
-cargo test-host                                                             # 470 (shared 14, ia32 8, usermode 338 lib / 16 bin / 10 hook_encode / 16 util_file, apic 25+22 doc, pe 21)
-cargo test-hva-intel                                                        # 316
-cargo test-hva-amd                                                          # 315
+cargo test-host                                                             # 520 (shared 17, ia32 8, usermode 379 lib / 16 bin / 10 hook_encode / 16 util_file, apic 25+22 doc, pe 27)
+cargo test -p pe --features alloc                                           # 28
+cargo test-hva-intel                                                        # 321
+cargo test-hva-amd                                                          # 320
 cargo test -p uefi-boot --lib                                               # 176
 cargo test -p uefi-boot --lib --features standalone-boot
 cargo test -p uefi-boot --lib --features ib-payload
@@ -95,8 +96,9 @@ cargo test --manifest-path tools/hyperv-rs-loader/Cargo.toml                # lo
 cargo test --manifest-path tools/hyperv-rs-loader/loader-gui/Cargo.toml     # 102
 cargo test --manifest-path secure-chain/host/Cargo.toml
 
-# Targeted runs for per-boot auth, KVA Shadow split-CR3, hidden-heap shadows, SLAT/TLB/shootdown, lock/NMI hardening, multi-hook, session, lifecycle & GUI Session page
+# Targeted runs for per-boot auth, KVA Shadow split-CR3, hidden-heap shadows, SLAT/TLB/shootdown, dual-backing experiment, lock/NMI hardening, multi-hook, PE/in-process image loader, session, lifecycle & GUI Session page
 cargo test -p shared
+cargo test -p pe --features alloc
 cargo test -p uefi-boot --lib -- efi::boot:: efi::boot_key:: mem::ram_map:: hyperv::
 cargo test -p hyperv-attachment --lib --no-default-features --features intel -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs:: sync::rw_spin_lock:: intr::nmi::
 cargo test -p hyperv-attachment --lib --no-default-features --features amd -- mem::guest:: vmexit:: slat:: arch:: vcpu:: logs:: sync::rw_spin_lock:: intr::nmi::
@@ -134,15 +136,16 @@ Verify after release builds:
 5. **`dist/` bundle (`v0.1.0`) & `loader-gui.exe` self-check:** Verify every staged file hash against `dist\SHA256SUMS.txt` (`13/13`) and run the embedded bundle self-check (expecting `Summary: 9/9 embedded artifacts verified`, exit `0`; redirect stdout when invoking GUI-subsystem `loader-gui.exe` non-interactively):
 
 ```powershell
-# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes verified from dist\SHA256SUMS.txt;
-# transient kernel-read reliability rebuild is host-tested only, pending hardware deployment;
+# Rebuilt v0.1.0 dist artifacts (SHA-256 prefixes verified from dist\SHA256SUMS.txt 13/13;
+# latest rebuild with PE extensions, in-process image loader, and dual-backing experiment is
+# host-tested only, hardware deployment pending;
 # previous freeze-fix Intel non-KVA build b500e8b2... was hardware-verified via neon295):
-#   uefi-boot-ib-payload.efi   56,320 B   2aa6dcea6cc3... (unchanged)
-#   uefi-boot-standalone.efi   54,784 B   524df38b9486... (unchanged)
-#   hyperv-attachment.dll      44,544 B   64fe51b9bb2d...
-#   hyperv-attachment.amd.dll  44,032 B   971dc10f3f87...
-#   palepale-v-rs.exe       2,022,912 B   cd7fd2cb2831...
-#   loader-gui.exe         18,614,784 B   92e8af26953e... (v0.1.0; 102 tests; embeds all 9 companions matching dist/)
+#   uefi-boot-ib-payload.efi   56,832 B   7bff406d3948...
+#   uefi-boot-standalone.efi   54,784 B   a2e4340b6574...
+#   hyperv-attachment.dll      54,784 B   de59231404b6...
+#   hyperv-attachment.amd.dll  54,272 B   83fdbb37d35f...
+#   palepale-v-rs.exe       2,120,192 B   2d2e3d96833c...
+#   loader-gui.exe         18,733,056 B   d23fc9090c2b... (v0.1.0; 102 tests; embeds all 9 companions matching dist/)
 #   jonas_dxe_rust.efi         37,376 B   2fe142c48ebd... (unchanged)
 
 .\dist\loader-gui.exe self-check          # add --json for structured output
@@ -159,7 +162,7 @@ Preview plans read-only before any mutating step (`.\dist\loader-gui.exe detect`
 - **Non-TPM Phase H chain under OVMF:** `scripts/qemu-p5-vm.ps1`
 - **WSL2 + `swtpm` + OVMF PCR0–7 replay comparison:** `scripts/qemu-pcr-vm.ps1`
 - **Real-Windows VM acceptance checkpoints (`CP-0`..`CP-6`):** Clean Secure-Boot-ON baseline (`--check` fails closed with exit `1` on missing `PalePaleHcKey` or `2` on probe failure), MOK enroll + TCG flip, Windows + Hyper-V desktop (`HypervisorPresent=True`, `SecureBoot=True`, `TpmReady=True`), live sequential controller probe (read-only volatile `PalePaleHcKey` + `BindSession` + `--check == 0x1337` + `UnbindSession` -> `--diagnose` reporting `user CR3`, `KvaShadowEnabled` via `NtQuerySystemInformation(196)`, and `kernel CR3` via `HcType::KernelCr3 = 17`; split-CR3 capture still `NOT RUN` on KVA-Shadow-enabled hardware), restore/cleanup + dedicated Boot-3, and baseline-identical PCR0–7 replay.
-- **Physical-hardware smoke checklist & operational caveat:** After deploying via `Setup` + reboot (the previous freeze-fix Intel non-KVA build `b500e8b2...` / `8cd17588...` / `2897a375...` with `uefi-boot-ib-payload.efi` `2aa6dcea...` was hardware-verified via `neon295`, following the earlier pre-freeze-fix baseline `0775cb25...` / `dda9a1a4...`, with a one-off `cr3_resolve_failed` not reproduced across `0/20` `--diagnose` and `0/15` `lclaunch`; the current transient kernel-read reliability `dist/` build `64fe51b9...` / `971dc10f...` / `cd7fd2cb...` / `92e8af26...` is host-tested only and pending hardware deployment, AMD hardware and KVA-Shadow-enabled systems remain `NOT RUN` on physical hardware, and the interactive GPUI Session page in `loader-gui.exe` requires manual check), verify: (1) `\ib-hva.dll` deleted after boot, (2) consecutive `.\dist\palepale-v-rs.exe --check` runs (exit `0`, `0x1337`), (3) `--diagnose`, (4) `notepad` session (`sopen`/`smod`/`sread`/`salloc`/`swrite`/`sfree`/`sclose`), (5) lifecycle (`lcprocs`, `--dry-run`, `lclaunch`, `lcload --ready-timeout` / `--no-ready-wait`, `lcevents`, `lcteardown`), and (6) `akh`/`rkh` smoke on a target with `gva` offset `<= 0xFF0` (`>= 16` bytes from page end, checking `hfpc` recovery; interactive startup leaves `HookArena` uninitialized until the first `akh`, which requires a genuine discardable uninitialized executable `Pad` section such as `Pad2` on current `ntoskrnl.exe`). Always exit `palepale-v-rs.exe` gracefully; killing a helper with `TerminateProcess` after hooks are installed bypasses `SetConsoleCtrlHandler` and leaves active Ring -1 shadow hooks orphaned until cleared via a raw `HookRemove` hypercall or reboot.
+- **Physical-hardware smoke checklist & operational caveat:** After deploying via `Setup` + reboot (the previous freeze-fix Intel non-KVA build `b500e8b2...` / `8cd17588...` / `2897a375...` with `uefi-boot-ib-payload.efi` `2aa6dcea...` was hardware-verified via `neon295`, following the earlier pre-freeze-fix baseline `0775cb25...` / `dda9a1a4...`, with a one-off `cr3_resolve_failed` not reproduced across `0/20` `--diagnose` and `0/15` `lclaunch`; the current `dist/` build `de592314...` / `83fdbb37...` / `2d2e3d96...` / `7bff406d...` / `a2e4340b...` / `d23fc909...` carrying transient kernel-read reliability fixes, the in-process image loader `smap`/`sunmap`, and the `DualMapSet`/`DualMapRemove` second-level translation dual-backing experiment is host-tested only and pending hardware deployment, AMD hardware and KVA-Shadow-enabled systems remain `NOT RUN` on physical hardware, and the interactive GPUI Session page in `loader-gui.exe` requires manual check), verify: (1) `\ib-hva.dll` deleted after boot, (2) consecutive `.\dist\palepale-v-rs.exe --check` runs (exit `0`, `0x1337`), (3) `--diagnose`, (4) `notepad` session (`sopen`/`smod`/`sread`/`salloc`/`swrite`/`sfree`/`smap`/`sunmap`/`slist mapped`/`sclose`), (5) lifecycle (`lcprocs`, `--dry-run`, `lclaunch`, `lcload --ready-timeout` / `--no-ready-wait`, `lcevents`, `lcteardown`), and (6) `akh`/`rkh` smoke on a target with `gva` offset `<= 0xFF0` (`>= 16` bytes from page end, checking `hfpc` recovery; interactive startup leaves `HookArena` uninitialized until the first `akh`, which requires a genuine discardable uninitialized executable `Pad` section such as `Pad2` on current `ntoskrnl.exe`). Always exit `palepale-v-rs.exe` gracefully; killing a helper with `TerminateProcess` after hooks are installed bypasses `SetConsoleCtrlHandler` and leaves active Ring -1 shadow hooks orphaned until cleared via a raw `HookRemove` hypercall or reboot.
 
 ---
 

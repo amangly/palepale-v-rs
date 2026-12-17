@@ -44,6 +44,80 @@ pub struct ExportBytesInfo<'a> {
     pub rva: u32,
 }
 
+/// Resolved information for a PE export looked up directly by ordinal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOrdinalInfo {
+    /// `true` if `rva` falls within `[dir.virtual_address, dir.virtual_address + dir.size)`.
+    pub forwarded: bool,
+    /// Export ordinal number.
+    pub ordinal: u16,
+    /// Target RVA from `AddressOfFunctions[ordinal - base]`, or forwarder string RVA when
+    /// `forwarded` is `true`.
+    pub rva: u32,
+}
+
+/// Looks up a PE export directly by 16-bit `ordinal` in `AddressOfFunctions[ordinal - base]`.
+///
+/// Supports ordinal-only export tables (`number_of_names == 0`, zero name/ordinal-name table RVAs).
+/// Returns `None` if the export directory or export address table is absent/out-of-bounds, if
+/// `ordinal < base`, if `ordinal - base >= number_of_functions`, or if the EAT slot RVA is `0`
+/// (unused sparse ordinal slot).
+pub(crate) fn find_export_by_ordinal(
+    image: &[u8],
+    dir: DataDirectory,
+    ordinal: u16,
+) -> Option<ExportOrdinalInfo> {
+    if !dir.used() {
+        return None;
+    }
+
+    let dir_start = usize::try_from(dir.virtual_address).ok()?;
+    let dir_size = usize::try_from(dir.size).ok()?;
+    if dir_size < size_of::<ExportDirectory>() {
+        return None;
+    }
+    let dir_end = dir_start.checked_add(dir_size)?;
+    if dir_end > image.len() {
+        return None;
+    }
+
+    let exp_dir = read_pod::<ExportDirectory>(image, dir_start)?;
+    if exp_dir.number_of_functions == 0 || exp_dir.address_of_functions == 0 {
+        return None;
+    }
+
+    let funcs_rva = usize::try_from(exp_dir.address_of_functions).ok()?;
+    let funcs_len = usize::try_from(exp_dir.number_of_functions)
+        .ok()?
+        .checked_mul(size_of::<u32>())?;
+    if funcs_rva.checked_add(funcs_len)? > image.len() {
+        return None;
+    }
+
+    let func_index = u32::from(ordinal).checked_sub(exp_dir.base)?;
+    if func_index >= exp_dir.number_of_functions {
+        return None;
+    }
+
+    let func_off = usize::try_from(func_index)
+        .ok()?
+        .checked_mul(size_of::<u32>())
+        .and_then(|d| funcs_rva.checked_add(d))?;
+    let rva = read_u32_le(image, func_off)?;
+    if rva == 0 {
+        return None;
+    }
+
+    let dir_end_u64 = u64::from(dir.virtual_address) + u64::from(dir.size);
+    let forwarded = rva >= dir.virtual_address && u64::from(rva) < dir_end_u64;
+
+    Some(ExportOrdinalInfo {
+        forwarded,
+        ordinal,
+        rva,
+    })
+}
+
 /// Bounds-checked, unaligned-safe iterator over named PE exports with exact raw name bytes.
 ///
 /// Mirrors `vendor/pe`'s `image::exports()`: walks `AddressOfNames` / `AddressOfNameOrdinals`,

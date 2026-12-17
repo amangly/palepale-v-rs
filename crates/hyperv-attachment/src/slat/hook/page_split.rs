@@ -1020,6 +1020,7 @@ mod tests {
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );
@@ -1185,6 +1186,7 @@ mod tests {
                         original_hpa: 0x30_0000,
                         shadow_hpa: 0x40_0000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );
@@ -1283,24 +1285,28 @@ mod tests {
                     original_hpa: 0x1000,
                     shadow_hpa: 0x2000,
                     shadow_owned: false,
+                    ..HookInfo::default()
                 };
                 let e_zero_unaligned = HookInfo {
                     gpa: 0x0ABC,
                     original_hpa: 0x3000,
                     shadow_hpa: 0x4000,
                     shadow_owned: false,
+                    ..HookInfo::default()
                 };
                 let e_dup_1 = HookInfo {
                     gpa: hooked_gpa | 0x0123,
                     original_hpa: 0x5000,
                     shadow_hpa: 0x6000,
                     shadow_owned: false,
+                    ..HookInfo::default()
                 };
                 let e_dup_2 = HookInfo {
                     gpa: hooked_gpa | 0x0FFF,
                     original_hpa: 0x7000,
                     shadow_hpa: 0x8000,
                     shadow_owned: false,
+                    ..HookInfo::default()
                 };
 
                 let mut state = HookState::new();
@@ -1819,6 +1825,7 @@ mod tests {
                         original_hpa: 0x90_0000,
                         shadow_hpa: 0xA0_0000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );
@@ -1932,6 +1939,7 @@ mod tests {
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );
@@ -2538,6 +2546,7 @@ mod tests {
                             original_hpa: 0x1000,
                             shadow_hpa: 0x2000,
                             shadow_owned: false,
+                            ..HookInfo::default()
                         }),
                         Ok(())
                     );
@@ -2606,6 +2615,7 @@ mod tests {
                         original_hpa: 0x10_0000,
                         shadow_hpa: 0x20_0000,
                         shadow_owned: false,
+                        ..HookInfo::default()
                     }),
                     Ok(())
                 );

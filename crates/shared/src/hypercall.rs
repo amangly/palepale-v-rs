@@ -113,6 +113,8 @@ pub enum HcType {
     BindSession = 15,
     UnbindSession = 16,
     KernelCr3 = 17,
+    DualMapSet = 18,
+    DualMapRemove = 19,
 }
 
 impl HcType {
@@ -136,6 +138,8 @@ impl HcType {
             15 => Some(Self::BindSession),
             16 => Some(Self::UnbindSession),
             17 => Some(Self::KernelCr3),
+            18 => Some(Self::DualMapSet),
+            19 => Some(Self::DualMapRemove),
             _ => None,
         }
     }
@@ -399,6 +403,173 @@ impl MemOpResponse {
     }
 }
 
+/// Request flag for `HcType::DualMapSet` (`18`) selecting guest virtual-address mode
+/// (translated via the calling vCPU's `CR3`) for `backing_a` and `backing_b` instead of GPA mode.
+pub const DUAL_MAP_FLAG_BACKING_VA: u64 = 1 << 0;
+/// Request flag for `HcType::DualMapSet` (`18`) permitting `backing_a`'s resolved HPA to equal
+/// the target GPA's original HPA (`A == original_hpa`).
+pub const DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG: u64 = 1 << 1;
+/// Request flag for `HcType::DualMapSet` (`18`) mapping the `SHADOW` leaf for `backing_b` as
+/// `RX` (read + execute, non-writable) instead of the default `RWX`.
+pub const DUAL_MAP_FLAG_SHADOW_RX: u64 = 1 << 2;
+/// Bitmask of all defined [`DualMapRequest::flags`] bits.
+pub const DUAL_MAP_FLAG_MASK: u64 =
+    DUAL_MAP_FLAG_BACKING_VA | DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG | DUAL_MAP_FLAG_SHADOW_RX;
+
+/// Bitmask extracting the 16-bit [`DualMapStatus`] field from [`DualMapResponse`] (`bits [15:0]`).
+pub const DUAL_MAP_RESP_STATUS_MASK: u64 = 0xFFFF;
+/// Bit 16 set in [`DualMapResponse`] when the post-mutation cross-vCPU SLAT shootdown was
+/// acknowledged by every active vCPU within the bounded quiesce wait.
+pub const DUAL_MAP_RESP_QUIESCED_BIT: u64 = 1 << 16;
+/// Bit 31 set by the hypervisor in [`DualMapResponse`] to distinguish handled responses from
+/// raw `CPUID` leaf 0.
+pub const DUAL_MAP_RESP_ACK_BIT: u64 = 1 << 31;
+/// Bit shift of the 32-bit shootdown `epoch` field in [`DualMapResponse`] (`bits [63:32]`).
+pub const DUAL_MAP_RESP_EPOCH_SHIFT: u32 = 32;
+
+/// Register argument payload for `HcType::DualMapSet` (`18`) (`args[0..5]` / `rdx..r11`).
+///
+/// Maps `target_gpa` (4 KiB-aligned `< 2^48`) to backing HPA `A` (`backing_a`, RW/NX) in the
+/// `HYPERV` SLAT root and backing HPA `B` (`backing_b`, RWX or RX) in the `SHADOW` SLAT root.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DualMapRequest {
+    pub target_gpa: u64,
+    pub backing_a: u64,
+    pub backing_b: u64,
+    pub flags: u64,
+    pub reserved: u64,
+}
+
+impl DualMapRequest {
+    pub const fn to_args(self) -> [u64; 5] {
+        [
+            self.target_gpa,
+            self.backing_a,
+            self.backing_b,
+            self.flags,
+            self.reserved,
+        ]
+    }
+
+    pub const fn from_args(args: [u64; 5]) -> Self {
+        Self {
+            target_gpa: args[0],
+            backing_a: args[1],
+            backing_b: args[2],
+            flags: args[3],
+            reserved: args[4],
+        }
+    }
+}
+
+/// Status code returned in bits `[15:0]` of [`DualMapResponse`].
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualMapStatus {
+    Ok = 0,
+    InvalidFlags = 1,
+    InvalidAddress = 2,
+    TranslationFailed = 3,
+    GuardRejected = 4,
+    AliasConflict = 5,
+    AlreadyMapped = 6,
+    NotFound = 7,
+    OutOfMemory = 8,
+}
+
+impl DualMapStatus {
+    pub const fn from_raw(value: u16) -> Option<Self> {
+        match value {
+            0 => Some(Self::Ok),
+            1 => Some(Self::InvalidFlags),
+            2 => Some(Self::InvalidAddress),
+            3 => Some(Self::TranslationFailed),
+            4 => Some(Self::GuardRejected),
+            5 => Some(Self::AliasConflict),
+            6 => Some(Self::AlreadyMapped),
+            7 => Some(Self::NotFound),
+            8 => Some(Self::OutOfMemory),
+            _ => None,
+        }
+    }
+}
+
+impl TryFrom<u16> for DualMapStatus {
+    type Error = u16;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_raw(value).ok_or(value)
+    }
+}
+
+/// Packed 64-bit dual-map hypercall response:
+/// - bits `[15:0]`: [`DualMapStatus`]
+/// - bit `16`: `QUIESCED` (every active vCPU acknowledged the shootdown epoch)
+/// - bits `[30:17]`: `0` (reserved)
+/// - bit `31`: hypervisor `ACK` bit
+/// - bits `[63:32]`: 32-bit shootdown `epoch`
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DualMapResponse(pub u64);
+
+impl DualMapResponse {
+    pub const fn new(status: DualMapStatus, quiesced: bool, epoch: u32) -> Self {
+        let quiesced_bit = if quiesced {
+            DUAL_MAP_RESP_QUIESCED_BIT
+        } else {
+            0
+        };
+        Self(
+            ((epoch as u64) << DUAL_MAP_RESP_EPOCH_SHIFT)
+                | DUAL_MAP_RESP_ACK_BIT
+                | quiesced_bit
+                | ((status as u64) & DUAL_MAP_RESP_STATUS_MASK),
+        )
+    }
+
+    pub const fn ok(quiesced: bool, epoch: u32) -> Self {
+        Self::new(DualMapStatus::Ok, quiesced, epoch)
+    }
+
+    pub const fn err(status: DualMapStatus) -> Self {
+        Self::new(status, false, 0)
+    }
+
+    pub const fn from_raw(val: u64) -> Self {
+        Self(val)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub const fn is_acknowledged(self) -> bool {
+        (self.0 & DUAL_MAP_RESP_ACK_BIT) != 0
+    }
+
+    pub const fn is_quiesced(self) -> bool {
+        self.is_acknowledged() && (self.0 & DUAL_MAP_RESP_QUIESCED_BIT) != 0
+    }
+
+    /// Returns the decoded [`DualMapStatus`] when `is_acknowledged()` is `true` and bits `[15:0]`
+    /// hold a known discriminant, or `None` otherwise.
+    pub const fn status(self) -> Option<DualMapStatus> {
+        if !self.is_acknowledged() {
+            return None;
+        }
+        DualMapStatus::from_raw((self.0 & DUAL_MAP_RESP_STATUS_MASK) as u16)
+    }
+
+    pub const fn is_ok(self) -> bool {
+        matches!(self.status(), Some(DualMapStatus::Ok))
+    }
+
+    pub const fn epoch(self) -> u32 {
+        (self.0 >> DUAL_MAP_RESP_EPOCH_SHIFT) as u32
+    }
+}
+
 const _: () = assert!(HYPERCALL_KEY_BITS == 48);
 const _: () = assert!(HYPERCALL_KEY_MASK == ((1u64 << HYPERCALL_KEY_BITS) - 1));
 const _: () = assert!(!is_valid_key_value(0));
@@ -423,6 +594,8 @@ const _: () = assert!(HcType::HookSwapPair as u64 == 14);
 const _: () = assert!(HcType::BindSession as u64 == 15);
 const _: () = assert!(HcType::UnbindSession as u64 == 16);
 const _: () = assert!(HcType::KernelCr3 as u64 == 17);
+const _: () = assert!(HcType::DualMapSet as u64 == 18);
+const _: () = assert!(HcType::DualMapRemove as u64 == 19);
 const _: () = assert!(KERNEL_CR3_FLAG_REFRESH == 1);
 const _: () = assert!(KERNEL_CR3_FLAG_MASK == KERNEL_CR3_FLAG_REFRESH);
 const _: () = assert!(size_of::<HcInfo>() == 8);
@@ -477,6 +650,42 @@ const _: () = assert!(HcMemStatus::InvalidFlags as u16 == 5);
 const _: () = assert!(size_of::<MemOpResponse>() == 8);
 const _: () = assert!(align_of::<MemOpResponse>() == 8);
 
+const _: () = assert!(DUAL_MAP_FLAG_BACKING_VA == (1u64 << 0));
+const _: () = assert!(DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG == (1u64 << 1));
+const _: () = assert!(DUAL_MAP_FLAG_SHADOW_RX == (1u64 << 2));
+const _: () = assert!(DUAL_MAP_FLAG_MASK == 0x7);
+const _: () = assert!(DUAL_MAP_RESP_STATUS_MASK == 0xFFFF);
+const _: () = assert!(DUAL_MAP_RESP_QUIESCED_BIT == (1u64 << 16));
+const _: () = assert!(DUAL_MAP_RESP_ACK_BIT == (1u64 << 31));
+const _: () = assert!(DUAL_MAP_RESP_EPOCH_SHIFT == 32);
+const _: () = assert!((DUAL_MAP_RESP_STATUS_MASK & DUAL_MAP_RESP_QUIESCED_BIT) == 0);
+const _: () = assert!((DUAL_MAP_RESP_STATUS_MASK & DUAL_MAP_RESP_ACK_BIT) == 0);
+const _: () = assert!((DUAL_MAP_RESP_QUIESCED_BIT & DUAL_MAP_RESP_ACK_BIT) == 0);
+const _: () = assert!((DUAL_MAP_RESP_ACK_BIT >> DUAL_MAP_RESP_EPOCH_SHIFT) == 0);
+
+const _: () = assert!(size_of::<DualMapRequest>() == 40);
+const _: () = assert!(align_of::<DualMapRequest>() == 8);
+const _: () = assert!(offset_of!(DualMapRequest, target_gpa) == 0);
+const _: () = assert!(offset_of!(DualMapRequest, backing_a) == 8);
+const _: () = assert!(offset_of!(DualMapRequest, backing_b) == 16);
+const _: () = assert!(offset_of!(DualMapRequest, flags) == 24);
+const _: () = assert!(offset_of!(DualMapRequest, reserved) == 32);
+
+const _: () = assert!(size_of::<DualMapStatus>() == 2);
+const _: () = assert!(align_of::<DualMapStatus>() == 2);
+const _: () = assert!(DualMapStatus::Ok as u16 == 0);
+const _: () = assert!(DualMapStatus::InvalidFlags as u16 == 1);
+const _: () = assert!(DualMapStatus::InvalidAddress as u16 == 2);
+const _: () = assert!(DualMapStatus::TranslationFailed as u16 == 3);
+const _: () = assert!(DualMapStatus::GuardRejected as u16 == 4);
+const _: () = assert!(DualMapStatus::AliasConflict as u16 == 5);
+const _: () = assert!(DualMapStatus::AlreadyMapped as u16 == 6);
+const _: () = assert!(DualMapStatus::NotFound as u16 == 7);
+const _: () = assert!(DualMapStatus::OutOfMemory as u16 == 8);
+
+const _: () = assert!(size_of::<DualMapResponse>() == 8);
+const _: () = assert!(align_of::<DualMapResponse>() == 8);
+
 const _: () = {
     const SAMPLE_KEY: u64 = 0xA1B2_C3D4_E5F6;
     assert!(is_valid_key_value(SAMPLE_KEY));
@@ -512,6 +721,14 @@ const _: () = {
     let info_kcr3 = HcInfo::new(HcType::KernelCr3, SAMPLE_KEY);
     assert!(info_kcr3.matches_key(SAMPLE_KEY));
     assert!(matches!(info_kcr3.hc_type(), Some(HcType::KernelCr3)));
+
+    let info_dm_set = HcInfo::new(HcType::DualMapSet, SAMPLE_KEY);
+    assert!(info_dm_set.matches_key(SAMPLE_KEY));
+    assert!(matches!(info_dm_set.hc_type(), Some(HcType::DualMapSet)));
+
+    let info_dm_rm = HcInfo::new(HcType::DualMapRemove, SAMPLE_KEY);
+    assert!(info_dm_rm.matches_key(SAMPLE_KEY));
+    assert!(matches!(info_dm_rm.hc_type(), Some(HcType::DualMapRemove)));
 
     let req = MemOpRequest {
         target_cr3: 0x1000,
@@ -572,6 +789,46 @@ const _: () = {
     assert!(prt.target1_gpa == 0x0000_0001_0000_1000);
     assert!(prt.staging1_va == 0x0000_7FF6_0003_0000);
     assert!(prt.staging_len == HOOK_SHADOW_PAGE_SIZE);
+
+    let dm_req = DualMapRequest {
+        target_gpa: 0x0000_0001_0000_0000,
+        backing_a: 0x0000_0002_0000_0000,
+        backing_b: 0x0000_0003_0000_0000,
+        flags: DUAL_MAP_FLAG_BACKING_VA | DUAL_MAP_FLAG_SHADOW_RX,
+        reserved: 0,
+    };
+    let dm_rt = DualMapRequest::from_args(dm_req.to_args());
+    assert!(dm_rt.target_gpa == 0x0000_0001_0000_0000);
+    assert!(dm_rt.backing_a == 0x0000_0002_0000_0000);
+    assert!(dm_rt.backing_b == 0x0000_0003_0000_0000);
+    assert!(dm_rt.flags == (DUAL_MAP_FLAG_BACKING_VA | DUAL_MAP_FLAG_SHADOW_RX));
+    assert!(dm_rt.reserved == 0);
+
+    let dm_ok = DualMapResponse::ok(true, 42);
+    assert!(dm_ok.is_acknowledged());
+    assert!(dm_ok.is_quiesced());
+    assert!(dm_ok.is_ok());
+    assert!(matches!(dm_ok.status(), Some(DualMapStatus::Ok)));
+    assert!(dm_ok.epoch() == 42);
+    assert!(
+        dm_ok.raw()
+            == ((42u64 << DUAL_MAP_RESP_EPOCH_SHIFT)
+                | DUAL_MAP_RESP_ACK_BIT
+                | DUAL_MAP_RESP_QUIESCED_BIT)
+    );
+
+    let dm_err = DualMapResponse::err(DualMapStatus::AliasConflict);
+    assert!(dm_err.is_acknowledged());
+    assert!(!dm_err.is_quiesced());
+    assert!(!dm_err.is_ok());
+    assert!(matches!(dm_err.status(), Some(DualMapStatus::AliasConflict)));
+    assert!(dm_err.epoch() == 0);
+
+    let dm_unacked = DualMapResponse::from_raw(0x20);
+    assert!(!dm_unacked.is_acknowledged());
+    assert!(!dm_unacked.is_quiesced());
+    assert!(!dm_unacked.is_ok());
+    assert!(dm_unacked.status().is_none());
 };
 
 #[cfg(test)]
@@ -649,6 +906,31 @@ mod tests {
         assert_eq!(offset_of!(HookSwapPairRequest, target1_gpa), 16);
         assert_eq!(offset_of!(HookSwapPairRequest, staging1_va), 24);
         assert_eq!(offset_of!(HookSwapPairRequest, staging_len), 32);
+
+        assert_eq!(DUAL_MAP_FLAG_BACKING_VA, 1 << 0);
+        assert_eq!(DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG, 1 << 1);
+        assert_eq!(DUAL_MAP_FLAG_SHADOW_RX, 1 << 2);
+        assert_eq!(
+            DUAL_MAP_FLAG_MASK,
+            DUAL_MAP_FLAG_BACKING_VA | DUAL_MAP_FLAG_ALLOW_A_EQ_ORIG | DUAL_MAP_FLAG_SHADOW_RX
+        );
+        assert_eq!(DUAL_MAP_RESP_STATUS_MASK, 0xFFFF);
+        assert_eq!(DUAL_MAP_RESP_QUIESCED_BIT, 1 << 16);
+        assert_eq!(DUAL_MAP_RESP_ACK_BIT, 1 << 31);
+        assert_eq!(DUAL_MAP_RESP_EPOCH_SHIFT, 32);
+
+        assert_eq!(size_of::<DualMapRequest>(), 40);
+        assert_eq!(align_of::<DualMapRequest>(), 8);
+        assert_eq!(offset_of!(DualMapRequest, target_gpa), 0);
+        assert_eq!(offset_of!(DualMapRequest, backing_a), 8);
+        assert_eq!(offset_of!(DualMapRequest, backing_b), 16);
+        assert_eq!(offset_of!(DualMapRequest, flags), 24);
+        assert_eq!(offset_of!(DualMapRequest, reserved), 32);
+
+        assert_eq!(size_of::<DualMapStatus>(), 2);
+        assert_eq!(align_of::<DualMapStatus>(), 2);
+        assert_eq!(size_of::<DualMapResponse>(), 8);
+        assert_eq!(align_of::<DualMapResponse>(), 8);
     }
 
     #[test]
@@ -727,6 +1009,8 @@ mod tests {
             (15, HcType::BindSession),
             (16, HcType::UnbindSession),
             (17, HcType::KernelCr3),
+            (18, HcType::DualMapSet),
+            (19, HcType::DualMapRemove),
         ];
 
         for (raw, expected) in all {
@@ -735,8 +1019,8 @@ mod tests {
             assert_eq!(HcType::try_from(raw), Ok(expected));
         }
 
-        assert_eq!(HcType::from_raw(18), None);
-        assert_eq!(HcType::try_from(18), Err(18));
+        assert_eq!(HcType::from_raw(20), None);
+        assert_eq!(HcType::try_from(20), Err(20));
         assert_eq!(HcType::try_from(0xFFFF), Err(0xFFFF));
         assert_eq!(HcType::try_from(u64::MAX), Err(u64::MAX));
     }
@@ -766,6 +1050,8 @@ mod tests {
             HcType::BindSession,
             HcType::UnbindSession,
             HcType::KernelCr3,
+            HcType::DualMapSet,
+            HcType::DualMapRemove,
         ] {
             let info = HcInfo::new(hc_type, TEST_KEY);
             assert_eq!(info.hc_type(), Some(hc_type));
@@ -784,7 +1070,7 @@ mod tests {
         assert!(!zero_key.matches_key(0));
         assert!(!zero_key.matches_key(TEST_KEY));
 
-        let invalid_type = HcInfo::from_raw((TEST_KEY << 16) | 18);
+        let invalid_type = HcInfo::from_raw((TEST_KEY << 16) | 20);
         assert_eq!(invalid_type.hc_type(), None);
         assert_eq!(invalid_type.key(), TEST_KEY);
         assert!(invalid_type.matches_key(TEST_KEY));
@@ -945,5 +1231,155 @@ mod tests {
         assert!(!missing_ack.is_acknowledged());
         assert_eq!(missing_ack.status(), None);
         assert_eq!(missing_ack.bytes_transferred(), 4096);
+    }
+
+    #[test]
+    fn dual_map_request_args_round_trip() {
+        assert_eq!(DualMapRequest::default().to_args(), [0; 5]);
+        assert_eq!(
+            DualMapRequest::from_args([0; 5]),
+            DualMapRequest::default()
+        );
+
+        let req = DualMapRequest {
+            target_gpa: 0x0000_0001_2345_6000,
+            backing_a: 0x0000_0002_3456_7000,
+            backing_b: 0x0000_7FF6_ABCD_0000,
+            flags: DUAL_MAP_FLAG_MASK,
+            reserved: 0,
+        };
+        let args = req.to_args();
+        assert_eq!(
+            args,
+            [
+                req.target_gpa,
+                req.backing_a,
+                req.backing_b,
+                req.flags,
+                req.reserved,
+            ]
+        );
+        assert_eq!(DualMapRequest::from_args(args), req);
+    }
+
+    #[test]
+    fn dual_map_status_discriminants_and_try_from() {
+        let all = [
+            (0u16, DualMapStatus::Ok),
+            (1, DualMapStatus::InvalidFlags),
+            (2, DualMapStatus::InvalidAddress),
+            (3, DualMapStatus::TranslationFailed),
+            (4, DualMapStatus::GuardRejected),
+            (5, DualMapStatus::AliasConflict),
+            (6, DualMapStatus::AlreadyMapped),
+            (7, DualMapStatus::NotFound),
+            (8, DualMapStatus::OutOfMemory),
+        ];
+
+        for (raw, expected) in all {
+            assert_eq!(expected as u16, raw);
+            assert_eq!(DualMapStatus::from_raw(raw), Some(expected));
+            assert_eq!(DualMapStatus::try_from(raw), Ok(expected));
+        }
+
+        assert_eq!(DualMapStatus::from_raw(9), None);
+        assert_eq!(DualMapStatus::try_from(9), Err(9));
+        assert_eq!(DualMapStatus::try_from(0x20), Err(0x20));
+        assert_eq!(DualMapStatus::try_from(u16::MAX), Err(u16::MAX));
+    }
+
+    #[test]
+    fn dual_map_response_packing_and_ack_quiesce_bits() {
+        let statuses = [
+            DualMapStatus::Ok,
+            DualMapStatus::InvalidFlags,
+            DualMapStatus::InvalidAddress,
+            DualMapStatus::TranslationFailed,
+            DualMapStatus::GuardRejected,
+            DualMapStatus::AliasConflict,
+            DualMapStatus::AlreadyMapped,
+            DualMapStatus::NotFound,
+            DualMapStatus::OutOfMemory,
+        ];
+        let epochs = [0u32, 1, 42, 0x1234_5678, u32::MAX];
+
+        for status in statuses {
+            for quiesced in [false, true] {
+                for epoch in epochs {
+                    let resp = DualMapResponse::new(status, quiesced, epoch);
+                    let expected_raw = ((epoch as u64) << DUAL_MAP_RESP_EPOCH_SHIFT)
+                        | DUAL_MAP_RESP_ACK_BIT
+                        | if quiesced {
+                            DUAL_MAP_RESP_QUIESCED_BIT
+                        } else {
+                            0
+                        }
+                        | (status as u64);
+
+                    assert_eq!(resp.raw(), expected_raw);
+                    assert_eq!(DualMapResponse::from_raw(expected_raw), resp);
+                    assert_eq!(DualMapResponse(expected_raw), resp);
+                    assert!(resp.is_acknowledged());
+                    assert_eq!(resp.is_quiesced(), quiesced);
+                    assert_eq!(resp.status(), Some(status));
+                    assert_eq!(resp.is_ok(), status == DualMapStatus::Ok);
+                    assert_eq!(resp.epoch(), epoch);
+                    // Reserved bits [30:17] must always be zero.
+                    assert_eq!(resp.raw() & 0x7FFE_0000, 0);
+                }
+            }
+        }
+
+        // Convenience constructors.
+        let ok_q = DualMapResponse::ok(true, 7);
+        assert_eq!(ok_q, DualMapResponse::new(DualMapStatus::Ok, true, 7));
+        assert!(ok_q.is_ok());
+        assert!(ok_q.is_quiesced());
+        assert_eq!(ok_q.epoch(), 7);
+
+        let ok_nq = DualMapResponse::ok(false, 9);
+        assert_eq!(ok_nq, DualMapResponse::new(DualMapStatus::Ok, false, 9));
+        assert!(ok_nq.is_ok());
+        assert!(!ok_nq.is_quiesced());
+        assert_eq!(ok_nq.epoch(), 9);
+
+        let err = DualMapResponse::err(DualMapStatus::GuardRejected);
+        assert_eq!(
+            err,
+            DualMapResponse::new(DualMapStatus::GuardRejected, false, 0)
+        );
+        assert!(err.is_acknowledged());
+        assert!(!err.is_quiesced());
+        assert!(!err.is_ok());
+        assert_eq!(err.status(), Some(DualMapStatus::GuardRejected));
+        assert_eq!(err.epoch(), 0);
+
+        // Acknowledged response with an unknown status discriminant decodes to `None`.
+        let unknown = DualMapResponse::from_raw(DUAL_MAP_RESP_ACK_BIT | 9);
+        assert!(unknown.is_acknowledged());
+        assert!(!unknown.is_quiesced());
+        assert!(!unknown.is_ok());
+        assert_eq!(unknown.status(), None);
+
+        // Raw CPUID leaf-0 style values (bit 31 clear) must never be treated as acknowledged.
+        for cpuid_val in [0x0u64, 0x1, 0x0D, 0x16, 0x20, DUAL_MAP_RESP_QUIESCED_BIT] {
+            let resp = DualMapResponse::from_raw(cpuid_val);
+            assert!(!resp.is_acknowledged());
+            assert!(!resp.is_quiesced());
+            assert!(!resp.is_ok());
+            assert_eq!(resp.status(), None);
+            assert_eq!(resp.epoch(), 0);
+        }
+
+        let missing_ack = DualMapResponse::from_raw(
+            (77u64 << DUAL_MAP_RESP_EPOCH_SHIFT)
+                | DUAL_MAP_RESP_QUIESCED_BIT
+                | (DualMapStatus::Ok as u64),
+        );
+        assert!(!missing_ack.is_acknowledged());
+        assert!(!missing_ack.is_quiesced());
+        assert!(!missing_ack.is_ok());
+        assert_eq!(missing_ack.status(), None);
+        assert_eq!(missing_ack.epoch(), 77);
     }
 }

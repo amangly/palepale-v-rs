@@ -32,8 +32,9 @@ use crate::sys::lifecycle::{
     SharedLifecycleCancel, format_sha256_hex,
 };
 use crate::sys::session::{
-    InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionError, SessionManager, SessionStatus,
-    TargetSession, TeardownReport,
+    InvokeMode, LoadedModuleRecord, MapImageOptions, MappedModuleInfo, RegionSnapshot,
+    SessionError, SessionManager, SessionStatus, TargetSession, TeardownReport, UnmapImageOptions,
+    UnmapTarget,
 };
 
 use self::lifecycle::{
@@ -43,9 +44,10 @@ use self::lifecycle::{
     parse_lclaunch, parse_lcload, parse_lcprocs,
 };
 use self::session::{
-    MAX_CLI_MEM_OP_SIZE, SessionListKind, SessionOpenTarget, SessionWriteSource,
-    format_hex_compact, format_hex_dump, format_page_protect, parse_module_invoke, parse_salloc,
-    parse_sexp, parse_slist, parse_smod, parse_sopen, parse_sprot, parse_sread, parse_swrite,
+    MAX_CLI_MEM_OP_SIZE, SessionListKind, SessionOpenTarget, SessionUnmapTarget,
+    SessionWriteSource, format_hex_compact, format_hex_dump, format_page_protect,
+    parse_module_invoke, parse_salloc, parse_sexp, parse_slist, parse_smap, parse_smod,
+    parse_sopen, parse_sprot, parse_sread, parse_sunmap, parse_swrite,
 };
 
 #[repr(C, align(8))]
@@ -121,6 +123,18 @@ pub trait CommandBackend {
         timeout_ms: u32,
     ) -> Result<LoadedModuleRecord, String>;
     fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String>;
+    fn session_map_image(
+        &mut self,
+        path: &str,
+        pe_bytes: &[u8],
+        opts: MapImageOptions,
+    ) -> Result<MappedModuleInfo, String>;
+    fn session_unmap_image(
+        &mut self,
+        target: UnmapTarget<'_>,
+        opts: UnmapImageOptions,
+    ) -> Result<MappedModuleInfo, String>;
+    fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String>;
     fn lifecycle_launch(
         &mut self,
         spec: &LaunchSpec,
@@ -459,6 +473,40 @@ impl CommandBackend for NativeBackend<'_> {
         Ok(session.loaded_modules().to_vec())
     }
 
+    fn session_map_image(
+        &mut self,
+        path: &str,
+        pe_bytes: &[u8],
+        opts: MapImageOptions,
+    ) -> Result<MappedModuleInfo, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .map_image(path, pe_bytes, opts)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_unmap_image(
+        &mut self,
+        target: UnmapTarget<'_>,
+        opts: UnmapImageOptions,
+    ) -> Result<MappedModuleInfo, String> {
+        let session = self
+            .active_session_mut()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        session
+            .unmap_image_with(target, opts)
+            .map_err(|e| e.to_string())
+    }
+
+    fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+        let session = self
+            .active_session()
+            .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+        Ok(session.mapped_module_infos())
+    }
+
     fn lifecycle_launch(
         &mut self,
         spec: &LaunchSpec,
@@ -775,6 +823,8 @@ enum SubcommandKind {
     Sfree,
     Sload,
     Sunload,
+    Smap,
+    Sunmap,
     Slist,
     Lifecycle,
     LcLaunch,
@@ -788,7 +838,7 @@ enum SubcommandKind {
 }
 
 impl SubcommandKind {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 41] = [
         Self::Rgpm,
         Self::Wgpm,
         Self::Cgpm,
@@ -818,6 +868,8 @@ impl SubcommandKind {
         Self::Sfree,
         Self::Sload,
         Self::Sunload,
+        Self::Smap,
+        Self::Sunmap,
         Self::Slist,
         Self::Lifecycle,
         Self::LcLaunch,
@@ -830,7 +882,7 @@ impl SubcommandKind {
         Self::LcProcs,
     ];
 
-    const SESSION_ALL: [Self; 13] = [
+    const SESSION_ALL: [Self; 15] = [
         Self::Sopen,
         Self::Sclose,
         Self::Sstatus,
@@ -843,6 +895,8 @@ impl SubcommandKind {
         Self::Sfree,
         Self::Sload,
         Self::Sunload,
+        Self::Smap,
+        Self::Sunmap,
         Self::Slist,
     ];
 
@@ -925,6 +979,10 @@ impl SubcommandKind {
             Some(Self::Sload)
         } else if s.eq_ignore_ascii_case("sunload") || s.eq_ignore_ascii_case("su") {
             Some(Self::Sunload)
+        } else if s.eq_ignore_ascii_case("smap") || s.eq_ignore_ascii_case("smp") {
+            Some(Self::Smap)
+        } else if s.eq_ignore_ascii_case("sunmap") || s.eq_ignore_ascii_case("sum") {
+            Some(Self::Sunmap)
         } else if s.eq_ignore_ascii_case("slist") || s.eq_ignore_ascii_case("sls") {
             Some(Self::Slist)
         } else if s.eq_ignore_ascii_case("lifecycle") || s.eq_ignore_ascii_case("lc") {
@@ -1006,6 +1064,8 @@ impl SubcommandKind {
             Self::Sfree => "sfree",
             Self::Sload => "sload",
             Self::Sunload => "sunload",
+            Self::Smap => "smap",
+            Self::Sunmap => "sunmap",
             Self::Slist => "slist",
             Self::Lifecycle => "lifecycle",
             Self::LcLaunch => "lclaunch",
@@ -1064,7 +1124,15 @@ impl SubcommandKind {
             Self::Sfree => "free a tracked remote memory region in the active session (alias: sf)",
             Self::Sload => "load a DLL into the active target session via LoadLibraryW (alias: sl)",
             Self::Sunload => "unload a session-loaded DLL via FreeLibrary (alias: su)",
-            Self::Slist => "list active session, allocations, modules, or loaded DLLs (aliases: sls, sallocs)",
+            Self::Smap => {
+                "manually map a PE32+ DLL into the active session and optionally run its initializer (alias: smp)"
+            }
+            Self::Sunmap => {
+                "unmap (optionally detaching) and free a manually mapped image from the active session (alias: sum)"
+            }
+            Self::Slist => {
+                "list active session, allocations, modules, loaded DLLs, or mapped images (aliases: sls, sallocs)"
+            }
             Self::Lifecycle => "grouped target lifecycle controller commands (alias: lc)",
             Self::LcLaunch => "launch a target process and establish a lifecycle session (alias: launch)",
             Self::LcAttach => "attach lifecycle controller to a running target by pid or name",
@@ -1100,7 +1168,7 @@ impl SubcommandKind {
             Self::Kme => "kme <module_name>",
             Self::Dkm => "dkm <module_name> <output_directory>",
             Self::Session => {
-                "session <open|close|status|mod|exp|read|write|alloc|protect|free|load|unload|list|allocs> [args...]"
+                "session <open|close|status|mod|exp|read|write|alloc|protect|free|load|unload|map|unmap|list|allocs|mapped> [args...]"
             }
             Self::Sopen => "sopen <pid|process_name> | sopen --name <process_name>",
             Self::Sclose => "sclose",
@@ -1120,7 +1188,13 @@ impl SubcommandKind {
             Self::Sfree => "sfree <base>",
             Self::Sload => "sload <dll_path> [--timeout <ms>] [--hijack <tid>]",
             Self::Sunload => "sunload <module_name_or_path> [--timeout <ms>] [--hijack <tid>]",
-            Self::Slist => "slist [sessions|allocs|regions|modules|loaded|all]",
+            Self::Smap => {
+                "smap <dll_path> [--base <va>] [--strict-base] [--no-entry] [--timeout <ms>] [--hijack <tid>]"
+            }
+            Self::Sunmap => {
+                "sunmap <name_or_path_or_base> [--no-detach] [--timeout <ms>] [--hijack <tid>]"
+            }
+            Self::Slist => "slist [sessions|allocs|regions|modules|loaded|mapped|all]",
             Self::Lifecycle => {
                 "lifecycle <launch|attach|load|phase|status|events|teardown|cancel|procs> [args...]"
             }
@@ -1254,6 +1328,14 @@ enum ParsedCommand {
         name: String,
         mode: InvokeMode,
         timeout_ms: u32,
+    },
+    Smap {
+        path: String,
+        opts: MapImageOptions,
+    },
+    Sunmap {
+        target: SessionUnmapTarget,
+        opts: UnmapImageOptions,
     },
     Slist {
         kind: SessionListKind,
@@ -1679,6 +1761,10 @@ fn parse_subcommand_kind(
                 parse_subcommand_kind(SubcommandKind::Sload, rest, aliases)
             } else if action.eq_ignore_ascii_case("unload") {
                 parse_subcommand_kind(SubcommandKind::Sunload, rest, aliases)
+            } else if action.eq_ignore_ascii_case("map") {
+                parse_subcommand_kind(SubcommandKind::Smap, rest, aliases)
+            } else if action.eq_ignore_ascii_case("unmap") {
+                parse_subcommand_kind(SubcommandKind::Sunmap, rest, aliases)
             } else if action.eq_ignore_ascii_case("list") || action.eq_ignore_ascii_case("ls") {
                 parse_subcommand_kind(SubcommandKind::Slist, rest, aliases)
             } else if action.eq_ignore_ascii_case("allocs")
@@ -1690,6 +1776,13 @@ fn parse_subcommand_kind(
                 }
                 Ok(ParsedCommand::Slist {
                     kind: SessionListKind::Allocs,
+                })
+            } else if action.eq_ignore_ascii_case("mapped") || action.eq_ignore_ascii_case("maps") {
+                if require_exact_positionals("session mapped", rest, 0)?.is_none() {
+                    return Ok(ParsedCommand::Help(Some(SubcommandKind::Slist)));
+                }
+                Ok(ParsedCommand::Slist {
+                    kind: SessionListKind::Mapped,
                 })
             } else {
                 Err(format!("session: unknown action: '{action}'"))
@@ -1778,6 +1871,20 @@ fn parse_subcommand_kind(
                 None => Ok(ParsedCommand::Help(Some(kind))),
             }
         }
+        SubcommandKind::Smap => match parse_smap(args, aliases)? {
+            Some(parsed) => Ok(ParsedCommand::Smap {
+                path: parsed.path,
+                opts: parsed.opts,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
+        SubcommandKind::Sunmap => match parse_sunmap(args)? {
+            Some(parsed) => Ok(ParsedCommand::Sunmap {
+                target: parsed.target,
+                opts: parsed.opts,
+            }),
+            None => Ok(ParsedCommand::Help(Some(kind))),
+        },
         SubcommandKind::Slist => match parse_slist(args)? {
             Some(list_kind) => Ok(ParsedCommand::Slist { kind: list_kind }),
             None => Ok(ParsedCommand::Help(Some(kind))),
@@ -2145,8 +2252,12 @@ fn emit_session_status_lines<B: CommandBackend + ?Sized>(
     emit_log_line(
         backend,
         format_args!(
-            "counts: modules={} regions={} loaded_modules={} thread_guard={}",
-            status.module_count, status.region_count, status.loaded_module_count, thread_desc
+            "counts: modules={} regions={} mapped_modules={} loaded_modules={} thread_guard={}",
+            status.module_count,
+            status.region_count,
+            status.mapped_module_count,
+            status.loaded_module_count,
+            thread_desc
         ),
     );
 }
@@ -2199,10 +2310,11 @@ fn process_sclose<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
     emit_log_line(
         backend,
         format_args!(
-            "session closed: process_alive={} skipped_remote_ops={} thread_restored={} unloaded_modules={} freed_regions={}",
+            "session closed: process_alive={} skipped_remote_ops={} thread_restored={} mapped_modules={} unloaded_modules={} freed_regions={}",
             report.process_alive,
             report.skipped_remote_ops,
             report.thread_restored,
+            report.mapped_modules.len(),
             report.unloaded_modules.len(),
             report.freed_regions.len()
         ),
@@ -2503,6 +2615,102 @@ fn process_sunload<B: CommandBackend + ?Sized>(
     }
 }
 
+fn process_smap<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    path: &str,
+    opts: MapImageOptions,
+) -> i32 {
+    if backend.session_status().is_none() {
+        emit_log_line(backend, format_args!("smap: {}", SessionError::NoActiveSession));
+        return 1;
+    }
+
+    let bytes = match backend.read_file_bytes(Path::new(path)) {
+        Ok(bytes) => {
+            if bytes.is_empty() {
+                emit_log_line(backend, format_args!("smap: input file '{path}' is empty"));
+                return 1;
+            }
+            bytes
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("smap: {err}"));
+            return 1;
+        }
+    };
+
+    match backend.session_map_image(path, &bytes, opts) {
+        Ok(info) => {
+            let entry = info.entry_va.unwrap_or(0);
+            match (info.attached, info.entry_result) {
+                (true, Some(res)) => {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "mapped image: '{}' base=0x{:016x} size=0x{:x} entry=0x{:016x} relocs={} imports={} tls_callbacks={} initialized=true entry_result=0x{:x} path='{}'",
+                            info.name,
+                            info.base,
+                            info.size,
+                            entry,
+                            info.reloc_count,
+                            info.import_count,
+                            info.tls_callbacks.len(),
+                            res,
+                            info.path
+                        ),
+                    );
+                }
+                _ => {
+                    emit_log_line(
+                        backend,
+                        format_args!(
+                            "mapped image: '{}' base=0x{:016x} size=0x{:x} entry=0x{:016x} relocs={} imports={} tls_callbacks={} initialized={} path='{}'",
+                            info.name,
+                            info.base,
+                            info.size,
+                            entry,
+                            info.reloc_count,
+                            info.import_count,
+                            info.tls_callbacks.len(),
+                            info.attached,
+                            info.path
+                        ),
+                    );
+                }
+            }
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("smap: {err}"));
+            1
+        }
+    }
+}
+
+fn process_sunmap<B: CommandBackend + ?Sized>(
+    backend: &mut B,
+    target: &SessionUnmapTarget,
+    opts: UnmapImageOptions,
+) -> i32 {
+    match backend.session_unmap_image(target.as_unmap_target(), opts) {
+        Ok(info) => {
+            let detached = info.attached && opts.run_detach;
+            emit_log_line(
+                backend,
+                format_args!(
+                    "unmapped image: '{}' base=0x{:016x} detached={detached}",
+                    info.name, info.base
+                ),
+            );
+            0
+        }
+        Err(err) => {
+            emit_log_line(backend, format_args!("sunmap: {err}"));
+            1
+        }
+    }
+}
+
 fn emit_allocs_list<B: CommandBackend + ?Sized>(backend: &mut B, regions: &[RegionSnapshot]) {
     if regions.is_empty() {
         emit_log_line(backend, format_args!("allocations: none"));
@@ -2538,6 +2746,24 @@ fn emit_loaded_list<B: CommandBackend + ?Sized>(backend: &mut B, loaded: &[Loade
     }
 }
 
+fn emit_mapped_list<B: CommandBackend + ?Sized>(backend: &mut B, mapped: &[MappedModuleInfo]) {
+    if mapped.is_empty() {
+        emit_log_line(backend, format_args!("mapped images: none"));
+        return;
+    }
+    emit_log_line(backend, format_args!("mapped images ({}):", mapped.len()));
+    for (idx, m) in mapped.iter().enumerate() {
+        let entry = m.entry_va.unwrap_or(0);
+        emit_log_line(
+            backend,
+            format_args!(
+                "  [{idx}] '{}' base=0x{:016x} size=0x{:x} entry=0x{:016x} initialized={} path='{}'",
+                m.name, m.base, m.size, entry, m.attached, m.path
+            ),
+        );
+    }
+}
+
 fn process_slist<B: CommandBackend + ?Sized>(backend: &mut B, kind: SessionListKind) -> i32 {
     match kind {
         SessionListKind::Sessions => {
@@ -2546,11 +2772,12 @@ fn process_slist<B: CommandBackend + ?Sized>(backend: &mut B, kind: SessionListK
                     emit_log_line(
                         backend,
                         format_args!(
-                            "sessions (1): pid={} cr3=0x{:016x} main='{}' regions={} loaded={}",
+                            "sessions (1): pid={} cr3=0x{:016x} main='{}' regions={} mapped={} loaded={}",
                             status.pid,
                             status.cr3,
                             status.main_module.name,
                             status.region_count,
+                            status.mapped_module_count,
                             status.loaded_module_count
                         ),
                     );
@@ -2580,6 +2807,16 @@ fn process_slist<B: CommandBackend + ?Sized>(backend: &mut B, kind: SessionListK
                 1
             }
         },
+        SessionListKind::Mapped => match backend.session_mapped_modules() {
+            Ok(mapped) => {
+                emit_mapped_list(backend, &mapped);
+                0
+            }
+            Err(err) => {
+                emit_log_line(backend, format_args!("slist: {err}"));
+                1
+            }
+        },
         SessionListKind::All => {
             let Some(status) = backend.session_status() else {
                 emit_log_line(backend, format_args!("sessions: none"));
@@ -2588,6 +2825,13 @@ fn process_slist<B: CommandBackend + ?Sized>(backend: &mut B, kind: SessionListK
             emit_session_status_lines(backend, &status);
             match backend.session_regions() {
                 Ok(regions) => emit_allocs_list(backend, &regions),
+                Err(err) => {
+                    emit_log_line(backend, format_args!("slist: {err}"));
+                    return 1;
+                }
+            }
+            match backend.session_mapped_modules() {
+                Ok(mapped) => emit_mapped_list(backend, &mapped),
                 Err(err) => {
                     emit_log_line(backend, format_args!("slist: {err}"));
                     return 1;
@@ -2891,12 +3135,13 @@ fn process_lcteardown<B: CommandBackend + ?Sized>(backend: &mut B) -> i32 {
         emit_log_line(
             backend,
             format_args!(
-                "session closed: process_alive={} skipped_remote_ops={} tainted={} skipped_tainted={} thread_restored={} unloaded_modules={} freed_regions={}",
+                "session closed: process_alive={} skipped_remote_ops={} tainted={} skipped_tainted={} thread_restored={} mapped_modules={} unloaded_modules={} freed_regions={}",
                 sess.process_alive,
                 sess.skipped_remote_ops,
                 sess.tainted,
                 sess.skipped_tainted,
                 sess.thread_restored,
+                sess.mapped_modules.len(),
                 sess.unloaded_modules.len(),
                 sess.freed_regions.len()
             ),
@@ -2972,6 +3217,20 @@ pub fn process_with<B: CommandBackend + ?Sized>(backend: &mut B, command: &str) 
         if let Ok(mods) = backend.session_modules() {
             for m in mods {
                 aliases.entry(m.name.into_bytes()).or_insert(m.base);
+            }
+        }
+        if let Ok(mapped) = backend.session_mapped_modules() {
+            for m in mapped.into_iter().rev() {
+                if m.name.is_empty() || m.base == 0 {
+                    continue;
+                }
+                let key = m.name.as_bytes();
+                if !aliases
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(key))
+                {
+                    aliases.insert(m.name.into_bytes(), m.base);
+                }
             }
         }
     }
@@ -3169,6 +3428,8 @@ pub fn process_with<B: CommandBackend + ?Sized>(backend: &mut B, command: &str) 
             mode,
             timeout_ms,
         } => process_sunload(backend, &name, mode, timeout_ms),
+        ParsedCommand::Smap { path, opts } => process_smap(backend, &path, opts),
+        ParsedCommand::Sunmap { target, opts } => process_sunmap(backend, &target, opts),
         ParsedCommand::Slist { kind } => process_slist(backend, kind),
         ParsedCommand::LcLaunch {
             spec,
@@ -3650,10 +3911,15 @@ mod tests {
         LoadedModuleReady, ModuleLoadSpec, SharedLifecycleCancel,
     };
     use crate::sys::session::{
-        InvokeMode, LoadedModuleRecord, RegionSnapshot, SessionState, SessionStatus, TeardownReport,
+        InvokeMode, LoadedModuleRecord, MapImageOptions, MappedModuleInfo, RegionSnapshot,
+        SessionError, SessionState, SessionStatus, TeardownReport, UnmapImageOptions, UnmapTarget,
     };
 
     use super::lifecycle::LifecycleCommandError;
+    use super::session::{
+        ParsedSunmap, SessionListKind, SessionUnmapTarget, parse_list_kind, parse_smap,
+        parse_sunmap,
+    };
     use super::{
         CommandBackend, compile_aliases, parse_u8_radix, parse_u64_radix, process_with,
         run_bridge_with, run_with, tokenize,
@@ -3736,6 +4002,15 @@ mod tests {
             mode: InvokeMode,
             timeout_ms: u32,
         },
+        SessionMapImage {
+            path: String,
+            byte_len: usize,
+            opts: MapImageOptions,
+        },
+        SessionUnmapImage {
+            target: SessionUnmapTarget,
+            opts: UnmapImageOptions,
+        },
         LifecycleLaunch {
             spec: LaunchSpec,
             policy: LifecyclePolicy,
@@ -3799,6 +4074,15 @@ mod tests {
         next_loaded_handle: u64,
         session_load_err: Option<String>,
         session_unload_err: Option<String>,
+        session_mapped: Vec<MappedModuleInfo>,
+        next_mapped_base: u64,
+        session_map_err: Option<String>,
+        session_unmap_err: Option<String>,
+        mock_map_entry_rva: u32,
+        mock_map_entry_result: u64,
+        mock_map_relocs: usize,
+        mock_map_imports: usize,
+        mock_map_tls_callbacks: Vec<u64>,
         // Mock lifecycle state for pure CLI unit tests:
         lifecycle_phase: LifecyclePhase,
         lifecycle_launched: bool,
@@ -3820,6 +4104,7 @@ mod tests {
         lifecycle_cancel_err: Option<String>,
         lifecycle_teardown_errors: Vec<String>,
         lifecycle_teardown_session_errors: Vec<String>,
+        lifecycle_teardown_mapped: Vec<MappedModuleInfo>,
         lifecycle_canceled: bool,
         lifecycle_procs_list: Vec<InspectedProcess>,
         lifecycle_procs_err: Option<LifecycleCommandError>,
@@ -3893,6 +4178,15 @@ mod tests {
                 next_loaded_handle: 0x0000_7FF9_1000_0000,
                 session_load_err: None,
                 session_unload_err: None,
+                session_mapped: Vec::new(),
+                next_mapped_base: 0x0000_0200_1000_0000,
+                session_map_err: None,
+                session_unmap_err: None,
+                mock_map_entry_rva: 0x1000,
+                mock_map_entry_result: 1,
+                mock_map_relocs: 0,
+                mock_map_imports: 0,
+                mock_map_tls_callbacks: Vec::new(),
                 lifecycle_phase: LifecyclePhase::Idle,
                 lifecycle_launched: false,
                 lifecycle_policy: LifecyclePolicy::detach_on_close(),
@@ -3913,6 +4207,7 @@ mod tests {
                 lifecycle_cancel_err: None,
                 lifecycle_teardown_errors: Vec::new(),
                 lifecycle_teardown_session_errors: Vec::new(),
+                lifecycle_teardown_mapped: Vec::new(),
                 lifecycle_canceled: false,
                 lifecycle_procs_list: Vec::new(),
                 lifecycle_procs_err: None,
@@ -4178,6 +4473,7 @@ mod tests {
                 main_module: self.session_modules[0].clone(),
                 module_count: self.session_modules.len(),
                 region_count: self.session_regions.len(),
+                mapped_module_count: self.session_mapped.len(),
                 loaded_module_count: self.session_loaded.len(),
                 suspended_tid: None,
                 state: SessionState::Active,
@@ -4194,6 +4490,8 @@ mod tests {
                     ..TeardownReport::default()
                 };
             };
+            let mapped_modules: Vec<MappedModuleInfo> =
+                self.session_mapped.drain(..).rev().collect();
             let unloaded_modules: Vec<LoadedModuleRecord> =
                 self.session_loaded.drain(..).rev().collect();
             let freed_regions: Vec<u64> = self
@@ -4210,6 +4508,7 @@ mod tests {
                 tainted: false,
                 skipped_tainted: false,
                 thread_restored: false,
+                mapped_modules,
                 unloaded_modules,
                 freed_regions,
                 errors,
@@ -4221,6 +4520,7 @@ mod tests {
                 let mut copy = s.clone();
                 copy.module_count = self.session_modules.len();
                 copy.region_count = self.session_regions.len();
+                copy.mapped_module_count = self.session_mapped.len();
                 copy.loaded_module_count = self.session_loaded.len();
                 copy
             })
@@ -4450,6 +4750,104 @@ mod tests {
             Ok(self.session_loaded.clone())
         }
 
+        fn session_map_image(
+            &mut self,
+            path: &str,
+            pe_bytes: &[u8],
+            opts: MapImageOptions,
+        ) -> Result<MappedModuleInfo, String> {
+            self.events.push(Event::SessionMapImage {
+                path: path.to_string(),
+                byte_len: pe_bytes.len(),
+                opts,
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_map_err.clone() {
+                return Err(err);
+            }
+            let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_string();
+            let base = match opts.preferred_base {
+                Some(b) if b != 0 => b,
+                _ => {
+                    let b = self.next_mapped_base;
+                    self.next_mapped_base += 0x10000;
+                    b
+                }
+            };
+            let size = (pe_bytes.len().max(0x1000).next_multiple_of(0x1000)) as u32;
+            let entry_rva = self.mock_map_entry_rva;
+            let entry_va = (entry_rva != 0).then(|| base.wrapping_add(u64::from(entry_rva)));
+            let has_initializer = entry_va.is_some() || !self.mock_map_tls_callbacks.is_empty();
+            let attached = opts.run_entry && has_initializer;
+            let entry_result =
+                (opts.run_entry && entry_va.is_some()).then_some(self.mock_map_entry_result);
+            let info = MappedModuleInfo {
+                path: path.to_string(),
+                name,
+                size,
+                base,
+                alloc_size: size as usize,
+                preferred_base: opts.preferred_base.unwrap_or(0x0000_0001_8000_0000),
+                entry_rva,
+                entry_va,
+                tls_callbacks: self.mock_map_tls_callbacks.clone(),
+                reloc_count: self.mock_map_relocs,
+                import_count: self.mock_map_imports,
+                attached,
+                entry_result,
+            };
+            self.session_mapped.push(info.clone());
+            Ok(info)
+        }
+
+        fn session_unmap_image(
+            &mut self,
+            target: UnmapTarget<'_>,
+            opts: UnmapImageOptions,
+        ) -> Result<MappedModuleInfo, String> {
+            let owned_target = match target {
+                UnmapTarget::Base(base) => SessionUnmapTarget::Base(base),
+                UnmapTarget::Name(name) => SessionUnmapTarget::Name(name.to_string()),
+            };
+            self.events.push(Event::SessionUnmapImage {
+                target: owned_target,
+                opts,
+            });
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            if let Some(err) = self.session_unmap_err.clone() {
+                return Err(err);
+            }
+            let pos = match target {
+                UnmapTarget::Base(base) => self.session_mapped.iter().rposition(|m| m.base == base),
+                UnmapTarget::Name(name) if name.is_empty() => None,
+                UnmapTarget::Name(name) => self.session_mapped.iter().rposition(|m| {
+                    m.name.eq_ignore_ascii_case(name) || m.path.eq_ignore_ascii_case(name)
+                }),
+            };
+            let Some(pos) = pos else {
+                let target_desc = match target {
+                    UnmapTarget::Base(base) => format!("0x{base:016x}"),
+                    UnmapTarget::Name(name) => name.to_owned(),
+                };
+                return Err(SessionError::MappedModuleNotFound {
+                    target: target_desc,
+                }
+                .to_string());
+            };
+            Ok(self.session_mapped.remove(pos))
+        }
+
+        fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+            if self.session_active.is_none() {
+                return Err("no active target session".to_string());
+            }
+            Ok(self.session_mapped.clone())
+        }
+
         fn lifecycle_launch(
             &mut self,
             spec: &LaunchSpec,
@@ -4516,6 +4914,7 @@ mod tests {
                 },
                 module_count: 2,
                 region_count: 0,
+                mapped_module_count: 0,
                 loaded_module_count: 0,
                 suspended_tid: None,
                 state: SessionState::Active,
@@ -4619,6 +5018,7 @@ mod tests {
                 },
                 module_count: 2,
                 region_count: 0,
+                mapped_module_count: 0,
                 loaded_module_count: 0,
                 suspended_tid: None,
                 state: SessionState::Active,
@@ -4894,6 +5294,7 @@ mod tests {
                 self.lifecycle_launched && self.lifecycle_policy.terminate_on_close && self.lifecycle_job;
             let sess_errors = core::mem::take(&mut self.lifecycle_teardown_session_errors);
             let errors = core::mem::take(&mut self.lifecycle_teardown_errors);
+            let mapped_modules = core::mem::take(&mut self.lifecycle_teardown_mapped);
             let session_report = had_session.then(|| TeardownReport {
                 already_closed: false,
                 process_alive: target_alive,
@@ -4901,6 +5302,7 @@ mod tests {
                 tainted: self.lifecycle_tainted,
                 skipped_tainted: target_alive && self.lifecycle_tainted,
                 thread_restored: false,
+                mapped_modules,
                 unloaded_modules: Vec::new(),
                 freed_regions: Vec::new(),
                 errors: sess_errors,
@@ -5946,7 +6348,7 @@ mod tests {
         assert_eq!(process_with(&mut backend, "--help"), 0);
         for sub in [
             "session", "sopen", "sclose", "sstatus", "smod", "sexp", "sread", "swrite", "salloc",
-            "sprot", "sfree", "sload", "sunload", "slist",
+            "sprot", "sfree", "sload", "sunload", "smap", "sunmap", "slist",
         ] {
             assert!(
                 backend.stdout_str().contains(sub),
@@ -6463,7 +6865,7 @@ mod tests {
             "@hyperrev:begin:b4\nwrote 4 byte(s) to 0x0000020000000000\n@hyperrev:end:b4:0\n",
             "@hyperrev:begin:b5\nhex: deadbeef\n@hyperrev:end:b5:0\n",
             "@hyperrev:begin:b6\nallocations (1):\n  [0] base=0x0000020000000000 size=0x1000 protect=rw (0x04)\n@hyperrev:end:b6:0\n",
-            "@hyperrev:begin:b7\nsession closed: process_alive=true skipped_remote_ops=false thread_restored=false unloaded_modules=0 freed_regions=1\n@hyperrev:end:b7:0\n",
+            "@hyperrev:begin:b7\nsession closed: process_alive=true skipped_remote_ops=false thread_restored=false mapped_modules=0 unloaded_modules=0 freed_regions=1\n@hyperrev:end:b7:0\n",
             "@hyperrev:begin:b8\nsession already closed\n@hyperrev:end:b8:0\n",
             "@hyperrev:begin:b9\nsread: no active target session\n@hyperrev:end:b9:1\n",
             "@hyperrev:begin:b10\n@hyperrev:end:b10:0\n",
@@ -7311,6 +7713,28 @@ mod tests {
                     .map(|m| m.to_vec())
                     .map_err(|e| e.to_string())
             }
+            fn session_map_image(
+                &mut self,
+                path: &str,
+                pe_bytes: &[u8],
+                opts: MapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                self.sessions
+                    .map_image(path, pe_bytes, opts)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_unmap_image(
+                &mut self,
+                target: UnmapTarget<'_>,
+                opts: UnmapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                self.sessions
+                    .unmap_image_with(target, opts)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+                self.sessions.mapped_modules().map_err(|e| e.to_string())
+            }
             fn lifecycle_launch(
                 &mut self,
                 _spec: &LaunchSpec,
@@ -7564,7 +7988,7 @@ mod tests {
             assert_eq!(process_with(&mut cli, "sclose"), 0);
             assert_eq!(
                 cli.take_stdout(),
-                "session closed: process_alive=true skipped_remote_ops=false thread_restored=false unloaded_modules=0 freed_regions=1\n"
+                "session closed: process_alive=true skipped_remote_ops=false thread_restored=false mapped_modules=0 unloaded_modules=0 freed_regions=1\n"
             );
             assert_eq!(
                 host_state.borrow().freed_bases,
@@ -7604,7 +8028,7 @@ mod tests {
                 "@hyperrev:end:e3:0\n",
                 "@hyperrev:begin:e4\nwrote 4 byte(s) to 0x0000020000030000\n@hyperrev:end:e4:0\n",
                 "@hyperrev:begin:e5\nhex: cafebabe\n@hyperrev:end:e5:0\n",
-                "@hyperrev:begin:e6\nsession closed: process_alive=true skipped_remote_ops=false thread_restored=false unloaded_modules=0 freed_regions=1\n@hyperrev:end:e6:0\n",
+                "@hyperrev:begin:e6\nsession closed: process_alive=true skipped_remote_ops=false thread_restored=false mapped_modules=0 unloaded_modules=0 freed_regions=1\n@hyperrev:end:e6:0\n",
                 "@hyperrev:begin:e7\n@hyperrev:end:e7:0\n",
             ] {
                 assert!(
@@ -9242,6 +9666,33 @@ mod tests {
                     .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
                 Ok(s.loaded_modules().to_vec())
             }
+            fn session_map_image(
+                &mut self,
+                path: &str,
+                pe_bytes: &[u8],
+                opts: MapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.map_image(path, pe_bytes, opts).map_err(|e| e.to_string())
+            }
+            fn session_unmap_image(
+                &mut self,
+                target: UnmapTarget<'_>,
+                opts: UnmapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                let s = self
+                    .active_session_mut()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                s.unmap_image_with(target, opts).map_err(|e| e.to_string())
+            }
+            fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+                let s = self
+                    .active_session()
+                    .ok_or_else(|| SessionError::NoActiveSession.to_string())?;
+                Ok(s.mapped_module_infos())
+            }
             fn lifecycle_launch(
                 &mut self,
                 spec: &LaunchSpec,
@@ -10460,6 +10911,24 @@ mod tests {
             fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
                 Err("no active target session".to_string())
             }
+            fn session_map_image(
+                &mut self,
+                _path: &str,
+                _pe_bytes: &[u8],
+                _opts: MapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_unmap_image(
+                &mut self,
+                _target: UnmapTarget<'_>,
+                _opts: UnmapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                Err("no active target session".to_string())
+            }
+            fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+                Err("no active target session".to_string())
+            }
             fn lifecycle_launch(
                 &mut self,
                 _spec: &LaunchSpec,
@@ -10699,5 +11168,1684 @@ mod tests {
         assert!(rejected_log.borrow().is_empty());
         assert!(!backend.arena.is_initialized());
         assert!(backend.hooks.is_empty());
+    }
+
+    #[test]
+    fn session_map_unmap_parsing_flags_help_and_bad_args() {
+        // 1. `parse_list_kind` supports mapped/maps/map/images case-insensitively.
+        for tok in ["mapped", "MAPPED", "maps", "Maps", "map", "images"] {
+            assert_eq!(parse_list_kind(tok), Some(SessionListKind::Mapped), "tok={tok}");
+        }
+        assert_eq!(parse_list_kind("not_a_list_kind"), None);
+
+        // 2. Direct `parse_smap` unit checks (flags, inline values, alias resolution, `--`, help, errors).
+        let aliases = super::alias::AliasMap::from([(b"hint_va".to_vec(), 0x0000_0200_4000_0000)]);
+        let args = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_string()).collect() };
+
+        let basic = parse_smap(&args(&[r"C:\mods\a.dll"]), &aliases)
+            .expect("basic smap")
+            .expect("not help");
+        assert_eq!(basic.path, r"C:\mods\a.dll");
+        assert_eq!(basic.opts.preferred_base, None);
+        assert!(!basic.opts.strict_base);
+
+        let with_base_and_strict = parse_smap(
+            &args(&["--strict-base", "--base", "hint_va", r"C:\mods\b.dll"]),
+            &aliases,
+        )
+        .expect("smap with base alias and strict")
+        .expect("not help");
+        assert_eq!(with_base_and_strict.path, r"C:\mods\b.dll");
+        assert_eq!(
+            with_base_and_strict.opts.preferred_base,
+            Some(0x0000_0200_4000_0000)
+        );
+        assert!(with_base_and_strict.opts.strict_base);
+
+        let inline_base = parse_smap(&args(&[r"C:\mods\c.dll", "--base=0x180000000"]), &aliases)
+            .expect("inline --base")
+            .expect("not help");
+        assert_eq!(inline_base.opts.preferred_base, Some(0x0000_0001_8000_0000));
+        assert!(!inline_base.opts.strict_base);
+
+        let os_chosen = parse_smap(&args(&[r"C:\mods\d.dll", "--base", "0"]), &aliases)
+            .expect("--base 0 allowed without --strict-base")
+            .expect("not help");
+        assert_eq!(os_chosen.opts.preferred_base, Some(0));
+        assert!(!os_chosen.opts.strict_base);
+
+        let strict_pe_base = parse_smap(&args(&[r"C:\mods\e.dll", "--strict-base"]), &aliases)
+            .expect("--strict-base alone uses PE preferred base")
+            .expect("not help");
+        assert_eq!(strict_pe_base.opts.preferred_base, None);
+        assert!(strict_pe_base.opts.strict_base);
+        assert!(strict_pe_base.opts.run_entry);
+
+        let no_entry_and_invoke = parse_smap(
+            &args(&[
+                r"C:\mods\f.dll",
+                "--no-entry",
+                "--timeout",
+                "1250",
+                "--hijack=777",
+            ]),
+            &aliases,
+        )
+        .expect("--no-entry, --timeout, --hijack")
+        .expect("not help");
+        assert!(!no_entry_and_invoke.opts.run_entry);
+        assert_eq!(no_entry_and_invoke.opts.timeout_ms, 1250);
+        assert_eq!(
+            no_entry_and_invoke.opts.invoke_mode,
+            InvokeMode::ThreadHijack { tid: 777 }
+        );
+
+        let dash_name = parse_smap(&args(&["--", "-weird.dll"]), &aliases)
+            .expect("-- escapes leading dash")
+            .expect("not help");
+        assert_eq!(dash_name.path, "-weird.dll");
+        assert!(dash_name.opts.run_entry);
+
+        assert_eq!(parse_smap(&args(&["-h"]), &aliases), Ok(None));
+        assert_eq!(parse_smap(&args(&[r"C:\a.dll", "--help"]), &aliases), Ok(None));
+
+        for bad in [
+            &[][..],
+            &[""][..],
+            &[r"C:\a.dll", r"C:\b.dll"][..],
+            &[r"C:\a.dll", "--base"][..],
+            &[r"C:\a.dll", "--base", "not_a_va"][..],
+            &[r"C:\a.dll", "--base", "0x1000", "--base=0x2000"][..],
+            &[r"C:\a.dll", "--strict-base=true"][..],
+            &[r"C:\a.dll", "--no-entry=1"][..],
+            &[r"C:\a.dll", "--base", "0", "--strict-base"][..],
+            &[r"C:\a.dll", "--timeout"][..],
+            &[r"C:\a.dll", "--timeout", "0xffffffff"][..],
+            &[r"C:\a.dll", "--timeout", "100", "--timeout=200"][..],
+            &[r"C:\a.dll", "--hijack"][..],
+            &[r"C:\a.dll", "--hijack", "0"][..],
+            &[r"C:\a.dll", "--hijack", "7", "--hijack=8"][..],
+            &[r"C:\a.dll", "--unknown"][..],
+            &[r"C:\a.dll", "-x"][..],
+        ] {
+            assert!(
+                parse_smap(&args(bad), &aliases).is_err(),
+                "expected parse_smap error for {bad:?}"
+            );
+        }
+
+        // 3. Direct `parse_sunmap` unit checks (base, name, path, flags, `--`, help, errors).
+        assert_eq!(
+            parse_sunmap(&args(&["0x0000020010000000"])),
+            Ok(Some(ParsedSunmap {
+                target: SessionUnmapTarget::Base(0x0000_0200_1000_0000),
+                opts: UnmapImageOptions::default(),
+            }))
+        );
+        assert_eq!(
+            parse_sunmap(&args(&["65536"])),
+            Ok(Some(ParsedSunmap {
+                target: SessionUnmapTarget::Base(65536),
+                opts: UnmapImageOptions::default(),
+            }))
+        );
+        assert_eq!(
+            parse_sunmap(&args(&["plugin.dll", "--no-detach"])),
+            Ok(Some(ParsedSunmap {
+                target: SessionUnmapTarget::Name("plugin.dll".to_string()),
+                opts: UnmapImageOptions::no_detach(),
+            }))
+        );
+        assert_eq!(
+            parse_sunmap(&args(&[
+                r"C:\mods\plugin.dll",
+                "--timeout=333",
+                "--hijack",
+                "42"
+            ])),
+            Ok(Some(ParsedSunmap {
+                target: SessionUnmapTarget::Name(r"C:\mods\plugin.dll".to_string()),
+                opts: UnmapImageOptions {
+                    run_detach: true,
+                    invoke_mode: InvokeMode::ThreadHijack { tid: 42 },
+                    timeout_ms: 333,
+                },
+            }))
+        );
+        assert_eq!(
+            parse_sunmap(&args(&["--", "-weird.dll"])),
+            Ok(Some(ParsedSunmap {
+                target: SessionUnmapTarget::Name("-weird.dll".to_string()),
+                opts: UnmapImageOptions::default(),
+            }))
+        );
+        assert_eq!(parse_sunmap(&args(&["-h"])), Ok(None));
+        assert_eq!(parse_sunmap(&args(&["--help"])), Ok(None));
+
+        for bad in [
+            &[][..],
+            &[""][..],
+            &["a.dll", "extra"][..],
+            &["a.dll", "--no-detach=true"][..],
+            &["a.dll", "--timeout"][..],
+            &["a.dll", "--timeout", "0xffffffff"][..],
+            &["a.dll", "--timeout", "10", "--timeout=20"][..],
+            &["a.dll", "--hijack"][..],
+            &["a.dll", "--hijack", "0"][..],
+            &["a.dll", "--hijack", "1", "--hijack=2"][..],
+            &["--bad", "a.dll"][..],
+            &["-x", "a.dll"][..],
+        ] {
+            assert!(
+                parse_sunmap(&args(bad)).is_err(),
+                "expected parse_sunmap error for {bad:?}"
+            );
+        }
+
+        // 4. Help output via `process_with`, grouped forms, non-colliding aliases (`sm` stays `smod`).
+        let mut backend = MockBackend::new();
+        for help_cmd in [
+            "smap -h",
+            "smap --help",
+            "smp -h",
+            "session map -h",
+            "sunmap -h",
+            "sunmap --help",
+            "sum -h",
+            "session unmap -h",
+            "session mapped -h",
+            "session maps -h",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, help_cmd), 0, "help_cmd={help_cmd}");
+            assert!(
+                backend.stdout_str().contains("Usage:"),
+                "help_cmd={help_cmd} stdout={:?}",
+                backend.stdout_str()
+            );
+        }
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "session -h"), 0);
+        let sess_help = backend.take_stdout();
+        assert!(sess_help.contains("smap"), "session help missing smap: {sess_help}");
+        assert!(sess_help.contains("sunmap"), "session help missing sunmap: {sess_help}");
+        assert!(sess_help.contains("map|unmap"), "session usage missing map|unmap: {sess_help}");
+        assert!(sess_help.contains("mapped"), "session help missing mapped: {sess_help}");
+
+        // Confirm `sm` still belongs exclusively to `smod` (no alias collision with `smap`).
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sm -h"), 0);
+        assert!(
+            backend.stdout_str().contains("Usage: smod"),
+            "sm must still resolve to smod, got: {:?}",
+            backend.stdout_str()
+        );
+
+        // 5. Parse errors via `process_with` never invoke backend session/file methods.
+        for bad in [
+            "smap",
+            r#"smap """#,
+            "smap a.dll extra",
+            "smap a.dll --base",
+            "smap a.dll --base nope",
+            "smap a.dll --base 0x1000 --base 0x2000",
+            "smap a.dll --strict-base=1",
+            "smap a.dll --base 0 --strict-base",
+            "smap a.dll --bogus",
+            "session map",
+            "session map a.dll --bad",
+            "smp",
+            "sunmap",
+            r#"sunmap """#,
+            "sunmap a.dll extra",
+            "sunmap --bogus",
+            "session unmap",
+            "sum a.dll extra",
+            "session mapped extra",
+            "session maps extra",
+            "slist mapped extra",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, bad), 1, "expected parse error: {bad}");
+            assert!(
+                !backend.stdout.is_empty(),
+                "expected error message for: {bad}"
+            );
+            assert_eq!(
+                backend.events,
+                vec![Event::ParseModules],
+                "parse error must not touch backend for: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_map_unmap_dispatch_outputs_list_status_teardown_and_errors() {
+        let mut backend = MockBackend::new();
+        backend.mock_fs = Some(HashMap::from([
+            (PathBuf::from(r"C:\mods\plugin.dll"), vec![0x4Du8; 0x1200]),
+            (PathBuf::from(r"C:\mods\pinned.dll"), vec![0x4Du8; 0x1000]),
+            (PathBuf::from(r"C:\mods\noentry.dll"), vec![0x4Du8; 0x0A00]),
+            (PathBuf::from(r"C:\mods\empty.dll"), Vec::new()),
+        ]));
+
+        // 1. Closed-session error messages (zero file reads performed).
+        for cmd in [
+            r"smap C:\mods\plugin.dll",
+            "sunmap plugin.dll",
+            "slist mapped",
+            "slist maps",
+            "session mapped",
+        ] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, cmd), 1, "closed cmd={cmd}");
+            assert!(
+                backend.stdout_str().contains("no active target session"),
+                "closed cmd={cmd} stdout={:?}",
+                backend.stdout_str()
+            );
+            assert!(
+                !backend.events.iter().any(|e| matches!(e, Event::ReadFile(_))),
+                "closed cmd={cmd} must not read local files"
+            );
+        }
+
+        // 2. Open session and verify empty mapped state in `slist mapped` and `sstatus`.
+        assert_eq!(process_with(&mut backend, "sopen 4242"), 0);
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "slist mapped"), 0);
+        assert_eq!(backend.stdout_str(), "mapped images: none\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sstatus"), 0);
+        assert!(
+            backend
+                .stdout_str()
+                .contains("counts: modules=2 regions=0 mapped_modules=0 loaded_modules=0 thread_guard=none"),
+            "sstatus={:?}",
+            backend.stdout_str()
+        );
+
+        // 3. File read / empty-file error paths for `smap`.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"smap C:\mods\missing.dll"), 1);
+        assert!(
+            backend.stdout_str().starts_with("smap:") && backend.stdout_str().contains("not found"),
+            "missing file stdout={:?}",
+            backend.stdout_str()
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"smap C:\mods\empty.dll"), 1);
+        assert_eq!(
+            backend.stdout_str(),
+            "smap: input file 'C:\\mods\\empty.dll' is empty\n"
+        );
+
+        // 4. Default `smap` success output with `initialized=true` and `entry_result=0x1`.
+        backend.mock_map_entry_rva = 0x1000;
+        backend.mock_map_entry_result = 1;
+        backend.mock_map_relocs = 4;
+        backend.mock_map_imports = 7;
+        backend.mock_map_tls_callbacks = vec![0x0000_0200_1000_1020, 0x0000_0200_1000_1040];
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"smap C:\mods\plugin.dll"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "mapped image: 'plugin.dll' base=0x0000020010000000 size=0x2000 entry=0x0000020010001000 relocs=4 imports=7 tls_callbacks=2 initialized=true entry_result=0x1 path='C:\\mods\\plugin.dll'\n"
+        );
+        assert!(
+            backend
+                .events
+                .contains(&Event::ReadFile(PathBuf::from(r"C:\mods\plugin.dll")))
+        );
+        assert!(backend.events.contains(&Event::SessionMapImage {
+            path: r"C:\mods\plugin.dll".to_string(),
+            byte_len: 0x1200,
+            opts: MapImageOptions::default(),
+        }));
+
+        // 5. Grouped `session map` with `--base`, `--strict-base`, and `--no-entry` -> `initialized=false`,
+        //    plus `smp` with `/NOENTRY` (zero TLS) -> `initialized=false`.
+        backend.mock_map_relocs = 0;
+        backend.mock_map_imports = 1;
+        backend.mock_map_tls_callbacks.clear();
+        backend.clear_trace();
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"session map C:\mods\pinned.dll --base 0x0000020050000000 --strict-base --no-entry"
+            ),
+            0
+        );
+        assert_eq!(
+            backend.stdout_str(),
+            "mapped image: 'pinned.dll' base=0x0000020050000000 size=0x1000 entry=0x0000020050001000 relocs=0 imports=1 tls_callbacks=0 initialized=false path='C:\\mods\\pinned.dll'\n"
+        );
+        assert!(backend.events.contains(&Event::SessionMapImage {
+            path: r"C:\mods\pinned.dll".to_string(),
+            byte_len: 0x1000,
+            opts: MapImageOptions {
+                preferred_base: Some(0x0000_0200_5000_0000),
+                strict_base: true,
+                run_entry: false,
+                ..MapImageOptions::default()
+            },
+        }));
+
+        backend.mock_map_entry_rva = 0;
+        backend.mock_map_imports = 0;
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, r"smp C:\mods\noentry.dll"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "mapped image: 'noentry.dll' base=0x0000020010010000 size=0x1000 entry=0x0000000000000000 relocs=0 imports=0 tls_callbacks=0 initialized=false path='C:\\mods\\noentry.dll'\n"
+        );
+
+        // 6. `sstatus`, `slist sessions`, `slist mapped`, `slist maps`, `session mapped`, and `slist all`.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sstatus"), 0);
+        assert!(
+            backend
+                .stdout_str()
+                .contains("counts: modules=2 regions=0 mapped_modules=3 loaded_modules=0 thread_guard=none"),
+            "sstatus={:?}",
+            backend.stdout_str()
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "slist sessions"), 0);
+        assert!(
+            backend
+                .stdout_str()
+                .contains("regions=0 mapped=3 loaded=0"),
+            "slist sessions={:?}",
+            backend.stdout_str()
+        );
+
+        let expected_mapped_block = concat!(
+            "mapped images (3):\n",
+            "  [0] 'plugin.dll' base=0x0000020010000000 size=0x2000 entry=0x0000020010001000 initialized=true path='C:\\mods\\plugin.dll'\n",
+            "  [1] 'pinned.dll' base=0x0000020050000000 size=0x1000 entry=0x0000020050001000 initialized=false path='C:\\mods\\pinned.dll'\n",
+            "  [2] 'noentry.dll' base=0x0000020010010000 size=0x1000 entry=0x0000000000000000 initialized=false path='C:\\mods\\noentry.dll'\n",
+        );
+        for list_cmd in ["slist mapped", "slist maps", "session mapped", "session maps"] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, list_cmd), 0, "cmd={list_cmd}");
+            assert_eq!(backend.stdout_str(), expected_mapped_block, "cmd={list_cmd}");
+        }
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "slist all"), 0);
+        let all_out = backend.take_stdout();
+        assert!(all_out.contains("mapped_modules=3"), "slist all={all_out}");
+        assert!(all_out.contains(expected_mapped_block), "slist all={all_out}");
+        assert!(all_out.contains("allocations: none\n"), "slist all={all_out}");
+        assert!(all_out.contains("loaded modules: none\n"), "slist all={all_out}");
+
+        // 7. `sunmap` by name (initialized -> `detached=true`), `session unmap` by full path
+        //    (uninitialized -> `detached=false`), `sum` by exact base with `--no-detach`.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sunmap plugin.dll"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "unmapped image: 'plugin.dll' base=0x0000020010000000 detached=true\n"
+        );
+        assert!(backend.events.contains(&Event::SessionUnmapImage {
+            target: SessionUnmapTarget::Name("plugin.dll".to_string()),
+            opts: UnmapImageOptions::default(),
+        }));
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, r"session unmap C:\mods\pinned.dll"),
+            0
+        );
+        assert_eq!(
+            backend.stdout_str(),
+            "unmapped image: 'pinned.dll' base=0x0000020050000000 detached=false\n"
+        );
+
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "sum 0x0000020010010000 --no-detach"),
+            0
+        );
+        assert_eq!(
+            backend.stdout_str(),
+            "unmapped image: 'noentry.dll' base=0x0000020010010000 detached=false\n"
+        );
+        assert!(backend.events.contains(&Event::SessionUnmapImage {
+            target: SessionUnmapTarget::Base(0x0000_0200_1001_0000),
+            opts: UnmapImageOptions::no_detach(),
+        }));
+
+        // Verify initialized image unmapped with `--no-detach` reports `detached=false`.
+        backend.mock_map_entry_rva = 0x1000;
+        backend.mock_map_entry_result = 0x42;
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, r"smap C:\mods\plugin.dll --hijack 777 --timeout 250"),
+            0
+        );
+        assert!(
+            backend
+                .stdout_str()
+                .contains("initialized=true entry_result=0x42"),
+            "stdout={:?}",
+            backend.stdout_str()
+        );
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sunmap plugin.dll --no-detach"), 0);
+        assert!(
+            backend.stdout_str().contains("detached=false"),
+            "stdout={:?}",
+            backend.stdout_str()
+        );
+
+        // 8. Backend error propagation for `smap` and `sunmap`.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sunmap nonexistent.dll"), 1);
+        assert!(
+            backend.stdout_str().starts_with("sunmap:")
+                && backend
+                    .stdout_str()
+                    .contains("mapped module nonexistent.dll is not recorded in this session"),
+            "sunmap not found stdout={:?}",
+            backend.stdout_str()
+        );
+
+        backend.clear_trace();
+        backend.session_map_err = Some("strict preferred base mismatch".to_string());
+        assert_eq!(process_with(&mut backend, r"smap C:\mods\plugin.dll"), 1);
+        assert_eq!(backend.stdout_str(), "smap: strict preferred base mismatch\n");
+        backend.session_map_err = None;
+
+        backend.clear_trace();
+        backend.session_unmap_err = Some("VirtualFreeEx failed".to_string());
+        assert_eq!(process_with(&mut backend, "sunmap 0x20010000000"), 1);
+        assert_eq!(backend.stdout_str(), "sunmap: VirtualFreeEx failed\n");
+        backend.session_unmap_err = None;
+
+        // 9. `sclose` reports `mapped_modules=N` when mapped images remain resident at teardown.
+        assert_eq!(process_with(&mut backend, r"smap C:\mods\plugin.dll"), 0);
+        assert_eq!(process_with(&mut backend, r"smap C:\mods\pinned.dll"), 0);
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sclose"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "session closed: process_alive=true skipped_remote_ops=false thread_restored=false mapped_modules=2 unloaded_modules=0 freed_regions=0\n"
+        );
+
+        // 10. `lcteardown` reports `mapped_modules=N` from the underlying session teardown report.
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcattach 4242"), 0);
+        backend.lifecycle_teardown_mapped.push(MappedModuleInfo {
+            path: r"C:\mods\plugin.dll".to_string(),
+            name: "plugin.dll".to_string(),
+            size: 0x2000,
+            base: 0x0000_0200_1000_0000,
+            alloc_size: 0x2000,
+            preferred_base: 0x0000_0001_8000_0000,
+            entry_rva: 0x1000,
+            entry_va: Some(0x0000_0200_1000_1000),
+            tls_callbacks: Vec::new(),
+            reloc_count: 0,
+            import_count: 0,
+            attached: false,
+            entry_result: None,
+        });
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "lcteardown"), 0);
+        assert!(
+            backend
+                .stdout_str()
+                .contains("mapped_modules=1 unloaded_modules=0 freed_regions=0"),
+            "lcteardown={:?}",
+            backend.stdout_str()
+        );
+    }
+
+    #[test]
+    fn session_mapped_alias_injection_and_os_module_non_override() {
+        let mut backend = MockBackend::new();
+        backend.session_modules = vec![
+            ProcessModule {
+                base: 0x0000_7FF6_1000_0000,
+                size: 0x3000,
+                name: "target.exe".to_string(),
+                path: r"C:\Apps\target.exe".to_string(),
+            },
+            ProcessModule {
+                base: 0x0000_7FF8_2000_0000,
+                size: 0x3000,
+                name: "Kernel32.dll".to_string(),
+                path: r"C:\Windows\System32\Kernel32.dll".to_string(),
+            },
+        ];
+        backend.mock_fs = Some(HashMap::from([
+            (PathBuf::from(r"C:\mods\v1\plugin.dll"), vec![0x4Du8; 0x1000]),
+            (PathBuf::from(r"C:\mods\v2\plugin.dll"), vec![0x4Du8; 0x1000]),
+            (PathBuf::from(r"C:\custom\kernel32.dll"), vec![0x4Du8; 0x1000]),
+        ]));
+        backend.session_exports.insert(
+            ("plugin.dll".to_string(), "PluginEntry".to_string()),
+            0x0000_0200_1000_1234,
+        );
+        // Distinct bytes at OS Kernel32 vs mapped plugin v1, v2, and colliding custom kernel32.
+        for (idx, b) in [0xAAu8, 0xBB, 0xCC, 0xDD].into_iter().enumerate() {
+            backend
+                .session_mem
+                .insert(0x0000_7FF8_2000_0000 + idx as u64, b);
+        }
+        for (idx, b) in [0x4Du8, 0x5A, 0x90, 0x01].into_iter().enumerate() {
+            backend
+                .session_mem
+                .insert(0x0000_0200_1000_0000 + idx as u64, b);
+        }
+        for (idx, b) in [0x4Du8, 0x5A, 0x90, 0x02].into_iter().enumerate() {
+            backend
+                .session_mem
+                .insert(0x0000_0200_2000_0000 + idx as u64, b);
+        }
+        for (idx, b) in [0x11u8, 0x22, 0x33, 0x44].into_iter().enumerate() {
+            backend
+                .session_mem
+                .insert(0x0000_0200_3000_0000 + idx as u64, b);
+        }
+
+        assert_eq!(process_with(&mut backend, "sopen 4242"), 0);
+
+        // 1. Map `plugin.dll` -> injected alias allows `gva`, `sread`, `sexp`, and `sunmap` by name.
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"smap C:\mods\v1\plugin.dll --base 0x0000020010000000"
+            ),
+            0
+        );
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "gva plugin.dll"), 0);
+        assert_eq!(backend.stdout_str(), "alias value: 0x20010000000\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sread plugin.dll 4 --compact"), 0);
+        assert_eq!(backend.stdout_str(), "hex: 4d5a9001\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sexp plugin.dll!PluginEntry"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "plugin.dll!PluginEntry = 0x0000020010001234\n"
+        );
+
+        // 2. Second mapping with same basename shadows alias LIFO; `sunmap plugin.dll` pops LIFO.
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"smap C:\mods\v2\plugin.dll --base 0x0000020020000000"
+            ),
+            0
+        );
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sread plugin.dll 4 --compact"), 0);
+        assert_eq!(backend.stdout_str(), "hex: 4d5a9002\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sunmap plugin.dll"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "unmapped image: 'plugin.dll' base=0x0000020020000000 detached=true\n"
+        );
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sread plugin.dll 4 --compact"), 0);
+        assert_eq!(backend.stdout_str(), "hex: 4d5a9001\n");
+
+        // 3. Mapped module sharing an OS module name (even with different ASCII case) MUST NOT
+        //    override the OS module alias, while `sunmap kernel32.dll` still unmaps the mapped copy.
+        assert_eq!(
+            process_with(
+                &mut backend,
+                r"smap C:\custom\kernel32.dll --base 0x0000020030000000"
+            ),
+            0
+        );
+        for query in ["gva kernel32.dll", "gva Kernel32.dll", "gva KERNEL32.DLL"] {
+            backend.clear_trace();
+            assert_eq!(process_with(&mut backend, query), 0, "query={query}");
+            assert_eq!(
+                backend.stdout_str(),
+                "alias value: 0x7FF820000000\n",
+                "mapped module must not override OS module alias for {query}"
+            );
+        }
+        backend.clear_trace();
+        assert_eq!(
+            process_with(&mut backend, "sread kernel32.dll 4 --compact"),
+            0
+        );
+        assert_eq!(backend.stdout_str(), "hex: aabbccdd\n");
+
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "sunmap kernel32.dll"), 0);
+        assert_eq!(
+            backend.stdout_str(),
+            "unmapped image: 'kernel32.dll' base=0x0000020030000000 detached=true\n"
+        );
+
+        // 4. Unmapping the remaining `plugin.dll` removes its alias on subsequent commands.
+        assert_eq!(process_with(&mut backend, "sunmap plugin.dll"), 0);
+        backend.clear_trace();
+        assert_eq!(process_with(&mut backend, "gva plugin.dll"), 1);
+        assert!(backend.stdout_str().contains("invalid alias_name"));
+    }
+
+    #[test]
+    fn session_mapped_end_to_end_real_session_manager_cli_flow() {
+        use core::cell::RefCell;
+        use std::rc::Rc;
+
+        use pe::{
+            DataDirectory, DosHeader, FileHeader, NtHeaders, OptionalHeader64, RelocBlock,
+            RelocEntry, RelocType, SectionHeader,
+        };
+        use shared::hypercall::{HcMemStatus, MemOpResponse};
+        use windows_sys::Win32::Foundation::{
+            ERROR_NO_MORE_FILES, FILETIME, HANDLE, STILL_ACTIVE, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            MODULEENTRY32W, PROCESSENTRY32W,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE,
+        };
+        use windows_sys::core::BOOL;
+
+        use crate::hypercall::{MemOpError, MemOpErrorKind};
+        use crate::nt::process::ProcessBackend;
+        use crate::nt::remote_alloc::{RemoteAllocBackend, RemoteMemoryInfo};
+        use crate::nt::thread::{AlignedContext, ThreadBackend};
+        use crate::sys::process::{ProcessResolveError, ResolvedProcess};
+        use crate::sys::session::{
+            SessionBackend, SessionManager, THREE_ARG_ADAPTER_STUB, ThreeArgParamBlock,
+            test_backend::with_mock,
+        };
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+
+        const TARGET_PID: u32 = 4242;
+        const TARGET_CR3: u64 = 0x0000_0001_4242_0000;
+        const WRITER_CR3: u64 = 0x0000_0001_1111_0000;
+        const TARGET_EPROCESS: u64 = 0xFFFF_B400_1234_0000;
+        const MAIN_BASE: u64 = 0x0000_7FF6_1000_0000;
+        const DLL_PREF_BASE: u64 = 0x0000_0001_8000_0000;
+        const DLL_MAPPED_BASE: u64 = 0x0000_0200_4000_0000;
+        const PROC_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x1010);
+        const MOD_SNAP_HANDLE: HANDLE = core::ptr::without_provenance_mut(0x2020);
+
+        fn put_u16(buf: &mut [u8], off: usize, v: u16) {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_i32(buf: &mut [u8], off: usize, v: i32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        fn copy_wide(dst: &mut [u16], s: &str) {
+            dst.fill(0);
+            for (slot, unit) in dst.iter_mut().zip(s.encode_utf16()) {
+                *slot = unit;
+            }
+        }
+
+        // Minimal mapped-layout main executable image for `sopen` header verification.
+        fn build_main_exe() -> Vec<u8> {
+            let mut img = vec![0u8; 0x2000];
+            put_u16(&mut img, 0x00, DosHeader::DOS_MAGIC);
+            let lfanew = 0x80usize;
+            put_i32(&mut img, 0x3C, lfanew as i32);
+            put_u32(&mut img, lfanew, NtHeaders::NT_SIGNATURE);
+            put_u16(&mut img, lfanew + 0x04, FileHeader::MACHINE_X64);
+            put_u16(&mut img, lfanew + 0x06, 1);
+            put_u16(&mut img, lfanew + 0x14, 0x00F0);
+            put_u16(&mut img, lfanew + 0x16, 0x0022);
+            let opt = lfanew + NtHeaders::OPTIONAL_HEADER_OFFSET;
+            put_u16(&mut img, opt, OptionalHeader64::HDR64_MAGIC);
+            put_u32(&mut img, opt + 0x38, 0x2000);
+            put_u32(&mut img, opt + 0x3C, 0x0400);
+            put_u32(&mut img, opt + 0x6C, 16);
+            let sec0 = opt + 0x00F0;
+            img[sec0..sec0 + 8].copy_from_slice(b".text\0\0\0");
+            put_u32(&mut img, sec0 + 0x08, 0x1000);
+            put_u32(&mut img, sec0 + 0x0C, 0x1000);
+            put_u32(&mut img, sec0 + 0x10, 0x1000);
+            put_u32(&mut img, sec0 + 0x14, 0x1000);
+            put_u32(&mut img, sec0 + 0x24, 0x6000_0020);
+            img
+        }
+
+        // Valid disk-layout PE32+ x64 DLL with `.text` (entry + exported fn), `.rdata` (export
+        // directory for `MappedFn`), `.data` (1 DIR64 pointer), and `.reloc` (1 DIR64 fixup).
+        fn build_synth_disk_dll() -> Vec<u8> {
+            let lfanew = 0x80usize;
+            let opt_size = 0x00F0u16;
+            let file_align = 0x200u32;
+            let sec_align = 0x1000u32;
+            let size_of_headers = 0x400u32;
+
+            let mut text = vec![0xC3u8; 0x200];
+            text[0] = 0xB8; // mov eax, 1; ret
+            text[1] = 0x01;
+            text[2] = 0x00;
+            text[3] = 0x00;
+            text[4] = 0x00;
+            text[5] = 0xC3;
+
+            let mut rdata = vec![0u8; 0x200];
+            let exp_rva = 0x2000u32;
+            put_u32(&mut rdata, 0x10, 1); // Base
+            put_u32(&mut rdata, 0x14, 1); // NumberOfFunctions
+            put_u32(&mut rdata, 0x18, 1); // NumberOfNames
+            put_u32(&mut rdata, 0x1C, exp_rva + 0x40); // AddressOfFunctions
+            put_u32(&mut rdata, 0x20, exp_rva + 0x44); // AddressOfNames
+            put_u32(&mut rdata, 0x24, exp_rva + 0x48); // AddressOfNameOrdinals
+            put_u32(&mut rdata, 0x40, 0x1010); // MappedFn RVA
+            put_u32(&mut rdata, 0x44, exp_rva + 0x50); // "MappedFn"
+            put_u16(&mut rdata, 0x48, 0);
+            rdata[0x50..0x59].copy_from_slice(b"MappedFn\0");
+
+            let mut data = vec![0u8; 0x200];
+            put_u64(&mut data, 0x00, DLL_PREF_BASE + 0x1010);
+
+            let mut reloc = vec![0u8; 0x200];
+            let block_size = (RelocBlock::SIZE + 4) as u32;
+            put_u32(&mut reloc, 0x00, 0x3000); // .data page RVA
+            put_u32(&mut reloc, 0x04, block_size);
+            put_u16(&mut reloc, 0x08, RelocEntry::new(RelocType::Dir64, 0x00).raw());
+            put_u16(&mut reloc, 0x0A, RelocEntry::new(RelocType::Absolute, 0).raw());
+
+            let sections: [([u8; 8], u32, u32, u32, &[u8]); 4] = [
+                (*b".text\0\0\0", 0x1000, 0x100, 0x6000_0020, &text),
+                (*b".rdata\0\0", 0x2000, 0x200, 0x4000_0040, &rdata),
+                (*b".data\0\0\0", 0x3000, 0x100, 0xC000_0040, &data),
+                (*b".reloc\0\0", 0x4000, block_size, 0x4200_0040, &reloc),
+            ];
+
+            let mut buf = vec![0u8; size_of_headers as usize + sections.len() * 0x200];
+            put_u16(&mut buf, 0x00, DosHeader::DOS_MAGIC);
+            put_i32(&mut buf, 0x3C, lfanew as i32);
+            put_u32(&mut buf, lfanew, NtHeaders::NT_SIGNATURE);
+            put_u16(&mut buf, lfanew + 0x04, FileHeader::MACHINE_X64);
+            put_u16(&mut buf, lfanew + 0x06, sections.len() as u16);
+            put_u16(&mut buf, lfanew + 0x14, opt_size);
+            put_u16(
+                &mut buf,
+                lfanew + 0x16,
+                FileHeader::CHAR_EXECUTABLE_IMAGE | FileHeader::CHAR_DLL,
+            );
+
+            let opt = lfanew + NtHeaders::OPTIONAL_HEADER_OFFSET;
+            put_u16(&mut buf, opt, OptionalHeader64::HDR64_MAGIC);
+            put_u32(&mut buf, opt + 0x10, 0x1000); // AddressOfEntryPoint
+            put_u32(&mut buf, opt + 0x14, 0x1000);
+            put_u64(&mut buf, opt + 0x18, DLL_PREF_BASE);
+            put_u32(&mut buf, opt + 0x20, sec_align);
+            put_u32(&mut buf, opt + 0x24, file_align);
+            put_u32(&mut buf, opt + 0x38, 0x5000); // SizeOfImage
+            put_u32(&mut buf, opt + 0x3C, size_of_headers);
+            put_u16(&mut buf, opt + 0x44, 3);
+            put_u16(&mut buf, opt + 0x46, 0x0160);
+            put_u32(&mut buf, opt + 0x6C, DataDirectory::COUNT as u32);
+
+            // Export dir + BaseReloc dir
+            let dirs_off = opt + OptionalHeader64::FIXED_SIZE;
+            put_u32(&mut buf, dirs_off + DataDirectory::EXPORT_INDEX * 8, exp_rva);
+            put_u32(&mut buf, dirs_off + DataDirectory::EXPORT_INDEX * 8 + 4, 0x200);
+            put_u32(&mut buf, dirs_off + DataDirectory::BASERELOC_INDEX * 8, 0x4000);
+            put_u32(
+                &mut buf,
+                dirs_off + DataDirectory::BASERELOC_INDEX * 8 + 4,
+                block_size,
+            );
+
+            let sec_table = opt + usize::from(opt_size);
+            for (idx, &(name, va, vsize, chars, raw)) in sections.iter().enumerate() {
+                let raw_ptr = size_of_headers + (idx as u32) * 0x200;
+                let sh = sec_table + idx * SectionHeader::SIZE;
+                buf[sh..sh + 8].copy_from_slice(&name);
+                put_u32(&mut buf, sh + 0x08, vsize);
+                put_u32(&mut buf, sh + 0x0C, va);
+                put_u32(&mut buf, sh + 0x10, 0x200);
+                put_u32(&mut buf, sh + 0x14, raw_ptr);
+                put_u32(&mut buf, sh + 0x24, chars);
+                buf[raw_ptr as usize..raw_ptr as usize + raw.len()].copy_from_slice(raw);
+            }
+            buf
+        }
+
+        struct HostState {
+            last_error: u32,
+            pages: BTreeMap<u64, [u8; 0x1000]>,
+            regions: BTreeMap<u64, (usize, u32)>,
+            page_prots: BTreeMap<u64, u32>,
+            next_alloc: u64,
+            freed_bases: Vec<u64>,
+            remote_thread_calls: usize,
+            three_arg_calls: Vec<(u64, u64, u64, u64)>,
+            mod_enum_idx: usize,
+        }
+
+        struct RealMapBackend(Rc<RefCell<HostState>>);
+
+        impl ProcessBackend for RealMapBackend {
+            fn open_process(&self, _access: u32, _inherit: bool, pid: u32) -> HANDLE {
+                if pid == TARGET_PID {
+                    PROC_HANDLE
+                } else {
+                    self.0.borrow_mut().last_error = 87;
+                    core::ptr::null_mut()
+                }
+            }
+            unsafe fn close_handle(&self, _handle: HANDLE) -> BOOL {
+                1
+            }
+            unsafe fn get_exit_code_process(&self, _handle: HANDLE, exit_code: &mut u32) -> BOOL {
+                *exit_code = STILL_ACTIVE as u32;
+                1
+            }
+            unsafe fn wait_for_single_object(&self, _handle: HANDLE, _timeout_ms: u32) -> u32 {
+                WAIT_TIMEOUT
+            }
+            unsafe fn get_process_times(
+                &self,
+                _handle: HANDLE,
+                creation: &mut FILETIME,
+                _exit: &mut FILETIME,
+                _kernel: &mut FILETIME,
+                _user: &mut FILETIME,
+            ) -> BOOL {
+                creation.dwLowDateTime = 0x0000_0001;
+                creation.dwHighDateTime = 0x01DB_0000;
+                1
+            }
+            unsafe fn is_wow64_process(&self, _handle: HANDLE, is_wow64: &mut BOOL) -> BOOL {
+                *is_wow64 = 0;
+                1
+            }
+            fn get_current_process_id(&self) -> u32 {
+                1000
+            }
+            fn create_toolhelp32_snapshot(&self, _flags: u32, _pid: u32) -> HANDLE {
+                self.0.borrow_mut().mod_enum_idx = 0;
+                MOD_SNAP_HANDLE
+            }
+            unsafe fn process32_first_w(
+                &self,
+                _snap: HANDLE,
+                _entry: &mut PROCESSENTRY32W,
+            ) -> BOOL {
+                self.0.borrow_mut().last_error = ERROR_NO_MORE_FILES;
+                0
+            }
+            unsafe fn process32_next_w(
+                &self,
+                _snap: HANDLE,
+                _entry: &mut PROCESSENTRY32W,
+            ) -> BOOL {
+                self.0.borrow_mut().last_error = ERROR_NO_MORE_FILES;
+                0
+            }
+            unsafe fn module32_first_w(&self, snap: HANDLE, entry: &mut MODULEENTRY32W) -> BOOL {
+                self.0.borrow_mut().mod_enum_idx = 0;
+                // SAFETY: Delegates to `module32_next_w` in the same test backend.
+                unsafe { self.module32_next_w(snap, entry) }
+            }
+            unsafe fn module32_next_w(&self, _snap: HANDLE, entry: &mut MODULEENTRY32W) -> BOOL {
+                let mut st = self.0.borrow_mut();
+                if st.mod_enum_idx > 0 {
+                    st.last_error = ERROR_NO_MORE_FILES;
+                    return 0;
+                }
+                st.mod_enum_idx = 1;
+                entry.modBaseAddr = core::ptr::without_provenance_mut(MAIN_BASE as usize);
+                entry.modBaseSize = 0x2000;
+                copy_wide(&mut entry.szModule, "TargetApp.exe");
+                copy_wide(&mut entry.szExePath, r"C:\Apps\TargetApp.exe");
+                1
+            }
+            fn get_last_error(&self) -> u32 {
+                self.0.borrow().last_error
+            }
+        }
+
+        impl RemoteAllocBackend for RealMapBackend {
+            unsafe fn virtual_alloc_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                size: usize,
+                _alloc_type: u32,
+                protect: u32,
+            ) -> Result<u64, u32> {
+                let mut st = self.0.borrow_mut();
+                let alloc_len = size.max(0x1000).next_multiple_of(0x1000);
+                let base = if address != 0 {
+                    address
+                } else {
+                    let b = st.next_alloc;
+                    st.next_alloc += (alloc_len as u64).next_multiple_of(0x10000);
+                    b
+                };
+                st.regions.insert(base, (alloc_len, protect));
+                for off in (0..alloc_len).step_by(0x1000) {
+                    let page = base + off as u64;
+                    st.page_prots.insert(page, protect);
+                    st.pages.entry(page).or_insert([0u8; 0x1000]);
+                }
+                Ok(base)
+            }
+            unsafe fn virtual_protect_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                size: usize,
+                new_protect: u32,
+            ) -> Result<u32, u32> {
+                let mut st = self.0.borrow_mut();
+                let start_page = address & !0xFFF;
+                let end = address.saturating_add(size as u64);
+                let old = st
+                    .page_prots
+                    .get(&start_page)
+                    .copied()
+                    .unwrap_or(PAGE_READWRITE);
+                let mut cur = start_page;
+                while cur < end {
+                    st.page_prots.insert(cur, new_protect);
+                    cur += 0x1000;
+                }
+                Ok(old)
+            }
+            unsafe fn virtual_free_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                _size: usize,
+                _free_type: u32,
+            ) -> Result<(), u32> {
+                let mut st = self.0.borrow_mut();
+                if let Some((len, _)) = st.regions.remove(&address) {
+                    for off in (0..len).step_by(0x1000) {
+                        let page = address + off as u64;
+                        st.pages.remove(&page);
+                        st.page_prots.remove(&page);
+                    }
+                    st.freed_bases.push(address);
+                    Ok(())
+                } else {
+                    Err(87)
+                }
+            }
+            unsafe fn virtual_query_ex(
+                &self,
+                _process: HANDLE,
+                address: u64,
+            ) -> Result<RemoteMemoryInfo, u32> {
+                let st = self.0.borrow();
+                for (&base, &(len, prot)) in &st.regions {
+                    if address >= base && address < base + len as u64 {
+                        return Ok(RemoteMemoryInfo {
+                            base_address: address & !0xFFF,
+                            allocation_base: base,
+                            allocation_protect: prot,
+                            region_size: len,
+                            state: MEM_COMMIT,
+                            protect: st
+                                .page_prots
+                                .get(&(address & !0xFFF))
+                                .copied()
+                                .unwrap_or(prot),
+                            mem_type: MEM_PRIVATE,
+                        });
+                    }
+                }
+                Err(87)
+            }
+            unsafe fn read_process_memory(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                out: &mut [u8],
+            ) -> Result<usize, u32> {
+                let st = self.0.borrow();
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = address + i as u64;
+                    let page = va & !0xFFF;
+                    let off = (va as usize) & 0xFFF;
+                    let Some(buf) = st.pages.get(&page) else {
+                        return Err(299);
+                    };
+                    *slot = buf[off];
+                }
+                Ok(out.len())
+            }
+            unsafe fn write_process_memory(
+                &self,
+                _process: HANDLE,
+                address: u64,
+                data: &[u8],
+            ) -> Result<usize, u32> {
+                let mut st = self.0.borrow_mut();
+                for (i, &b) in data.iter().enumerate() {
+                    let va = address + i as u64;
+                    let page = va & !0xFFF;
+                    let off = (va as usize) & 0xFFF;
+                    let Some(buf) = st.pages.get_mut(&page) else {
+                        return Err(299);
+                    };
+                    buf[off] = b;
+                }
+                Ok(data.len())
+            }
+        }
+
+        impl ThreadBackend for RealMapBackend {
+            fn open_thread(&self, _access: u32, _inherit: bool, _tid: u32) -> Result<HANDLE, u32> {
+                self.0.borrow_mut().remote_thread_calls += 1;
+                Err(5)
+            }
+            unsafe fn close_handle(&self, _handle: HANDLE) -> BOOL {
+                1
+            }
+            unsafe fn suspend_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Err(5)
+            }
+            unsafe fn resume_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Err(5)
+            }
+            unsafe fn get_thread_context(
+                &self,
+                _handle: HANDLE,
+                _ctx: &mut AlignedContext,
+            ) -> Result<(), u32> {
+                Err(5)
+            }
+            unsafe fn set_thread_context(
+                &self,
+                _handle: HANDLE,
+                _ctx: &AlignedContext,
+            ) -> Result<(), u32> {
+                Err(5)
+            }
+            unsafe fn create_remote_thread(
+                &self,
+                _process: HANDLE,
+                _stack_size: usize,
+                start: u64,
+                param: u64,
+                _flags: u32,
+            ) -> Result<(HANDLE, u32), u32> {
+                let mut st = self.0.borrow_mut();
+                st.remote_thread_calls += 1;
+                let stub_page = start & !0xFFF;
+                let stub_ok = st
+                    .pages
+                    .get(&stub_page)
+                    .is_some_and(|p| &p[..THREE_ARG_ADAPTER_STUB.len()] == &THREE_ARG_ADAPTER_STUB);
+                assert!(stub_ok, "expected THREE_ARG_ADAPTER_STUB at 0x{start:x}");
+                let param_page = param & !0xFFF;
+                let raw = st
+                    .pages
+                    .get(&param_page)
+                    .expect("param page mapped")[..ThreeArgParamBlock::SIZE]
+                    .try_into()
+                    .expect("ThreeArgParamBlock size");
+                let mut block = ThreeArgParamBlock::from_le_bytes(&raw);
+                st.three_arg_calls
+                    .push((block.target_va, block.arg1, block.arg2, block.arg3));
+                block.completed = 1;
+                block.result = 1;
+                let page_buf = st.pages.get_mut(&param_page).expect("param page mapped");
+                page_buf[..ThreeArgParamBlock::SIZE].copy_from_slice(&block.to_le_bytes());
+                Ok((core::ptr::without_provenance_mut(0x5050), 9001))
+            }
+            unsafe fn wait_for_single_object(
+                &self,
+                _handle: HANDLE,
+                _timeout_ms: u32,
+            ) -> Result<u32, u32> {
+                Ok(WAIT_OBJECT_0)
+            }
+            unsafe fn get_exit_code_thread(&self, _handle: HANDLE) -> Result<u32, u32> {
+                Ok(1)
+            }
+        }
+
+        impl SessionBackend for RealMapBackend {
+            unsafe fn resolve_process_cr3(
+                &self,
+                _kernel: &KernelState,
+                pid: u32,
+            ) -> Result<ResolvedProcess, ProcessResolveError> {
+                if pid == TARGET_PID {
+                    Ok(ResolvedProcess {
+                        pid,
+                        eprocess: TARGET_EPROCESS,
+                        cr3: TARGET_CR3,
+                        raw_directory_table_base: TARGET_CR3,
+                    })
+                } else {
+                    Err(ProcessResolveError::ProcessNotFound { pid, visited: 0 })
+                }
+            }
+            unsafe fn translate_va(&self, cr3: u64, va: u64) -> u64 {
+                if cr3 == TARGET_CR3 {
+                    let page = va & !0xFFF;
+                    if self.0.borrow().pages.contains_key(&page) {
+                        0x0000_0003_0000_0000 | (va & 0x0FFF_FFFF)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            }
+            unsafe fn mem_read(
+                &self,
+                _writer_cr3: u64,
+                target_cr3: u64,
+                target_addr: u64,
+                out: &mut [u8],
+            ) -> Result<(), MemOpError> {
+                assert_eq!(target_cr3, TARGET_CR3);
+                let st = self.0.borrow();
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let va = target_addr + i as u64;
+                    let page = va & !0xFFF;
+                    let off = (va as usize) & 0xFFF;
+                    let Some(buf) = st.pages.get(&page) else {
+                        return Err(MemOpError {
+                            kind: MemOpErrorKind::HypervisorStatus(
+                                HcMemStatus::TargetTranslationFailed,
+                            ),
+                            status: Some(HcMemStatus::TargetTranslationFailed),
+                            raw_response: MemOpResponse(0),
+                            bytes_transferred: i,
+                        });
+                    };
+                    *slot = buf[off];
+                }
+                Ok(())
+            }
+            unsafe fn mem_write(
+                &self,
+                _writer_cr3: u64,
+                target_cr3: u64,
+                target_addr: u64,
+                data: &[u8],
+            ) -> Result<(), MemOpError> {
+                assert_eq!(target_cr3, TARGET_CR3);
+                let mut st = self.0.borrow_mut();
+                for (i, &b) in data.iter().enumerate() {
+                    let va = target_addr + i as u64;
+                    let page = va & !0xFFF;
+                    let off = (va as usize) & 0xFFF;
+                    let Some(buf) = st.pages.get_mut(&page) else {
+                        return Err(MemOpError {
+                            kind: MemOpErrorKind::HypervisorStatus(
+                                HcMemStatus::TargetTranslationFailed,
+                            ),
+                            status: Some(HcMemStatus::TargetTranslationFailed),
+                            raw_response: MemOpResponse(0),
+                            bytes_transferred: i,
+                        });
+                    };
+                    buf[off] = b;
+                }
+                Ok(())
+            }
+            fn sleep_ms(&self, _ms: u32) {}
+        }
+
+        struct RealSessionMapCli {
+            kernel: KernelState,
+            sessions: SessionManager,
+            files: HashMap<PathBuf, Vec<u8>>,
+            stdout: Vec<u8>,
+        }
+
+        impl RealSessionMapCli {
+            fn take_stdout(&mut self) -> String {
+                String::from_utf8(core::mem::take(&mut self.stdout)).expect("UTF-8 stdout")
+            }
+        }
+
+        impl CommandBackend for RealSessionMapCli {
+            fn curr_cr3(&mut self) -> u64 {
+                WRITER_CR3
+            }
+            fn translate_va(&mut self, _cr3: u64, _va: u64) -> u64 {
+                0
+            }
+            fn phys_copy(&mut self, _src: u64, _dst: u64, _size: u64) -> bool {
+                false
+            }
+            fn virt_copy(&mut self, _sc: u64, _sv: u64, _dc: u64, _dv: u64, _sz: u64) -> bool {
+                false
+            }
+            fn hide_page(&mut self, _gpa: u64) -> bool {
+                false
+            }
+            fn rem_heap_size(&mut self) -> usize {
+                0
+            }
+            fn flush_logs(&mut self, _out: &mut [LogEntry]) -> usize {
+                0
+            }
+            fn parse_modules(&mut self) {}
+            fn kernel_state(&self) -> &KernelState {
+                &self.kernel
+            }
+            fn ensure_hooks_init(&mut self) -> bool {
+                false
+            }
+            fn hook_install(&mut self, _va: usize, _pre: &[u8], _post: &[u8], _mon: bool) -> bool {
+                false
+            }
+            fn hook_remove(&mut self, _va: usize) -> bool {
+                false
+            }
+            fn dump_to_disk(&mut self, _path: &Path, _va: u64) -> bool {
+                false
+            }
+            fn script_compile(&mut self, _src: &str, _aliases: &super::alias::AliasMap) -> Vec<u8> {
+                Vec::new()
+            }
+            fn script_compile_file(
+                &mut self,
+                _path: &Path,
+                _aliases: &super::alias::AliasMap,
+            ) -> Vec<u8> {
+                Vec::new()
+            }
+            fn resolve_process_name(&mut self, _name: &str) -> Result<u32, String> {
+                Err("not used".to_string())
+            }
+            fn session_open(&mut self, pid: u32) -> Result<SessionStatus, String> {
+                self.sessions.open(&self.kernel, pid).map_err(|e| e.to_string())
+            }
+            fn session_close(&mut self) -> TeardownReport {
+                self.sessions.close()
+            }
+            fn session_status(&self) -> Option<SessionStatus> {
+                self.sessions.status()
+            }
+            fn session_modules(&self) -> Result<Vec<ProcessModule>, String> {
+                self.sessions
+                    .modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn session_refresh_modules(&mut self) -> Result<Vec<ProcessModule>, String> {
+                self.sessions
+                    .refresh_modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn session_resolve_module(&self, name: &str) -> Result<ProcessModule, String> {
+                self.sessions
+                    .resolve_module(name)
+                    .cloned()
+                    .map_err(|e| e.to_string())
+            }
+            fn session_resolve_export(&self, module: &str, symbol: &str) -> Result<u64, String> {
+                self.sessions
+                    .resolve_export(module, symbol)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_read_memory(&self, addr: u64, out: &mut [u8]) -> Result<(), String> {
+                self.sessions.read_memory(addr, out).map_err(|e| e.to_string())
+            }
+            fn session_write_memory(&mut self, addr: u64, data: &[u8]) -> Result<(), String> {
+                self.sessions
+                    .write_memory(addr, data)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_alloc_region(
+                &mut self,
+                preferred_base: u64,
+                size: usize,
+                protect: u32,
+            ) -> Result<u64, String> {
+                self.sessions
+                    .alloc_region_at(preferred_base, size, protect)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_protect_region(
+                &mut self,
+                base: u64,
+                offset: usize,
+                len: Option<usize>,
+                new_protect: u32,
+            ) -> Result<u32, String> {
+                self.sessions
+                    .protect_region(base, offset, len, new_protect)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_free_region(&mut self, base: u64) -> Result<(), String> {
+                self.sessions.free_region(base).map_err(|e| e.to_string())
+            }
+            fn session_regions(&self) -> Result<Vec<RegionSnapshot>, String> {
+                self.sessions.regions().map_err(|e| e.to_string())
+            }
+            fn session_load_module(
+                &mut self,
+                path: &str,
+                mode: InvokeMode,
+                timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                self.sessions
+                    .load_module_with(path, mode, timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_unload_module(
+                &mut self,
+                name: &str,
+                mode: InvokeMode,
+                timeout_ms: u32,
+            ) -> Result<LoadedModuleRecord, String> {
+                self.sessions
+                    .unload_module_with(name, mode, timeout_ms)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_loaded_modules(&self) -> Result<Vec<LoadedModuleRecord>, String> {
+                self.sessions
+                    .loaded_modules()
+                    .map(|m| m.to_vec())
+                    .map_err(|e| e.to_string())
+            }
+            fn session_map_image(
+                &mut self,
+                path: &str,
+                pe_bytes: &[u8],
+                opts: MapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                self.sessions
+                    .map_image(path, pe_bytes, opts)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_unmap_image(
+                &mut self,
+                target: UnmapTarget<'_>,
+                opts: UnmapImageOptions,
+            ) -> Result<MappedModuleInfo, String> {
+                self.sessions
+                    .unmap_image_with(target, opts)
+                    .map_err(|e| e.to_string())
+            }
+            fn session_mapped_modules(&self) -> Result<Vec<MappedModuleInfo>, String> {
+                self.sessions.mapped_modules().map_err(|e| e.to_string())
+            }
+            fn lifecycle_launch(
+                &mut self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_attach(
+                &mut self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<LifecycleSnapshot, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_load(
+                &mut self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadedModuleReady, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_launch(
+                &self,
+                _spec: &LaunchSpec,
+                _policy: LifecyclePolicy,
+                _attach_timeout_ms: u32,
+            ) -> Result<LaunchDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_attach(
+                &self,
+                _target: &AttachTarget,
+                _attach_timeout_ms: u32,
+            ) -> Result<AttachDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_dry_run_load(
+                &self,
+                _spec: &ModuleLoadSpec,
+            ) -> Result<LoadDryRunPlan, LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn lifecycle_procs(
+                &self,
+                _filter: Option<&str>,
+                _include_all: bool,
+            ) -> Result<Vec<InspectedProcess>, LifecycleCommandError> {
+                Ok(Vec::new())
+            }
+            fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+                LifecycleSnapshot {
+                    phase: LifecyclePhase::Idle,
+                    launched_by_controller: false,
+                    pid: None,
+                    primary_tid: None,
+                    creation_time: None,
+                    session: None,
+                    tainted: false,
+                    taint_reason: None,
+                    exit_code: None,
+                    ready_events: Vec::new(),
+                    stop_events: Vec::new(),
+                }
+            }
+            fn lifecycle_poll_events(&mut self) -> Vec<LifecycleEvent> {
+                Vec::new()
+            }
+            fn lifecycle_teardown(&mut self) -> LifecycleTeardownReport {
+                LifecycleTeardownReport::default()
+            }
+            fn lifecycle_cancel(&mut self) -> Result<(), LifecycleCommandError> {
+                Err(LifecycleCommandError::no_active_lifecycle())
+            }
+            fn read_file_bytes(&mut self, path: &Path) -> Result<Vec<u8>, String> {
+                self.files
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| format!("file not found: '{}'", path.display()))
+            }
+            fn write_file_bytes(&mut self, _path: &Path, _data: &[u8]) -> Result<(), String> {
+                Err("not used".to_string())
+            }
+            fn write_stdout(&mut self, bytes: &[u8]) {
+                self.stdout.extend_from_slice(bytes);
+            }
+            fn flush_stdout(&mut self) {}
+            fn flush_all_streams(&mut self) {}
+        }
+
+        let mut pages = BTreeMap::new();
+        for (i, chunk) in build_main_exe().chunks(0x1000).enumerate() {
+            let mut page = [0u8; 0x1000];
+            page[..chunk.len()].copy_from_slice(chunk);
+            pages.insert(MAIN_BASE + (i as u64) * 0x1000, page);
+        }
+        let state = Rc::new(RefCell::new(HostState {
+            last_error: 0,
+            pages,
+            regions: BTreeMap::new(),
+            page_prots: BTreeMap::new(),
+            next_alloc: 0x0000_0200_1000_0000,
+            freed_bases: Vec::new(),
+            remote_thread_calls: 0,
+            three_arg_calls: Vec::new(),
+            mod_enum_idx: 0,
+        }));
+        let dll_bytes = build_synth_disk_dll();
+
+        with_mock(RealMapBackend(Rc::clone(&state)), || {
+            let mut cli = RealSessionMapCli {
+                kernel: KernelState {
+                    user_cr3: WRITER_CR3,
+                    kernel_cr3: WRITER_CR3,
+                    modules_list: HashMap::new(),
+                },
+                sessions: SessionManager::new(),
+                files: HashMap::from([(PathBuf::from(r"C:\mods\synth.dll"), dll_bytes)]),
+                stdout: Vec::new(),
+            };
+
+            assert_eq!(process_with(&mut cli, "sopen 4242"), 0);
+            let _ = cli.take_stdout();
+
+            // 1. `--no-entry`: map PE32+ DLL with explicit relocated base & `--strict-base`
+            //    (zero code execution).
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    r"smap C:\mods\synth.dll --base 0x0000020040000000 --strict-base --no-entry"
+                ),
+                0
+            );
+            assert_eq!(
+                cli.take_stdout(),
+                "mapped image: 'synth.dll' base=0x0000020040000000 size=0x5000 entry=0x0000020040001000 relocs=1 imports=0 tls_callbacks=0 initialized=false path='C:\\mods\\synth.dll'\n"
+            );
+            assert_eq!(state.borrow().remote_thread_calls, 0);
+            assert_eq!(
+                state.borrow().page_prots.get(&(DLL_MAPPED_BASE + 0x1000)),
+                Some(&PAGE_EXECUTE_READ)
+            );
+            assert_eq!(
+                state.borrow().page_prots.get(&(DLL_MAPPED_BASE + 0x2000)),
+                Some(&PAGE_READONLY)
+            );
+            assert_eq!(
+                state.borrow().page_prots.get(&(DLL_MAPPED_BASE + 0x3000)),
+                Some(&PAGE_READWRITE)
+            );
+
+            // Injected alias enables `sread synth.dll ...`, real `sexp synth.dll!MappedFn`, `sstatus`, `slist mapped`.
+            assert_eq!(process_with(&mut cli, "sread synth.dll 2 --compact"), 0);
+            assert_eq!(cli.take_stdout(), "hex: 4d5a\n");
+
+            assert_eq!(process_with(&mut cli, "sexp synth.dll!MappedFn"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "synth.dll!MappedFn = 0x0000020040001010\n"
+            );
+
+            assert_eq!(process_with(&mut cli, "sstatus"), 0);
+            assert!(cli.take_stdout().contains("mapped_modules=1"));
+
+            assert_eq!(process_with(&mut cli, "slist mapped"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                concat!(
+                    "mapped images (1):\n",
+                    "  [0] 'synth.dll' base=0x0000020040000000 size=0x5000 entry=0x0000020040001000 initialized=false path='C:\\mods\\synth.dll'\n"
+                )
+            );
+
+            // `sunmap synth.dll` skips detach (uninitialized) and frees allocation.
+            assert_eq!(process_with(&mut cli, "sunmap synth.dll"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "unmapped image: 'synth.dll' base=0x0000020040000000 detached=false\n"
+            );
+            assert_eq!(state.borrow().freed_bases, vec![DLL_MAPPED_BASE]);
+            assert_eq!(state.borrow().remote_thread_calls, 0);
+
+            // 2. Default `smap` runs initializer (`DLL_PROCESS_ATTACH=1`), prints
+            //    `initialized=true entry_result=0x1`, and `sunmap` runs `DLL_PROCESS_DETACH=0`.
+            state.borrow_mut().freed_bases.clear();
+            assert_eq!(
+                process_with(
+                    &mut cli,
+                    r"smap C:\mods\synth.dll --base 0x0000020040000000 --strict-base"
+                ),
+                0
+            );
+            assert_eq!(
+                cli.take_stdout(),
+                "mapped image: 'synth.dll' base=0x0000020040000000 size=0x5000 entry=0x0000020040001000 relocs=1 imports=0 tls_callbacks=0 initialized=true entry_result=0x1 path='C:\\mods\\synth.dll'\n"
+            );
+            assert_eq!(
+                state.borrow().three_arg_calls,
+                vec![(DLL_MAPPED_BASE + 0x1000, DLL_MAPPED_BASE, 1, 0)]
+            );
+            assert_eq!(process_with(&mut cli, "slist mapped"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                concat!(
+                    "mapped images (1):\n",
+                    "  [0] 'synth.dll' base=0x0000020040000000 size=0x5000 entry=0x0000020040001000 initialized=true path='C:\\mods\\synth.dll'\n"
+                )
+            );
+
+            assert_eq!(process_with(&mut cli, "sunmap synth.dll"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "unmapped image: 'synth.dll' base=0x0000020040000000 detached=true\n"
+            );
+            assert_eq!(
+                state.borrow().three_arg_calls,
+                vec![
+                    (DLL_MAPPED_BASE + 0x1000, DLL_MAPPED_BASE, 1, 0),
+                    (DLL_MAPPED_BASE + 0x1000, DLL_MAPPED_BASE, 0, 0),
+                ]
+            );
+            assert!(state.borrow().freed_bases.contains(&DLL_MAPPED_BASE));
+
+            // 3. Re-map (initialized) and verify `sunmap --no-detach` skips detach.
+            state.borrow_mut().three_arg_calls.clear();
+            assert_eq!(process_with(&mut cli, r"smap C:\mods\synth.dll"), 0);
+            let _ = cli.take_stdout();
+            assert_eq!(process_with(&mut cli, "sunmap synth.dll --no-detach"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                format!("unmapped image: 'synth.dll' base=0x{DLL_PREF_BASE:016x} detached=false\n")
+            );
+            assert_eq!(
+                state.borrow().three_arg_calls,
+                vec![(DLL_PREF_BASE + 0x1000, DLL_PREF_BASE, 1, 0)]
+            );
+
+            // 4. Re-map (initialized) and verify `sclose` invokes detach before freeing and
+            //    reports `mapped_modules=1`.
+            state.borrow_mut().three_arg_calls.clear();
+            state.borrow_mut().freed_bases.clear();
+            assert_eq!(process_with(&mut cli, r"smap C:\mods\synth.dll"), 0);
+            let _ = cli.take_stdout();
+            assert_eq!(process_with(&mut cli, "sclose"), 0);
+            assert_eq!(
+                cli.take_stdout(),
+                "session closed: process_alive=true skipped_remote_ops=false thread_restored=false mapped_modules=1 unloaded_modules=0 freed_regions=0\n"
+            );
+            assert_eq!(
+                state.borrow().three_arg_calls,
+                vec![
+                    (DLL_PREF_BASE + 0x1000, DLL_PREF_BASE, 1, 0),
+                    (DLL_PREF_BASE + 0x1000, DLL_PREF_BASE, 0, 0),
+                ]
+            );
+            assert!(state.borrow().freed_bases.contains(&DLL_PREF_BASE));
+        });
     }
 }

@@ -1,13 +1,18 @@
 use core::mem::size_of;
 
-use crate::export::{ExportBytesInfo, ExportBytesIter, ExportInfo, ExportIter};
+use crate::export::{
+    ExportBytesInfo, ExportBytesIter, ExportInfo, ExportIter, ExportOrdinalInfo,
+    find_export_by_ordinal,
+};
 use crate::headers::{
     DataDirectory, DosHeader, FileHeader, NtHeaders, OptionalHeader64, read_pod, read_u32_le,
     write_pod,
 };
-use crate::reloc::RelocIter;
+use crate::import::{ImportDescriptor, ImportDescriptorIter, ImportThunkIter};
+use crate::reloc::{RelocIter, RelocStrictIter};
 use crate::section::{SectionHeader, SectionIter, SectionMutIter};
 use crate::sig::scan_range;
+use crate::tls::{TlsDirectory64, read_tls_directory64};
 
 /// Section-filtering options for PE image signature scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,12 +269,53 @@ impl<'a> ImageRef<'a> {
         self.find_export_bytes(name).map(|exp| exp.rva)
     }
 
+    /// Looks up an export directly by 16-bit `ordinal` in `AddressOfFunctions[ordinal - base]`.
+    ///
+    /// Supports ordinal-only export tables and reports whether the target RVA falls inside the
+    /// export directory (forwarded export).
+    pub fn find_export_by_ordinal(&self, ordinal: u16) -> Option<ExportOrdinalInfo> {
+        let dir = self.data_directory(DataDirectory::EXPORT_INDEX)?;
+        find_export_by_ordinal(self.bytes, dir, ordinal)
+    }
+
+    /// Returns a bounds-checked iterator over PE import descriptors and their ASCII DLL names.
+    pub fn imports(&self) -> ImportDescriptorIter<'a> {
+        let Some(dir) = self.data_directory(DataDirectory::IMPORT_INDEX) else {
+            return ImportDescriptorIter::empty();
+        };
+        ImportDescriptorIter::new(self.bytes, dir)
+    }
+
+    /// Returns a bounds-checked iterator over the PE32+ import thunks for `descriptor`.
+    ///
+    /// Uses `descriptor.original_first_thunk` when non-zero, falling back to
+    /// `descriptor.first_thunk` when `original_first_thunk == 0`.
+    pub fn import_thunks(&self, descriptor: &ImportDescriptor) -> ImportThunkIter<'a> {
+        ImportThunkIter::new(self.bytes, *descriptor)
+    }
+
+    /// Reads the PE32+ [`TlsDirectory64`] if the TLS data directory is present and in bounds.
+    pub fn tls_directory(&self) -> Option<TlsDirectory64> {
+        let dir = self.data_directory(DataDirectory::TLS_INDEX)?;
+        read_tls_directory64(self.bytes, dir)
+    }
+
     /// Returns an iterator yielding non-`Absolute` base relocations (or entry errors).
     pub fn relocs(&self) -> RelocIter<'a> {
         let Some(dir) = self.data_directory(DataDirectory::BASERELOC_INDEX) else {
             return RelocIter::empty();
         };
         RelocIter::new(self.bytes, dir)
+    }
+
+    /// Returns a strict iterator yielding non-`Absolute` base relocations that rejects malformed
+    /// directory/block headers (`block_size < 8`, odd `block_size`, block overrun, or trailing
+    /// truncated bytes), unknown relocation types, and RVA overflows explicitly.
+    pub fn relocs_strict(&self) -> RelocStrictIter<'a> {
+        let Some(dir) = self.data_directory(DataDirectory::BASERELOC_INDEX) else {
+            return RelocStrictIter::empty();
+        };
+        RelocStrictIter::new(self.bytes, dir)
     }
 
     /// Scans image sections for `pattern` using default options (`skip_data = true`,
@@ -503,8 +549,33 @@ impl<'a> ImageMut<'a> {
     }
 
     #[inline]
+    pub fn find_export_by_ordinal(&self, ordinal: u16) -> Option<ExportOrdinalInfo> {
+        self.as_ref().find_export_by_ordinal(ordinal)
+    }
+
+    #[inline]
+    pub fn imports(&self) -> ImportDescriptorIter<'_> {
+        self.as_ref().imports()
+    }
+
+    #[inline]
+    pub fn import_thunks(&self, descriptor: &ImportDescriptor) -> ImportThunkIter<'_> {
+        self.as_ref().import_thunks(descriptor)
+    }
+
+    #[inline]
+    pub fn tls_directory(&self) -> Option<TlsDirectory64> {
+        self.as_ref().tls_directory()
+    }
+
+    #[inline]
     pub fn relocs(&self) -> RelocIter<'_> {
         self.as_ref().relocs()
+    }
+
+    #[inline]
+    pub fn relocs_strict(&self) -> RelocStrictIter<'_> {
+        self.as_ref().relocs_strict()
     }
 
     #[inline]
